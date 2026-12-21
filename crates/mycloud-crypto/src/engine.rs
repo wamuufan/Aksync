@@ -133,10 +133,7 @@ impl KeyDerivation {
 
     /// Wraps a 32-byte Data Master Key (DMK) with a 32-byte Key Encryption Key (KEK).
     /// Returns a 144-character hex string encoding [nonce (24 B)] || [ciphertext + Poly1305 tag (48 B)].
-    pub fn wrap_key(
-        kek: &[u8; KEY_SIZE],
-        dmk: &[u8; KEY_SIZE],
-    ) -> Result<String, CryptoError> {
+    pub fn wrap_key(kek: &[u8; KEY_SIZE], dmk: &[u8; KEY_SIZE]) -> Result<String, CryptoError> {
         let mut k_wrap = derive_subkey(kek, b"aksync-v3-key-wrap");
         let mut nonce_bytes = [0u8; NONCE_SIZE];
         rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
@@ -166,8 +163,7 @@ impl KeyDerivation {
         kek: &[u8; KEY_SIZE],
         wrapped_hex: &str,
     ) -> Result<zeroize::Zeroizing<[u8; KEY_SIZE]>, CryptoError> {
-        let mut raw = hex::decode(wrapped_hex.trim())
-            .map_err(|_| CryptoError::DecryptionFailed)?;
+        let mut raw = hex::decode(wrapped_hex.trim()).map_err(|_| CryptoError::DecryptionFailed)?;
 
         if raw.len() != NONCE_SIZE + KEY_SIZE + MAC_SIZE {
             raw.zeroize();
@@ -187,12 +183,10 @@ impl KeyDerivation {
             aad: b"aksync-v3-wrapped-dmk",
         };
 
-        let mut decrypted = cipher
-            .decrypt(nonce, payload)
-            .map_err(|_| {
-                raw.zeroize();
-                CryptoError::DecryptionFailed
-            })?;
+        let mut decrypted = cipher.decrypt(nonce, payload).map_err(|_| {
+            raw.zeroize();
+            CryptoError::DecryptionFailed
+        })?;
         raw.zeroize();
 
         if decrypted.len() != KEY_SIZE {
@@ -298,8 +292,7 @@ impl CryptoEngine {
         rand::rngs::OsRng.fill_bytes(&mut file_id);
         header[8..32].copy_from_slice(&file_id);
 
-        let mut mac =
-            <Blake2bMac512 as Mac>::new_from_slice(&self.k_hdr).expect("valid key len");
+        let mut mac = <Blake2bMac512 as Mac>::new_from_slice(&self.k_hdr).expect("valid key len");
         mac.update(&header[0..32]);
         let tag = mac.finalize().into_bytes();
         header[32..64].copy_from_slice(&tag[0..HEADER_TAG_SIZE]);
@@ -329,8 +322,7 @@ impl CryptoEngine {
             return Err(CryptoError::InvalidHeader("Invalid header flags".into()));
         }
 
-        let mut mac =
-            <Blake2bMac512 as Mac>::new_from_slice(&self.k_hdr).expect("valid key len");
+        let mut mac = <Blake2bMac512 as Mac>::new_from_slice(&self.k_hdr).expect("valid key len");
         mac.update(&header[0..32]);
         let expected_tag = mac.finalize().into_bytes();
 
@@ -762,14 +754,20 @@ mod tests {
         assert_eq!(decrypted, plaintext);
 
         // AAD binding checks: wrong chunk_index fails
-        assert!(engine.decrypt_chunk_v3(&file_id, 1, true, &raw_chunk).is_err());
+        assert!(engine
+            .decrypt_chunk_v3(&file_id, 1, true, &raw_chunk)
+            .is_err());
 
         // Wrong is_last fails
-        assert!(engine.decrypt_chunk_v3(&file_id, 0, false, &raw_chunk).is_err());
+        assert!(engine
+            .decrypt_chunk_v3(&file_id, 0, false, &raw_chunk)
+            .is_err());
 
         // Wrong file_id fails
         let wrong_file_id = [0x88; FILE_ID_SIZE];
-        assert!(engine.decrypt_chunk_v3(&wrong_file_id, 0, true, &raw_chunk).is_err());
+        assert!(engine
+            .decrypt_chunk_v3(&wrong_file_id, 0, true, &raw_chunk)
+            .is_err());
     }
 
     #[test]
@@ -869,10 +867,12 @@ mod tests {
 
         let recovery_key = KeyDerivation::generate_recovery_key();
         assert_eq!(recovery_key.len(), 52);
-        let rec_kek = KeyDerivation::derive_kek_from_recovery(&recovery_key).expect("rec kdf failed");
+        let rec_kek =
+            KeyDerivation::derive_kek_from_recovery(&recovery_key).expect("rec kdf failed");
         let wrapped_rec = KeyDerivation::wrap_key(&rec_kek, &dmk).expect("wrap rec failed");
 
-        let unwrapped_rec = KeyDerivation::unwrap_key(&rec_kek, &wrapped_rec).expect("unwrap rec failed");
+        let unwrapped_rec =
+            KeyDerivation::unwrap_key(&rec_kek, &wrapped_rec).expect("unwrap rec failed");
         assert_eq!(*unwrapped_rec, *dmk);
 
         // Test with dash and space formatting
@@ -901,4 +901,3 @@ mod tests {
         assert!(KeyDerivation::unwrap_key(&kek1, "deadbeef").is_err());
     }
 }
-

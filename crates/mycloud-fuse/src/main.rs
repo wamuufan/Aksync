@@ -1,6 +1,6 @@
 use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use fuser::{
 };
 use parking_lot::RwLock;
 use tracing::{error, info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 use mycloud_crypto::{
     decrypt_filename, encrypt_filename, hash_long_cipher_name, is_longname_file,
@@ -148,6 +149,14 @@ impl InodeTable {
     }
 
     pub fn rename(&mut self, old_path: &Path, new_path: PathBuf) {
+        if old_path == new_path {
+            return;
+        }
+
+        if let Some(old_target_ino) = self.path_to_ino.remove(&new_path) {
+            self.ino_to_path.remove(&old_target_ino);
+        }
+
         let matching: Vec<(PathBuf, u64)> = self
             .path_to_ino
             .iter()
@@ -156,20 +165,113 @@ impl InodeTable {
             .collect();
 
         for (old_p, ino) in matching {
-            let rel = old_p.strip_prefix(old_path).unwrap();
-            let updated_p = if rel.as_os_str().is_empty() {
-                new_path.clone()
-            } else {
-                new_path.join(rel)
-            };
-            self.path_to_ino.remove(&old_p);
-            self.ino_to_path.insert(ino, updated_p.clone());
-            self.path_to_ino.insert(updated_p, ino);
+            if let Ok(rel) = old_p.strip_prefix(old_path) {
+                let updated_p = if rel.as_os_str().is_empty() {
+                    new_path.clone()
+                } else {
+                    new_path.join(rel)
+                };
+                self.path_to_ino.remove(&old_p);
+                if let Some(overwritten_ino) = self.path_to_ino.get(&updated_p).copied() {
+                    if overwritten_ino != ino {
+                        self.ino_to_path.remove(&overwritten_ino);
+                    }
+                }
+                self.ino_to_path.insert(ino, updated_p.clone());
+                self.path_to_ino.insert(updated_p, ino);
+            }
         }
     }
 }
 
-/// Translate I/O error to appropriate errno, preserving ENOENT only for genuine NotFound errors
+/// Validates a single plaintext directory entry name against path traversal and reserved files.
+fn validate_entry_name(name: &str) -> Result<(), i32> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(libc::EINVAL);
+    }
+    if name.len() > 255 {
+        return Err(libc::ENAMETOOLONG);
+    }
+    if name == DIRIV_FILENAME {
+        return Err(libc::EACCES);
+    }
+    Ok(())
+}
+
+/// Validates every component of a relative plaintext path, rejecting traversal or anchored segments.
+fn validate_rel_path(rel_path: &Path) -> Result<(), i32> {
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::Normal(os_name) => {
+                let plain_str = os_name.to_str().ok_or(libc::EINVAL)?;
+                validate_entry_name(plain_str)?;
+            }
+            std::path::Component::CurDir
+            | std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return Err(libc::EINVAL),
+        }
+    }
+    Ok(())
+}
+
+/// Opens an existing raw regular file read-only without following symlinks (`O_NOFOLLOW`).
+fn open_raw_readonly(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Opens an existing raw directory read-only without following symlinks (`O_DIRECTORY | O_NOFOLLOW`).
+fn open_raw_dir_readonly(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Opens a raw regular file read-write (optionally creating it) without following symlinks (`O_NOFOLLOW`).
+fn open_raw_readwrite(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Creates or truncates a raw regular file without following symlinks (`O_NOFOLLOW`), applying optional mode.
+fn open_raw_create(path: &Path, excl: bool, mode: Option<u32>) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if excl {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+        if let Some(m) = mode {
+            opts.mode(m & 0o7777);
+        }
+    }
+    opts.open(path)
+}
+
+/// Translate I/O error to appropriate errno, preserving ENOENT and ELOOP cleanly.
 fn io_err_to_errno(err: &std::io::Error) -> i32 {
     match err.kind() {
         std::io::ErrorKind::NotFound => libc::ENOENT,
@@ -180,10 +282,16 @@ fn io_err_to_errno(err: &std::io::Error) -> i32 {
                 if code == libc::ENOENT {
                     return libc::ENOENT;
                 }
+                if code == libc::ELOOP {
+                    return libc::ELOOP;
+                }
                 if code == libc::ENOTCONN || code == libc::ECONNRESET || code == libc::EIO {
                     return libc::EIO;
                 }
                 return code;
+            }
+            if err.kind() == std::io::ErrorKind::InvalidInput {
+                return libc::EINVAL;
             }
             libc::EIO
         }
@@ -195,15 +303,51 @@ pub trait ReplyError: Send + 'static {
     fn error(self, err: i32);
 }
 
-impl ReplyError for ReplyEntry { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyAttr { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyData { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyWrite { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyOpen { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyCreate { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyEmpty { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyDirectory { fn error(self, err: i32) { self.error(err); } }
-impl ReplyError for ReplyStatfs { fn error(self, err: i32) { self.error(err); } }
+impl ReplyError for ReplyEntry {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyAttr {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyData {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyWrite {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyOpen {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyCreate {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyEmpty {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyDirectory {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
+impl ReplyError for ReplyStatfs {
+    fn error(self, err: i32) {
+        self.error(err);
+    }
+}
 
 /// Converts an optional TimeOrNow value into a libc::timespec for utimensat
 fn time_or_now_to_timespec(t: Option<TimeOrNow>) -> libc::timespec {
@@ -240,21 +384,35 @@ fn time_or_now_to_timespec(t: Option<TimeOrNow>) -> libc::timespec {
 /// Reply guard holding a single Reply instance across worker threads and deadline timers
 pub struct ReplyGuard<R: ReplyError> {
     cell: Arc<parking_lot::Mutex<Option<R>>>,
+    completed: Arc<AtomicBool>,
 }
 
 impl<R: ReplyError> ReplyGuard<R> {
     pub fn new(reply: R) -> (Self, Arc<parking_lot::Mutex<Option<R>>>) {
         let cell = Arc::new(parking_lot::Mutex::new(Some(reply)));
-        (Self { cell: cell.clone() }, cell)
+        let completed = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                cell: cell.clone(),
+                completed,
+            },
+            cell,
+        )
+    }
+
+    pub fn completed_flag(&self) -> Arc<AtomicBool> {
+        self.completed.clone()
     }
 
     pub fn take(&self) -> Option<R> {
+        self.completed.store(true, Ordering::Release);
         self.cell.lock().take()
     }
 }
 
 impl<R: ReplyError> Drop for ReplyGuard<R> {
     fn drop(&mut self) {
+        self.completed.store(true, Ordering::Release);
         if let Some(r) = self.cell.lock().take() {
             r.error(libc::EIO);
         }
@@ -265,6 +423,7 @@ type TimeoutCallback = Box<dyn FnOnce() + Send + 'static>;
 
 struct ScheduledTimeout {
     deadline: Instant,
+    completed: Arc<AtomicBool>,
     callback: TimeoutCallback,
 }
 
@@ -314,12 +473,22 @@ impl TimeoutScheduler {
                     let now = Instant::now();
 
                     while let Some(item) = heap.peek() {
-                        if item.deadline <= now {
-                            let item = heap.pop().unwrap();
-                            (item.callback)();
-                        } else {
+                        if !item.completed.load(Ordering::Acquire) && item.deadline > now {
                             break;
                         }
+                        if let Some(item) = heap.pop() {
+                            if !item.completed.load(Ordering::Acquire) && item.deadline <= now {
+                                (item.callback)();
+                            }
+                        }
+                    }
+
+                    if heap.len() > 1024 {
+                        let remaining: Vec<ScheduledTimeout> = heap
+                            .drain()
+                            .filter(|item| !item.completed.load(Ordering::Acquire))
+                            .collect();
+                        heap.extend(remaining);
                     }
 
                     let timeout = if let Some(item) = heap.peek() {
@@ -330,7 +499,9 @@ impl TimeoutScheduler {
 
                     match rx.recv_timeout(timeout) {
                         Ok(new_item) => {
-                            heap.push(new_item);
+                            if !new_item.completed.load(Ordering::Acquire) {
+                                heap.push(new_item);
+                            }
                         }
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -339,18 +510,16 @@ impl TimeoutScheduler {
             })
             .expect("failed to spawn timeout scheduler thread");
 
-        Self {
-            sender: tx,
-            stop,
-        }
+        Self { sender: tx, stop }
     }
 
-    pub fn schedule<F>(&self, deadline: Instant, callback: F)
+    pub fn schedule<F>(&self, deadline: Instant, completed: Arc<AtomicBool>, callback: F)
     where
         F: FnOnce() + Send + 'static,
     {
         let _ = self.sender.send(ScheduledTimeout {
             deadline,
+            completed,
             callback: Box::new(callback),
         });
     }
@@ -372,7 +541,9 @@ pub struct RawMountHealth {
 
 impl RawMountHealth {
     pub fn new(raw_root: PathBuf, check_fstype: bool) -> Self {
-        let healthy = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let initial_healthy = Self::probe(&raw_root, check_fstype, &in_flight);
+        let healthy = Arc::new(AtomicBool::new(initial_healthy));
         let stop = Arc::new(AtomicBool::new(false));
         let cooldown_until = Arc::new(parking_lot::Mutex::new(None));
 
@@ -384,9 +555,12 @@ impl RawMountHealth {
             .name("raw-health-monitor".to_string())
             .spawn(move || {
                 while !s_clone.load(Ordering::Relaxed) {
-                    let is_healthy = Self::probe(&path, check_fstype);
-                    h_clone.store(is_healthy, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_secs(2));
+                    if s_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let is_healthy = Self::probe(&path, check_fstype, &in_flight);
+                    h_clone.store(is_healthy, Ordering::SeqCst);
                 }
             })
             .expect("failed to spawn raw mount health monitor");
@@ -416,27 +590,52 @@ impl RawMountHealth {
         *self.cooldown_until.lock() = None;
     }
 
-    fn probe(path: &Path, check_fstype: bool) -> bool {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+    fn probe(path: &Path, check_fstype: bool, in_flight: &Arc<AtomicBool>) -> bool {
+        if in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            warn!(
+                "Previous statfs probe still in flight on {:?}, skipping duplicate spawn",
+                path
+            );
+            return false;
+        }
+
         let c_path = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
             Ok(c) => c,
-            Err(_) => return false,
+            Err(_) => {
+                in_flight.store(false, Ordering::SeqCst);
+                return false;
+            }
         };
 
-        std::thread::spawn(move || {
-            let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-            let ret = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
-            let ok = if ret == 0 {
-                if check_fstype {
-                    (stat.f_type as u64) == FUSE_SUPER_MAGIC
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let in_flight_worker = in_flight.clone();
+
+        if std::thread::Builder::new()
+            .name("raw-health-probe".to_string())
+            .spawn(move || {
+                let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+                // SAFETY: `c_path` is a valid NUL-terminated path string and `stat` is a valid mutable `libc::statfs` buffer.
+                let ret = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+                let ok = if ret == 0 {
+                    if check_fstype {
+                        (stat.f_type as u64) == FUSE_SUPER_MAGIC
+                    } else {
+                        true
+                    }
                 } else {
-                    true
-                }
-            } else {
-                false
-            };
-            let _ = tx.send(ok);
-        });
+                    false
+                };
+                in_flight_worker.store(false, Ordering::SeqCst);
+                let _ = tx.send(ok);
+            })
+            .is_err()
+        {
+            in_flight.store(false, Ordering::SeqCst);
+            return false;
+        }
 
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(healthy) => healthy,
@@ -519,8 +718,8 @@ impl InodeLocks {
         let arcs: Vec<Arc<parking_lot::Mutex<()>>> = {
             let mut map = self.locks.lock();
             sorted
-                .into_iter()
-                .map(|ino| {
+                .iter()
+                .map(|&ino| {
                     map.entry(ino)
                         .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
                         .clone()
@@ -528,8 +727,25 @@ impl InodeLocks {
                 .collect()
         };
 
-        let _guards: Vec<_> = arcs.iter().map(|a| a.lock()).collect();
-        f()
+        let result = {
+            let _guards: Vec<_> = arcs.iter().map(|a| a.lock()).collect();
+            f()
+        };
+
+        {
+            let mut map = self.locks.lock();
+            for (ino, arc) in sorted.into_iter().zip(arcs) {
+                if Arc::strong_count(&arc) == 2
+                    && map
+                        .get(&ino)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &arc))
+                {
+                    map.remove(&ino);
+                }
+            }
+        }
+
+        result
     }
 }
 
@@ -599,6 +815,7 @@ pub struct FsInner {
     pub handles: HandleTable,
     pub inode_locks: InodeLocks,
     pub diriv_create_lock: parking_lot::Mutex<()>,
+    pub trash_lock: parking_lot::Mutex<()>,
     pub worker_pool: WorkerPool,
     pub timeout_scheduler: TimeoutScheduler,
     pub op_timeout_secs: u64,
@@ -617,19 +834,23 @@ impl FsInner {
         }
 
         let (guard, cell) = ReplyGuard::new(reply);
+        let completed = guard.completed_flag();
         let deadline = Instant::now() + Duration::from_secs(self.op_timeout_secs);
 
         let cell_clone = cell.clone();
+        let completed_clone = completed.clone();
         let timeout_secs = self.op_timeout_secs;
-        self.timeout_scheduler.schedule(deadline, move || {
-            if let Some(r) = cell_clone.lock().take() {
-                warn!(
-                    "FUSE operation timed out after {}s, returning EIO",
-                    timeout_secs
-                );
-                r.error(libc::EIO);
-            }
-        });
+        self.timeout_scheduler
+            .schedule(deadline, completed.clone(), move || {
+                completed_clone.store(true, Ordering::Release);
+                if let Some(r) = cell_clone.lock().take() {
+                    warn!(
+                        "FUSE operation timed out after {}s, returning EIO",
+                        timeout_secs
+                    );
+                    r.error(libc::EIO);
+                }
+            });
 
         let inner_clone = self.clone();
         if self
@@ -639,6 +860,7 @@ impl FsInner {
             })
             .is_err()
         {
+            completed.store(true, Ordering::Release);
             if let Some(r) = cell.lock().take() {
                 r.error(libc::EIO);
             }
@@ -671,7 +893,7 @@ impl FsInner {
 
         let diriv_path = raw_dir_path.join(DIRIV_FILENAME);
 
-        match File::open(&diriv_path) {
+        match open_raw_readonly(&diriv_path) {
             Ok(mut f) => {
                 let mut hdr = [0u8; HEADER_SIZE_V3];
                 if f.read_exact(&mut hdr).is_err() {
@@ -724,12 +946,8 @@ impl FsInner {
                     rand_val
                 ));
                 let write_res = (|| -> Result<(), i32> {
-                    let mut tmp = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp_path)
-                        .map_err(|e| io_err_to_errno(&e))?;
+                    let mut tmp =
+                        open_raw_create(&tmp_path, true, None).map_err(|e| io_err_to_errno(&e))?;
                     tmp.write_all(&hdr).map_err(|e| io_err_to_errno(&e))?;
                     tmp.sync_all().map_err(|e| io_err_to_errno(&e))?;
                     fs::rename(&tmp_path, &diriv_path).map_err(|e| io_err_to_errno(&e))?;
@@ -738,7 +956,7 @@ impl FsInner {
 
                 if write_res.is_err() {
                     let _ = fs::remove_file(&tmp_path);
-                    match OpenOptions::new().write(true).create_new(true).open(&diriv_path) {
+                    match open_raw_create(&diriv_path, true, None) {
                         Ok(mut f) => {
                             if let Err(e) = f.write_all(&hdr).and_then(|_| f.sync_all()) {
                                 let _ = fs::remove_file(&diriv_path);
@@ -746,7 +964,12 @@ impl FsInner {
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let existing_bytes = fs::read(&diriv_path).map_err(|re| io_err_to_errno(&re))?;
+                            let mut existing_file = open_raw_readonly(&diriv_path)
+                                .map_err(|re| io_err_to_errno(&re))?;
+                            let mut existing_bytes = Vec::with_capacity(HEADER_SIZE_V3);
+                            existing_file
+                                .read_to_end(&mut existing_bytes)
+                                .map_err(|re| io_err_to_errno(&re))?;
                             if existing_bytes.len() < HEADER_SIZE_V3 {
                                 return Err(libc::EIO);
                             }
@@ -788,31 +1011,62 @@ impl FsInner {
         parent_rel_dir: &Path,
         plain_name: &str,
     ) -> Result<(), i32> {
-        if plain_name.len() > 255 {
-            return Err(libc::ENAMETOOLONG);
-        }
+        validate_entry_name(plain_name)?;
         let parent_dir_id = self.get_or_create_dir_id(parent_raw_dir, parent_rel_dir, true)?;
         let enc_name = encrypt_filename(&self.engine, plain_name, Some(&parent_dir_id))
             .map_err(|_| libc::EIO)?;
         if enc_name.len() > MAX_RAW_FILENAME_LEN {
             let short_name = hash_long_cipher_name(&enc_name);
             let sidecar_path = parent_raw_dir.join(longname_sidecar_for(&short_name));
-            if !sidecar_path.exists() {
-                let tmp_sidecar = parent_raw_dir.join(format!(
-                    ".{}.tmp.{}",
-                    longname_sidecar_for(&short_name),
-                    std::process::id()
-                ));
-                if fs::write(&tmp_sidecar, enc_name.as_bytes()).is_ok() {
-                    if fs::rename(&tmp_sidecar, &sidecar_path).is_err() {
-                        let _ = fs::remove_file(&tmp_sidecar);
-                        if !sidecar_path.exists() {
-                            fs::write(&sidecar_path, enc_name.as_bytes())
+            match fs::symlink_metadata(&sidecar_path) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err(libc::ELOOP),
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err_to_errno(&e)),
+            }
+
+            let tmp_sidecar = parent_raw_dir.join(format!(
+                ".{}.tmp.{}",
+                longname_sidecar_for(&short_name),
+                std::process::id()
+            ));
+            let tmp_res = open_raw_create(&tmp_sidecar, true, None).and_then(|mut f| {
+                f.write_all(enc_name.as_bytes())?;
+                f.sync_all()
+            });
+            if tmp_res.is_ok() {
+                if fs::rename(&tmp_sidecar, &sidecar_path).is_err() {
+                    let _ = fs::remove_file(&tmp_sidecar);
+                    match open_raw_create(&sidecar_path, true, None) {
+                        Ok(mut f) => {
+                            f.write_all(enc_name.as_bytes())
                                 .map_err(|e| io_err_to_errno(&e))?;
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&sidecar_path)
+                                .map_err(|me| io_err_to_errno(&me))?;
+                            if meta.file_type().is_symlink() {
+                                return Err(libc::ELOOP);
+                            }
+                        }
+                        Err(e) => return Err(io_err_to_errno(&e)),
                     }
-                } else {
-                    fs::write(&sidecar_path, enc_name.as_bytes()).map_err(|e| io_err_to_errno(&e))?;
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_sidecar);
+                match open_raw_create(&sidecar_path, true, None) {
+                    Ok(mut f) => {
+                        f.write_all(enc_name.as_bytes())
+                            .map_err(|e| io_err_to_errno(&e))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&sidecar_path)
+                            .map_err(|me| io_err_to_errno(&me))?;
+                        if meta.file_type().is_symlink() {
+                            return Err(libc::ELOOP);
+                        }
+                    }
+                    Err(e) => return Err(io_err_to_errno(&e)),
                 }
             }
         }
@@ -838,20 +1092,17 @@ impl FsInner {
         link_name: &str,
         target: &str,
     ) -> Result<PathBuf, i32> {
-        if link_name.len() > 255 {
-            return Err(libc::ENAMETOOLONG);
-        }
-        let raw_parent = self.to_raw_path(parent_rel_dir)?;
+        validate_entry_name(link_name)?;
+        let raw_parent = self.to_raw_path_for_write(parent_rel_dir)?;
         let parent_dir_id = self.get_or_create_dir_id(&raw_parent, parent_rel_dir, true)?;
-        let enc_target = encrypt_filename(&self.engine, target, Some(&parent_dir_id))
-            .map_err(|_| libc::EIO)?;
+        let enc_target =
+            encrypt_filename(&self.engine, target, Some(&parent_dir_id)).map_err(|_| libc::EIO)?;
         let child_rel = parent_rel_dir.join(link_name);
-        let raw_child = self.to_raw_path(&child_rel)?;
+        let raw_child = self.to_raw_path_for_write(&child_rel)?;
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&enc_target, &raw_child)
-                .map_err(|e| io_err_to_errno(&e))?;
+            std::os::unix::fs::symlink(&enc_target, &raw_child).map_err(|e| io_err_to_errno(&e))?;
         }
         #[cfg(not(unix))]
         {
@@ -878,22 +1129,24 @@ impl FsInner {
         Ok(plain_target)
     }
 
-    /// Converts a user-facing relative plaintext path to the underlying encrypted physical path
-    pub fn to_raw_path(&self, rel_plain: &Path) -> Result<PathBuf, i32> {
+    /// Converts a user-facing relative plaintext path to the underlying encrypted physical path.
+    pub fn to_raw_path_opts(
+        &self,
+        rel_plain: &Path,
+        create_diriv_if_missing: bool,
+    ) -> Result<PathBuf, i32> {
         let mut current_raw = self.raw_root.clone();
         let mut current_rel = PathBuf::new();
         for component in rel_plain.components() {
             match component {
                 std::path::Component::Normal(os_name) => {
                     let plain_str = os_name.to_str().ok_or(libc::EINVAL)?;
-                    if plain_str.len() > 255 {
-                        return Err(libc::ENAMETOOLONG);
-                    }
-                    if plain_str == DIRIV_FILENAME {
-                        return Err(libc::EACCES);
-                    }
-                    let parent_dir_id =
-                        self.get_or_create_dir_id(&current_raw, &current_rel, true)?;
+                    validate_entry_name(plain_str)?;
+                    let parent_dir_id = self.get_or_create_dir_id(
+                        &current_raw,
+                        &current_rel,
+                        create_diriv_if_missing,
+                    )?;
                     let enc_name = encrypt_filename(&self.engine, plain_str, Some(&parent_dir_id))
                         .map_err(|_| libc::EIO)?;
                     if enc_name.len() <= MAX_RAW_FILENAME_LEN {
@@ -904,15 +1157,23 @@ impl FsInner {
                     }
                     current_rel.push(os_name);
                 }
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    current_raw.pop();
-                    current_rel.pop();
-                }
-                std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+                std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return Err(libc::EINVAL),
             }
         }
         Ok(current_raw)
+    }
+
+    /// Resolves a relative plaintext path for read-only/lookup/delete operations without creating `.aksync_diriv` in subdirs.
+    pub fn to_raw_path(&self, rel_plain: &Path) -> Result<PathBuf, i32> {
+        self.to_raw_path_opts(rel_plain, false)
+    }
+
+    /// Resolves a relative plaintext path for mutating creation/destination operations, initializing missing `.aksync_diriv`.
+    pub fn to_raw_path_for_write(&self, rel_plain: &Path) -> Result<PathBuf, i32> {
+        self.to_raw_path_opts(rel_plain, true)
     }
 
     /// Returns true if the first normal path component is the Trash root directory.
@@ -938,6 +1199,8 @@ impl FsInner {
     /// Walks each component of `rel_dir`, creating raw directories, initializing `.aksync_diriv`,
     /// and writing `.name` sidecars where required.
     fn ensure_rel_dir_chain(&self, rel_dir: &Path) -> Result<PathBuf, i32> {
+        validate_rel_path(rel_dir)?;
+
         let mut current_raw = self.raw_root.clone();
         let mut current_rel = PathBuf::new();
 
@@ -948,12 +1211,7 @@ impl FsInner {
             match component {
                 std::path::Component::Normal(os_name) => {
                     let plain_str = os_name.to_str().ok_or(libc::EINVAL)?;
-                    if plain_str.len() > 255 {
-                        return Err(libc::ENAMETOOLONG);
-                    }
-                    if plain_str == DIRIV_FILENAME {
-                        return Err(libc::EACCES);
-                    }
+                    validate_entry_name(plain_str)?;
 
                     let parent_dir_id =
                         self.get_or_create_dir_id(&current_raw, &current_rel, true)?;
@@ -975,12 +1233,10 @@ impl FsInner {
                     current_raw = next_raw;
                     current_rel = next_rel;
                 }
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    current_raw.pop();
-                    current_rel.pop();
-                }
-                std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+                std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return Err(libc::EINVAL),
             }
         }
 
@@ -1072,6 +1328,7 @@ impl FsInner {
         raw_child: &Path,
     ) -> Result<(), i32> {
         let trash_parent_rel = Path::new(TRASH_DIR_NAME).join(parent_path);
+        let _trash_guard = self.trash_lock.lock();
         let raw_trash_parent = self.ensure_rel_dir_chain(&trash_parent_rel)?;
         let (final_trash_filename, raw_trash_dest) =
             self.resolve_trash_destination(&trash_parent_rel, name)?;
@@ -1113,7 +1370,7 @@ impl FsInner {
         } else if raw_size >= (HEADER_SIZE_V3 as u64) {
             let mut magic = [0u8; 4];
             let read_magic = (|| -> Result<[u8; 4], std::io::Error> {
-                let mut f = File::open(raw_path)?;
+                let mut f = open_raw_readonly(raw_path)?;
                 f.read_exact(&mut magic)?;
                 Ok(magic)
             })();
@@ -1126,10 +1383,8 @@ impl FsInner {
                         CryptoEngine::calculate_plain_size(raw_size)
                     }
                 }
-                Err(_) => {
-                    CryptoEngine::calculate_plain_size_v3_checked(raw_size)
-                        .unwrap_or_else(|_| CryptoEngine::calculate_plain_size(raw_size))
-                }
+                Err(_) => CryptoEngine::calculate_plain_size_v3_checked(raw_size)
+                    .unwrap_or_else(|_| CryptoEngine::calculate_plain_size(raw_size)),
             }
         } else {
             0
@@ -1166,7 +1421,9 @@ impl FsInner {
             kind,
             perm: mode_perm,
             nlink: if is_dir { 2 } else { 1 },
+            // SAFETY: `getuid` and `getgid` are stateless POSIX syscalls that always succeed.
             uid: unsafe { libc::getuid() },
+            // SAFETY: `getuid` and `getgid` are stateless POSIX syscalls that always succeed.
             gid: unsafe { libc::getgid() },
             rdev: 0,
             blksize: CHUNK_PLAIN_SIZE as u32,
@@ -1229,7 +1486,7 @@ impl FsInner {
             let start_chunk = CryptoEngine::plain_offset_to_chunk_index(offset);
             let end_chunk = CryptoEngine::plain_offset_to_chunk_index(plain_end - 1);
 
-            let mut output = Vec::with_capacity(bytes_to_read);
+            let mut output = Zeroizing::new(Vec::with_capacity(bytes_to_read));
 
             for chunk_idx in start_chunk..=end_chunk {
                 let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset(chunk_idx);
@@ -1250,22 +1507,26 @@ impl FsInner {
                     .map_err(|e| io_err_to_errno(&e))?;
 
                 let chunk_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, chunk_idx);
-                let plain_chunk = self
-                    .engine
-                    .decrypt_chunk(&chunk_nonce, &cipher_buf)
-                    .map_err(|_| libc::EIO)?;
+                let mut plain_chunk = Zeroizing::new(
+                    self.engine
+                        .decrypt_chunk(&chunk_nonce, &cipher_buf)
+                        .map_err(|_| libc::EIO)?,
+                );
 
                 let chunk_plain_start = chunk_idx * (CHUNK_PLAIN_SIZE as u64);
                 let slice_start = std::cmp::max(offset, chunk_plain_start) - chunk_plain_start;
-                let slice_end = std::cmp::min(plain_end, chunk_plain_start + plain_chunk.len() as u64)
-                    - chunk_plain_start;
+                let slice_end =
+                    std::cmp::min(plain_end, chunk_plain_start + plain_chunk.len() as u64)
+                        - chunk_plain_start;
 
                 if slice_start < slice_end && (slice_end as usize) <= plain_chunk.len() {
-                    output.extend_from_slice(&plain_chunk[slice_start as usize..slice_end as usize]);
+                    output
+                        .extend_from_slice(&plain_chunk[slice_start as usize..slice_end as usize]);
                 }
+                plain_chunk.zeroize();
             }
 
-            return Ok(output);
+            return Ok(std::mem::take(&mut *output));
         }
 
         // ==========================================
@@ -1278,14 +1539,12 @@ impl FsInner {
         let mut hdr = [0u8; HEADER_SIZE_V3];
         file.seek(SeekFrom::Start(0))
             .map_err(|e| io_err_to_errno(&e))?;
-        file.read_exact(&mut hdr)
-            .map_err(|e| io_err_to_errno(&e))?;
+        file.read_exact(&mut hdr).map_err(|e| io_err_to_errno(&e))?;
         let file_id = self.engine.verify_v3_header(&hdr).map_err(|_| libc::EIO)?;
 
         let plain_total =
             CryptoEngine::calculate_plain_size_v3_checked(raw_len).map_err(|_| libc::EIO)?;
-        let total_chunks =
-            CryptoEngine::total_chunks_v3_checked(raw_len).map_err(|_| libc::EIO)?;
+        let total_chunks = CryptoEngine::total_chunks_v3_checked(raw_len).map_err(|_| libc::EIO)?;
 
         if plain_total == 0 || offset >= plain_total {
             return Ok(Vec::new());
@@ -1297,7 +1556,7 @@ impl FsInner {
         let start_chunk = CryptoEngine::plain_offset_to_chunk_index_v3(offset);
         let end_chunk = CryptoEngine::plain_offset_to_chunk_index_v3(plain_end - 1);
 
-        let mut output = Vec::with_capacity(bytes_to_read);
+        let mut output = Zeroizing::new(Vec::with_capacity(bytes_to_read));
 
         for chunk_idx in start_chunk..=end_chunk {
             let expected_is_last = (chunk_idx + 1) == total_chunks;
@@ -1318,10 +1577,11 @@ impl FsInner {
             file.read_exact(&mut cipher_buf)
                 .map_err(|e| io_err_to_errno(&e))?;
 
-            let plain_chunk = self
-                .engine
-                .decrypt_chunk_v3(&file_id, chunk_idx, expected_is_last, &cipher_buf)
-                .map_err(|_| libc::EIO)?;
+            let mut plain_chunk = Zeroizing::new(
+                self.engine
+                    .decrypt_chunk_v3(&file_id, chunk_idx, expected_is_last, &cipher_buf)
+                    .map_err(|_| libc::EIO)?,
+            );
 
             let chunk_plain_start = chunk_idx * (CHUNK_PLAIN_SIZE as u64);
             let slice_start = std::cmp::max(offset, chunk_plain_start) - chunk_plain_start;
@@ -1331,14 +1591,15 @@ impl FsInner {
             if slice_start < slice_end && (slice_end as usize) <= plain_chunk.len() {
                 output.extend_from_slice(&plain_chunk[slice_start as usize..slice_end as usize]);
             }
+            plain_chunk.zeroize();
         }
 
-        Ok(output)
+        Ok(std::mem::take(&mut *output))
     }
 
     /// Decrypts a chunked file range from RAW_MOUNT_PATH
     pub fn read_payload(&self, raw_path: &Path, offset: u64, size: usize) -> Result<Vec<u8>, i32> {
-        let mut file = File::open(raw_path).map_err(|e| io_err_to_errno(&e))?;
+        let mut file = open_raw_readonly(raw_path).map_err(|e| io_err_to_errno(&e))?;
         self.read_payload_from_file(&mut file, offset, size)
     }
 
@@ -1371,8 +1632,7 @@ impl FsInner {
         let mut hdr = [0u8; HEADER_SIZE_V3];
         file.seek(SeekFrom::Start(0))
             .map_err(|e| io_err_to_errno(&e))?;
-        file.read_exact(&mut hdr)
-            .map_err(|e| io_err_to_errno(&e))?;
+        file.read_exact(&mut hdr).map_err(|e| io_err_to_errno(&e))?;
         let file_id = self.engine.verify_v3_header(&hdr).map_err(|_| libc::EIO)?;
 
         // 3. Current state
@@ -1383,7 +1643,7 @@ impl FsInner {
 
         // 4. Write range
         let plain_start = offset;
-        let plain_end = offset + data.len() as u64;
+        let plain_end = offset.checked_add(data.len() as u64).ok_or(libc::EFBIG)?;
         let new_plain_len = std::cmp::max(old_plain_len, plain_end);
         let new_total_chunks = if new_plain_len == 0 {
             0
@@ -1395,7 +1655,9 @@ impl FsInner {
 
         // O6: Reject excessively large sparse gap to prevent disk/quota exhaustion
         if write_start_chunk > old_total_chunks {
-            let gap_bytes = (write_start_chunk - old_total_chunks) * (CHUNK_PLAIN_SIZE as u64);
+            let gap_bytes = (write_start_chunk - old_total_chunks)
+                .checked_mul(CHUNK_PLAIN_SIZE as u64)
+                .ok_or(libc::EFBIG)?;
             if gap_bytes > MAX_SPARSE_EXPANSION_BYTES {
                 return Err(libc::EFBIG);
             }
@@ -1403,7 +1665,7 @@ impl FsInner {
 
         // 5. Precondition verification (Atomic error protection - C2):
         // Decrypt and verify existing chunks that will be read or updated before writing any byte.
-        let mut pre_decrypted: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut pre_decrypted: HashMap<u64, Zeroizing<Vec<u8>>> = HashMap::new();
 
         let check_old_last = old_total_chunks > 0
             && new_total_chunks > old_total_chunks
@@ -1427,7 +1689,7 @@ impl FsInner {
                 .engine
                 .decrypt_chunk_v3(&file_id, old_last, true, &cipher_buf)
                 .map_err(|_| libc::EIO)?;
-            pre_decrypted.insert(old_last, plain);
+            pre_decrypted.insert(old_last, Zeroizing::new(plain));
         }
 
         for chunk_idx in write_start_chunk..=write_end_chunk {
@@ -1449,13 +1711,13 @@ impl FsInner {
                     .engine
                     .decrypt_chunk_v3(&file_id, chunk_idx, expected_is_last, &cipher_buf)
                     .map_err(|_| libc::EIO)?;
-                pre_decrypted.insert(chunk_idx, plain);
+                pre_decrypted.insert(chunk_idx, Zeroizing::new(plain));
             }
         }
 
         // 6. Step B: Fill sparse gap chunks with zeros (is_last = false, fresh nonce)
         if write_start_chunk > old_total_chunks {
-            let zeros = vec![0u8; CHUNK_PLAIN_SIZE];
+            let mut zeros = Zeroizing::new(vec![0u8; CHUNK_PLAIN_SIZE]);
             for gap_idx in old_total_chunks..write_start_chunk {
                 let cipher_chunk = self
                     .engine
@@ -1468,6 +1730,7 @@ impl FsInner {
                 file.write_all(&cipher_chunk)
                     .map_err(|e| io_err_to_errno(&e))?;
             }
+            zeros.zeroize();
         }
 
         // 7. Step C: Write target chunks
@@ -1481,7 +1744,9 @@ impl FsInner {
             let data_src_start = (chunk_plain_start + in_chunk_start - plain_start) as usize;
             let data_src_end = (chunk_plain_start + in_chunk_end - plain_start) as usize;
 
-            let mut plain_chunk = pre_decrypted.remove(&chunk_idx).unwrap_or_default();
+            let mut plain_chunk = pre_decrypted
+                .remove(&chunk_idx)
+                .unwrap_or_else(|| Zeroizing::new(Vec::new()));
 
             let is_this_last = (chunk_idx + 1) == new_total_chunks;
             if !is_this_last {
@@ -1502,6 +1767,7 @@ impl FsInner {
                 .engine
                 .encrypt_chunk_v3(&file_id, chunk_idx, is_this_last, &plain_chunk)
                 .map_err(|_| libc::EIO)?;
+            plain_chunk.zeroize();
 
             let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset_v3(chunk_idx);
             file.seek(SeekFrom::Start(cipher_offset))
@@ -1519,7 +1785,7 @@ impl FsInner {
         // Update old last chunk only after all subsequent/gap chunks are safely on disk.
         if check_old_last {
             let old_last = old_total_chunks - 1;
-            let mut plain = pre_decrypted.remove(&old_last).unwrap();
+            let mut plain = pre_decrypted.remove(&old_last).ok_or(libc::EIO)?;
             if plain.len() < CHUNK_PLAIN_SIZE {
                 plain.resize(CHUNK_PLAIN_SIZE, 0u8);
             }
@@ -1527,6 +1793,7 @@ impl FsInner {
                 .engine
                 .encrypt_chunk_v3(&file_id, old_last, false, &plain)
                 .map_err(|_| libc::EIO)?;
+            plain.zeroize();
 
             let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset_v3(old_last);
             file.seek(SeekFrom::Start(cipher_offset))
@@ -1540,13 +1807,7 @@ impl FsInner {
 
     /// Encrypts and writes chunked data to RAW_MOUNT_PATH in Format v3
     pub fn write_payload(&self, raw_path: &Path, offset: u64, data: &[u8]) -> Result<usize, i32> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(raw_path)
-            .map_err(|e| io_err_to_errno(&e))?;
+        let mut file = open_raw_readwrite(raw_path, true).map_err(|e| io_err_to_errno(&e))?;
         self.write_payload_to_file(&mut file, raw_path, offset, data)
     }
 
@@ -1578,8 +1839,7 @@ impl FsInner {
         let mut hdr = [0u8; HEADER_SIZE_V3];
         file.seek(SeekFrom::Start(0))
             .map_err(|e| io_err_to_errno(&e))?;
-        file.read_exact(&mut hdr)
-            .map_err(|e| io_err_to_errno(&e))?;
+        file.read_exact(&mut hdr).map_err(|e| io_err_to_errno(&e))?;
         let file_id = self.engine.verify_v3_header(&hdr).map_err(|_| libc::EIO)?;
 
         let old_plain_len =
@@ -1610,10 +1870,11 @@ impl FsInner {
                 .map_err(|e| io_err_to_errno(&e))?;
 
             let old_is_last = (new_last_idx + 1) == old_total_chunks;
-            let mut plain_chunk = self
-                .engine
-                .decrypt_chunk_v3(&file_id, new_last_idx, old_is_last, &cipher_buf)
-                .map_err(|_| libc::EIO)?;
+            let mut plain_chunk = Zeroizing::new(
+                self.engine
+                    .decrypt_chunk_v3(&file_id, new_last_idx, old_is_last, &cipher_buf)
+                    .map_err(|_| libc::EIO)?,
+            );
 
             plain_chunk.truncate(len_in_last);
 
@@ -1621,6 +1882,7 @@ impl FsInner {
                 .engine
                 .encrypt_chunk_v3(&file_id, new_last_idx, true, &plain_chunk)
                 .map_err(|_| libc::EIO)?;
+            plain_chunk.zeroize();
 
             file.seek(SeekFrom::Start(cipher_offset))
                 .map_err(|e| io_err_to_errno(&e))?;
@@ -1636,7 +1898,7 @@ impl FsInner {
 
             if old_total_chunks == 0 {
                 // Expanding from empty file (0 plaintext bytes)
-                let zeros = vec![0u8; CHUNK_PLAIN_SIZE];
+                let mut zeros = Zeroizing::new(vec![0u8; CHUNK_PLAIN_SIZE]);
                 for gap_idx in 0..new_last_idx {
                     let cipher_chunk = self
                         .engine
@@ -1648,12 +1910,14 @@ impl FsInner {
                     file.write_all(&cipher_chunk)
                         .map_err(|e| io_err_to_errno(&e))?;
                 }
+                zeros.zeroize();
 
-                let last_zeros = vec![0u8; len_in_last];
+                let mut last_zeros = Zeroizing::new(vec![0u8; len_in_last]);
                 let cipher_chunk = self
                     .engine
                     .encrypt_chunk_v3(&file_id, new_last_idx, true, &last_zeros)
                     .map_err(|_| libc::EIO)?;
+                last_zeros.zeroize();
                 let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset_v3(new_last_idx);
                 file.seek(SeekFrom::Start(cipher_offset))
                     .map_err(|e| io_err_to_errno(&e))?;
@@ -1677,10 +1941,11 @@ impl FsInner {
                 file.read_exact(&mut cipher_buf)
                     .map_err(|e| io_err_to_errno(&e))?;
 
-                let mut old_last_plain = self
-                    .engine
-                    .decrypt_chunk_v3(&file_id, old_last_idx, true, &cipher_buf)
-                    .map_err(|_| libc::EIO)?;
+                let mut old_last_plain = Zeroizing::new(
+                    self.engine
+                        .decrypt_chunk_v3(&file_id, old_last_idx, true, &cipher_buf)
+                        .map_err(|_| libc::EIO)?,
+                );
 
                 if new_last_idx == old_last_idx {
                     old_last_plain.resize(len_in_last, 0u8);
@@ -1688,6 +1953,7 @@ impl FsInner {
                         .engine
                         .encrypt_chunk_v3(&file_id, old_last_idx, true, &old_last_plain)
                         .map_err(|_| libc::EIO)?;
+                    old_last_plain.zeroize();
 
                     file.seek(SeekFrom::Start(old_cipher_offset))
                         .map_err(|e| io_err_to_errno(&e))?;
@@ -1702,6 +1968,7 @@ impl FsInner {
                         .engine
                         .encrypt_chunk_v3(&file_id, old_last_idx, false, &old_last_plain)
                         .map_err(|_| libc::EIO)?;
+                    old_last_plain.zeroize();
 
                     file.seek(SeekFrom::Start(old_cipher_offset))
                         .map_err(|e| io_err_to_errno(&e))?;
@@ -1709,26 +1976,27 @@ impl FsInner {
                         .map_err(|e| io_err_to_errno(&e))?;
 
                     // Fill middle gap chunks
-                    let zeros = vec![0u8; CHUNK_PLAIN_SIZE];
+                    let mut zeros = Zeroizing::new(vec![0u8; CHUNK_PLAIN_SIZE]);
                     for gap_idx in (old_last_idx + 1)..new_last_idx {
                         let cipher_chunk = self
                             .engine
                             .encrypt_chunk_v3(&file_id, gap_idx, false, &zeros)
                             .map_err(|_| libc::EIO)?;
-                        let cipher_offset =
-                            CryptoEngine::chunk_offset_to_cipher_offset_v3(gap_idx);
+                        let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset_v3(gap_idx);
                         file.seek(SeekFrom::Start(cipher_offset))
                             .map_err(|e| io_err_to_errno(&e))?;
                         file.write_all(&cipher_chunk)
                             .map_err(|e| io_err_to_errno(&e))?;
                     }
+                    zeros.zeroize();
 
                     // Write new last chunk
-                    let last_zeros = vec![0u8; len_in_last];
+                    let mut last_zeros = Zeroizing::new(vec![0u8; len_in_last]);
                     let cipher_chunk = self
                         .engine
                         .encrypt_chunk_v3(&file_id, new_last_idx, true, &last_zeros)
                         .map_err(|_| libc::EIO)?;
+                    last_zeros.zeroize();
                     let cipher_offset =
                         CryptoEngine::chunk_offset_to_cipher_offset_v3(new_last_idx);
                     file.seek(SeekFrom::Start(cipher_offset))
@@ -1746,17 +2014,18 @@ impl FsInner {
 
     /// Truncates a file to the desired plaintext length in Format v3
     pub fn truncate_file(&self, raw_path: &Path, new_plain_size: u64) -> Result<(), i32> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(raw_path)
-            .map_err(|e| io_err_to_errno(&e))?;
+        let mut file = open_raw_readwrite(raw_path, true).map_err(|e| io_err_to_errno(&e))?;
         self.truncate_file_inner(&mut file, raw_path, new_plain_size)
     }
 
     fn do_lookup(&self, parent: u64, name: &str, guard: ReplyGuard<ReplyEntry>) {
+        if let Err(e) = validate_entry_name(name) {
+            if let Some(r) = guard.take() {
+                r.error(e);
+            }
+            return;
+        }
+
         let parent_path = match self.inodes.read().get_path(parent) {
             Some(p) => p,
             None => {
@@ -1832,8 +2101,7 @@ impl FsInner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn do_setattr(
+    pub fn setattr_inner(
         &self,
         ino: u64,
         fh: Option<u64>,
@@ -1841,34 +2109,36 @@ impl FsInner {
         size: Option<u64>,
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
-        guard: ReplyGuard<ReplyAttr>,
-    ) {
-        let path = match self.inodes.read().get_path(ino) {
-            Some(p) => p,
-            None => {
-                if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
-                }
-                return;
-            }
-        };
-
-        let raw_path = match self.to_raw_path(&path) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(r) = guard.take() {
-                    r.error(e);
-                }
-                return;
-            }
-        };
+    ) -> Result<FileAttr, i32> {
+        let path = self.inodes.read().get_path(ino).ok_or(libc::ENOENT)?;
+        let raw_path = self.to_raw_path(&path)?;
 
         self.inode_locks.with_locks(&[ino], || {
             if let Some(m) = mode {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&raw_path, fs::Permissions::from_mode(m));
+                    let perm = fs::Permissions::from_mode(m & 0o7777);
+                    let meta = fs::symlink_metadata(&raw_path).map_err(|e| io_err_to_errno(&e))?;
+                    if meta.file_type().is_symlink() {
+                        // Never follow symlinks on chmod.
+                    } else if meta.is_dir() {
+                        let dir_fd =
+                            open_raw_dir_readonly(&raw_path).map_err(|e| io_err_to_errno(&e))?;
+                        dir_fd
+                            .set_permissions(perm)
+                            .map_err(|e| io_err_to_errno(&e))?;
+                    } else if let Some(handle) =
+                        fh.filter(|&v| v != 0).and_then(|v| self.handles.get(v))
+                    {
+                        let file = handle.lock();
+                        file.set_permissions(perm)
+                            .map_err(|e| io_err_to_errno(&e))?;
+                    } else {
+                        let file = open_raw_readonly(&raw_path).map_err(|e| io_err_to_errno(&e))?;
+                        file.set_permissions(perm)
+                            .map_err(|e| io_err_to_errno(&e))?;
+                    }
                 }
             }
 
@@ -1878,6 +2148,7 @@ impl FsInner {
                     time_or_now_to_timespec(mtime),
                 ];
                 if let Ok(c_raw_path) = std::ffi::CString::new(raw_path.as_os_str().as_bytes()) {
+                    // SAFETY: `c_raw_path` is a valid NUL-terminated path and `times` is a 2-element `libc::timespec` array.
                     unsafe {
                         libc::utimensat(
                             libc::AT_FDCWD,
@@ -1890,40 +2161,46 @@ impl FsInner {
             }
 
             if let Some(target_size) = size {
-                let res = if let Some(fh_val) = fh.filter(|&v| v != 0) {
+                if let Some(fh_val) = fh.filter(|&v| v != 0) {
                     if let Some(handle) = self.handles.get(fh_val) {
                         let mut file = handle.lock();
-                        self.truncate_file_inner(&mut file, &raw_path, target_size)
+                        self.truncate_file_inner(&mut file, &raw_path, target_size)?;
                     } else {
-                        self.truncate_file(&raw_path, target_size)
+                        self.truncate_file(&raw_path, target_size)?;
                     }
                 } else {
-                    self.truncate_file(&raw_path, target_size)
-                };
-
-                if let Err(e) = res {
-                    if let Some(r) = guard.take() {
-                        r.error(e);
-                    }
-                    return;
+                    self.truncate_file(&raw_path, target_size)?;
                 }
             }
 
-            match fs::symlink_metadata(&raw_path) {
-                Ok(meta) => {
-                    let attr = self.build_file_attr(ino, &raw_path, &meta);
-                    if let Some(r) = guard.take() {
-                        r.attr(&TTL, &attr);
-                    }
-                }
-                Err(err) => {
-                    let errno = io_err_to_errno(&err);
-                    if let Some(r) = guard.take() {
-                        r.error(errno);
-                    }
+            let meta = fs::symlink_metadata(&raw_path).map_err(|e| io_err_to_errno(&e))?;
+            Ok(self.build_file_attr(ino, &raw_path, &meta))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn do_setattr(
+        &self,
+        ino: u64,
+        fh: Option<u64>,
+        mode: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        guard: ReplyGuard<ReplyAttr>,
+    ) {
+        match self.setattr_inner(ino, fh, mode, size, atime, mtime) {
+            Ok(attr) => {
+                if let Some(r) = guard.take() {
+                    r.attr(&TTL, &attr);
                 }
             }
-        });
+            Err(errno) => {
+                if let Some(r) = guard.take() {
+                    r.error(errno);
+                }
+            }
+        }
     }
 
     fn do_readdir(&self, ino: u64, offset: i64, guard: ReplyGuard<ReplyDirectory>) {
@@ -1995,10 +2272,13 @@ impl FsInner {
 
             let plain_file_name = if is_longname_file(&raw_file_name) {
                 let sidecar_path = raw_dir.join(longname_sidecar_for(&raw_file_name));
-                let sidecar_content = match fs::read_to_string(&sidecar_path) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                };
+                let mut sidecar_content = String::new();
+                let read_ok = open_raw_readonly(&sidecar_path)
+                    .and_then(|mut f| f.read_to_string(&mut sidecar_content))
+                    .is_ok();
+                if !read_ok {
+                    continue;
+                }
                 let enc_name = sidecar_content.trim();
                 if hash_long_cipher_name(enc_name) != raw_file_name {
                     continue;
@@ -2044,7 +2324,12 @@ impl FsInner {
         index += 1;
 
         if offset < index {
-            let parent_ino = FUSE_ROOT_ID;
+            let parent_ino = if dir_path.as_os_str().is_empty() {
+                FUSE_ROOT_ID
+            } else {
+                let p = dir_path.parent().unwrap_or_else(|| Path::new(""));
+                self.inodes.write().get_or_insert_ino(p.to_path_buf())
+            };
             if reply.add(parent_ino, index, FileType::Directory, "..") {
                 reply.ok();
                 return;
@@ -2062,60 +2347,41 @@ impl FsInner {
         reply.ok();
     }
 
-    fn do_open(&self, ino: u64, flags: i32, guard: ReplyGuard<ReplyOpen>) {
-        let path = match self.inodes.read().get_path(ino) {
-            Some(p) => p,
-            None => {
-                if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
-                }
-                return;
-            }
-        };
-
-        let raw_path = match self.to_raw_path(&path) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(r) = guard.take() {
-                    r.error(e);
-                }
-                return;
-            }
-        };
+    pub fn open_inner(&self, ino: u64, flags: i32) -> Result<u64, i32> {
+        let path = self.inodes.read().get_path(ino).ok_or(libc::ENOENT)?;
+        let raw_path = self.to_raw_path(&path)?;
 
         let acc_mode = flags & libc::O_ACCMODE;
         let want_write = acc_mode == libc::O_WRONLY || acc_mode == libc::O_RDWR;
 
-        let file = if !want_write {
-            match OpenOptions::new().read(true).open(&raw_path) {
-                Ok(f) => f,
-                Err(err) => {
-                    let errno = io_err_to_errno(&err);
-                    if let Some(r) = guard.take() {
-                        r.error(errno);
-                    }
-                    return;
-                }
-            }
+        let mut file = if !want_write {
+            open_raw_readonly(&raw_path).map_err(|e| io_err_to_errno(&e))?
         } else {
-            match OpenOptions::new().read(true).write(true).open(&raw_path) {
-                Ok(f) => f,
-                Err(_) => match OpenOptions::new().read(true).open(&raw_path) {
-                    Ok(f) => f,
-                    Err(err) => {
-                        let errno = io_err_to_errno(&err);
-                        if let Some(r) = guard.take() {
-                            r.error(errno);
-                        }
-                        return;
-                    }
-                },
-            }
+            open_raw_readwrite(&raw_path, false).map_err(|e| io_err_to_errno(&e))?
         };
 
-        let fh = self.handles.insert(file);
-        if let Some(r) = guard.take() {
-            r.opened(fh, 0);
+        if want_write && (flags & libc::O_TRUNC) != 0 {
+            self.inode_locks
+                .with_locks(&[ino], || self.truncate_file_inner(&mut file, &raw_path, 0))?;
+        }
+
+        Ok(self.handles.insert(file))
+    }
+
+    fn do_open(&self, ino: u64, flags: i32, guard: ReplyGuard<ReplyOpen>) {
+        match self.open_inner(ino, flags) {
+            Ok(fh) => {
+                if let Some(r) = guard.take() {
+                    r.opened(fh, 0);
+                } else {
+                    self.handles.remove(fh);
+                }
+            }
+            Err(errno) => {
+                if let Some(r) = guard.take() {
+                    r.error(errno);
+                }
+            }
         }
     }
 
@@ -2153,10 +2419,11 @@ impl FsInner {
             };
 
             match result {
-                Ok(data) => {
+                Ok(mut data) => {
                     if let Some(r) = guard.take() {
                         r.data(&data);
                     }
+                    data.zeroize();
                 }
                 Err(e) => {
                     if let Some(r) = guard.take() {
@@ -2172,12 +2439,13 @@ impl FsInner {
         ino: u64,
         fh: u64,
         offset: u64,
-        data: Vec<u8>,
+        mut data: Vec<u8>,
         guard: ReplyGuard<ReplyWrite>,
     ) {
         let path = match self.inodes.read().get_path(ino) {
             Some(p) => p,
             None => {
+                data.zeroize();
                 if let Some(r) = guard.take() {
                     r.error(libc::ENOENT);
                 }
@@ -2188,6 +2456,7 @@ impl FsInner {
         let raw_path = match self.to_raw_path(&path) {
             Ok(p) => p,
             Err(e) => {
+                data.zeroize();
                 if let Some(r) = guard.take() {
                     r.error(e);
                 }
@@ -2206,6 +2475,7 @@ impl FsInner {
             } else {
                 self.write_payload(&raw_path, offset, &data)
             };
+            data.zeroize();
 
             match result {
                 Ok(written) => {
@@ -2222,174 +2492,181 @@ impl FsInner {
         });
     }
 
-    fn do_create(&self, parent: u64, name: &str, flags: i32, guard: ReplyGuard<ReplyCreate>) {
-        let parent_path = match self.inodes.read().get_path(parent) {
-            Some(p) => p,
-            None => {
-                if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
-                }
-                return;
-            }
-        };
-
+    pub fn create_inner(
+        &self,
+        parent: u64,
+        name: &str,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+    ) -> Result<(FileAttr, u64), i32> {
+        validate_entry_name(name)?;
+        let parent_path = self.inodes.read().get_path(parent).ok_or(libc::ENOENT)?;
         let child_path = parent_path.join(name);
 
-        self.inode_locks.with_locks(&[parent], || {
-            let raw_child = match self.to_raw_path(&child_path) {
-                Ok(p) => p,
-                Err(e) => {
-                    if let Some(r) = guard.take() {
-                        r.error(e);
-                    }
-                    return;
-                }
-            };
+        let mut lock_inos = vec![parent];
+        if let Some(&existing_ino) = self.inodes.read().path_to_ino.get(&child_path) {
+            lock_inos.push(existing_ino);
+        }
 
-            let (v3_header, _) = self.engine.create_v3_header();
+        self.inode_locks.with_locks(&lock_inos, || {
+            let raw_child = self.to_raw_path_for_write(&child_path)?;
+            let effective_mode = (mode & !umask) & 0o7777;
             let is_excl = (flags & libc::O_EXCL) != 0;
-            let open_res = if is_excl {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&raw_child)
-            } else {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&raw_child)
-            };
+            let acc_mode = flags & libc::O_ACCMODE;
+            let want_write = acc_mode == libc::O_WRONLY || acc_mode == libc::O_RDWR;
 
-            let mut file = match open_res {
-                Ok(f) => f,
-                Err(err) => {
-                    let errno = io_err_to_errno(&err);
-                    if let Some(r) = guard.take() {
-                        r.error(errno);
+            let file = match open_raw_create(&raw_child, true, Some(effective_mode)) {
+                Ok(mut f) => {
+                    let (v3_header, _) = self.engine.create_v3_header();
+                    if let Err(err) = f.write_all(&v3_header) {
+                        let _ = fs::remove_file(&raw_child);
+                        return Err(io_err_to_errno(&err));
                     }
-                    return;
-                }
-            };
 
-            if let Err(err) = file.write_all(&v3_header) {
-                let errno = io_err_to_errno(&err);
-                if let Some(r) = guard.take() {
-                    r.error(errno);
-                }
-                return;
-            }
-
-            let raw_parent = match raw_child.parent() {
-                Some(p) => p,
-                None => &self.raw_root,
-            };
-            if let Err(errno) = self.write_longname_sidecar_if_needed(raw_parent, &parent_path, name) {
-                let _ = fs::remove_file(&raw_child);
-                if let Some(r) = guard.take() {
-                    r.error(errno);
-                }
-                return;
-            }
-
-            let meta = match fs::symlink_metadata(&raw_child) {
-                Ok(m) => m,
-                Err(err) => {
-                    let errno = io_err_to_errno(&err);
-                    if let Some(r) = guard.take() {
-                        r.error(errno);
+                    let raw_parent = match raw_child.parent() {
+                        Some(p) => p,
+                        None => &self.raw_root,
+                    };
+                    if let Err(errno) =
+                        self.write_longname_sidecar_if_needed(raw_parent, &parent_path, name)
+                    {
+                        let _ = fs::remove_file(&raw_child);
+                        return Err(errno);
                     }
-                    return;
+                    f
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && !is_excl => {
+                    if (flags & libc::O_TRUNC) != 0 {
+                        let mut f = open_raw_readwrite(&raw_child, false)
+                            .map_err(|e| io_err_to_errno(&e))?;
+                        self.truncate_file_inner(&mut f, &raw_child, 0)?;
+                        f
+                    } else if want_write {
+                        let mut f = open_raw_readwrite(&raw_child, false)
+                            .map_err(|e| io_err_to_errno(&e))?;
+                        if f.metadata().map_err(|e| io_err_to_errno(&e))?.len() == 0 {
+                            self.ensure_v3_file(&mut f, &raw_child)?;
+                        }
+                        f
+                    } else {
+                        open_raw_readonly(&raw_child).map_err(|e| io_err_to_errno(&e))?
+                    }
+                }
+                Err(err) => return Err(io_err_to_errno(&err)),
             };
 
+            let meta = fs::symlink_metadata(&raw_child).map_err(|e| io_err_to_errno(&e))?;
             let ino = self.inodes.write().get_or_insert_ino(child_path);
             let attr = self.build_file_attr(ino, &raw_child, &meta);
             let fh = self.handles.insert(file);
-
-            if let Some(r) = guard.take() {
-                r.created(&TTL, &attr, 0, fh, 0);
-            }
-        });
+            Ok((attr, fh))
+        })
     }
 
-    fn do_mkdir(&self, parent: u64, name: &str, guard: ReplyGuard<ReplyEntry>) {
-        let parent_path = match self.inodes.read().get_path(parent) {
-            Some(p) => p,
-            None => {
+    fn do_create(
+        &self,
+        parent: u64,
+        name: &str,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        guard: ReplyGuard<ReplyCreate>,
+    ) {
+        match self.create_inner(parent, name, mode, umask, flags) {
+            Ok((attr, fh)) => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.created(&TTL, &attr, 0, fh, 0);
+                } else {
+                    self.handles.remove(fh);
                 }
-                return;
             }
-        };
+            Err(errno) => {
+                if let Some(r) = guard.take() {
+                    r.error(errno);
+                }
+            }
+        }
+    }
 
+    pub fn mkdir_inner(
+        &self,
+        parent: u64,
+        name: &str,
+        mode: u32,
+        umask: u32,
+    ) -> Result<FileAttr, i32> {
+        validate_entry_name(name)?;
+        let parent_path = self.inodes.read().get_path(parent).ok_or(libc::ENOENT)?;
         let child_path = parent_path.join(name);
-        let raw_child = match self.to_raw_path(&child_path) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(r) = guard.take() {
-                    r.error(e);
-                }
-                return;
-            }
-        };
 
         self.inode_locks.with_locks(&[parent], || {
-            if let Err(err) = fs::create_dir_all(&raw_child) {
-                let errno = io_err_to_errno(&err);
-                if let Some(r) = guard.take() {
-                    r.error(errno);
-                }
-                return;
+            let raw_child = self.to_raw_path_for_write(&child_path)?;
+            let effective_mode = (mode & !umask) & 0o7777;
+
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(effective_mode);
             }
+            builder
+                .create(&raw_child)
+                .map_err(|e| io_err_to_errno(&e))?;
 
             if let Err(errno) = self.get_or_create_dir_id(&raw_child, &child_path, true) {
-                if let Some(r) = guard.take() {
-                    r.error(errno);
-                }
-                return;
+                let _ = fs::remove_dir(&raw_child);
+                return Err(errno);
             }
 
             let raw_parent = match raw_child.parent() {
                 Some(p) => p,
                 None => &self.raw_root,
             };
-            if let Err(errno) = self.write_longname_sidecar_if_needed(raw_parent, &parent_path, name) {
+            if let Err(errno) =
+                self.write_longname_sidecar_if_needed(raw_parent, &parent_path, name)
+            {
+                let _ = fs::remove_file(raw_child.join(DIRIV_FILENAME));
                 let _ = fs::remove_dir(&raw_child);
+                self.dir_ids.write().remove(&child_path);
+                return Err(errno);
+            }
+
+            let meta = fs::symlink_metadata(&raw_child).map_err(|e| io_err_to_errno(&e))?;
+            let ino = self.inodes.write().get_or_insert_ino(child_path);
+            Ok(self.build_file_attr(ino, &raw_child, &meta))
+        })
+    }
+
+    fn do_mkdir(
+        &self,
+        parent: u64,
+        name: &str,
+        mode: u32,
+        umask: u32,
+        guard: ReplyGuard<ReplyEntry>,
+    ) {
+        match self.mkdir_inner(parent, name, mode, umask) {
+            Ok(attr) => {
+                if let Some(r) = guard.take() {
+                    r.entry(&TTL, &attr, 0);
+                }
+            }
+            Err(errno) => {
                 if let Some(r) = guard.take() {
                     r.error(errno);
                 }
-                return;
             }
-
-            let meta = match fs::symlink_metadata(&raw_child) {
-                Ok(m) => m,
-                Err(err) => {
-                    let errno = io_err_to_errno(&err);
-                    if let Some(r) = guard.take() {
-                        r.error(errno);
-                    }
-                    return;
-                }
-            };
-
-            let ino = self.inodes.write().get_or_insert_ino(child_path);
-            let attr = self.build_file_attr(ino, &raw_child, &meta);
-            if let Some(r) = guard.take() {
-                r.entry(&TTL, &attr, 0);
-            }
-        });
+        }
     }
 
     pub fn unlink_inner(&self, parent: u64, name: &str) -> Result<(), i32> {
+        validate_entry_name(name)?;
         let parent_path = self.inodes.read().get_path(parent).ok_or(libc::ENOENT)?;
         let child_path = parent_path.join(name);
-        let raw_child = self.to_raw_path(&child_path)?;
 
         self.inode_locks.with_locks(&[parent], || {
+            let raw_child = self.to_raw_path(&child_path)?;
             let is_regular_file = match fs::symlink_metadata(&raw_child) {
                 Ok(meta) => meta.is_file(),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -2447,6 +2724,13 @@ impl FsInner {
     }
 
     fn do_rmdir(&self, parent: u64, name: &str, guard: ReplyGuard<ReplyEmpty>) {
+        if let Err(e) = validate_entry_name(name) {
+            if let Some(r) = guard.take() {
+                r.error(e);
+            }
+            return;
+        }
+
         let parent_path = match self.inodes.read().get_path(parent) {
             Some(p) => p,
             None => {
@@ -2458,17 +2742,18 @@ impl FsInner {
         };
 
         let child_path = parent_path.join(name);
-        let raw_child = match self.to_raw_path(&child_path) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(r) = guard.take() {
-                    r.error(e);
-                }
-                return;
-            }
-        };
 
         self.inode_locks.with_locks(&[parent], || {
+            let raw_child = match self.to_raw_path(&child_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(r) = guard.take() {
+                        r.error(e);
+                    }
+                    return;
+                }
+            };
+
             let read_entries = match fs::read_dir(&raw_child) {
                 Ok(e) => e,
                 Err(err) => {
@@ -2507,7 +2792,7 @@ impl FsInner {
                 } else if is_longname_sidecar(&file_name_str) {
                     let main_file_name = file_name_str.trim_end_matches(LONGNAME_SUFFIX);
                     let main_file_path = raw_child.join(main_file_name);
-                    if main_file_path.exists() {
+                    if fs::symlink_metadata(&main_file_path).is_ok() {
                         has_user_files = true;
                         break;
                     } else {
@@ -2538,7 +2823,8 @@ impl FsInner {
                     std::thread::sleep(Duration::from_millis(100));
                     remove_res = fs::remove_dir(&raw_child);
                     if remove_res.is_ok()
-                        || remove_res.as_ref().err().map(|e| e.kind()) == Some(std::io::ErrorKind::NotFound)
+                        || remove_res.as_ref().err().map(|e| e.kind())
+                            == Some(std::io::ErrorKind::NotFound)
                     {
                         break;
                     }
@@ -2556,7 +2842,9 @@ impl FsInner {
             }
 
             self.remove_longname_sidecar_if_any(&raw_child);
-            self.dir_ids.write().retain(|k, _| !k.starts_with(&child_path));
+            self.dir_ids
+                .write()
+                .retain(|k, _| !k.starts_with(&child_path));
             self.inodes.write().remove(&child_path);
             if let Some(r) = guard.take() {
                 r.ok();
@@ -2564,144 +2852,89 @@ impl FsInner {
         });
     }
 
-    fn do_rename(
+    pub fn rename_inner(
         &self,
         parent: u64,
         name: &str,
         newparent: u64,
         newname: &str,
         flags: u32,
-        guard: ReplyGuard<ReplyEmpty>,
-    ) {
-        let parent_path = match self.inodes.read().get_path(parent) {
-            Some(p) => p,
-            None => {
-                if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
-                }
-                return;
-            }
-        };
-        let newparent_path = match self.inodes.read().get_path(newparent) {
-            Some(p) => p,
-            None => {
-                if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
-                }
-                return;
-            }
-        };
+    ) -> Result<(), i32> {
+        validate_entry_name(name)?;
+        validate_entry_name(newname)?;
+
+        let parent_path = self.inodes.read().get_path(parent).ok_or(libc::ENOENT)?;
+        let newparent_path = self.inodes.read().get_path(newparent).ok_or(libc::ENOENT)?;
 
         let old_child = parent_path.join(name);
         let new_child = newparent_path.join(newname);
 
         if old_child == new_child {
-            if let Some(r) = guard.take() {
-                r.ok();
-            }
-            return;
+            return Ok(());
         }
-
-        let raw_old = match self.to_raw_path(&old_child) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(r) = guard.take() {
-                    r.error(e);
-                }
-                return;
-            }
-        };
-        let raw_new = match self.to_raw_path(&new_child) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(r) = guard.take() {
-                    r.error(e);
-                }
-                return;
-            }
-        };
 
         if flags != 0 {
             #[cfg(target_os = "linux")]
             {
                 let noreplace = libc::RENAME_NOREPLACE;
                 if (flags & !noreplace) != 0 {
-                    if let Some(r) = guard.take() {
-                        r.error(libc::EINVAL);
-                    }
-                    return;
-                }
-                if (flags & noreplace) != 0 && raw_new.exists() {
-                    if let Some(r) = guard.take() {
-                        r.error(libc::EEXIST);
-                    }
-                    return;
+                    return Err(libc::EINVAL);
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                if let Some(r) = guard.take() {
-                    r.error(libc::EINVAL);
-                }
-                return;
+                return Err(libc::EINVAL);
             }
         }
 
-        self.inode_locks.with_locks(&[parent, newparent], || {
+        let mut lock_inos = vec![parent, newparent];
+        {
+            let inodes = self.inodes.read();
+            if let Some(&src_ino) = inodes.path_to_ino.get(&old_child) {
+                lock_inos.push(src_ino);
+            }
+            if let Some(&dst_ino) = inodes.path_to_ino.get(&new_child) {
+                lock_inos.push(dst_ino);
+            }
+        }
+
+        self.inode_locks.with_locks(&lock_inos, || {
+            let raw_old = self.to_raw_path(&old_child)?;
+            let raw_new = self.to_raw_path_for_write(&new_child)?;
+
+            let old_meta = fs::symlink_metadata(&raw_old).map_err(|e| io_err_to_errno(&e))?;
+
             #[cfg(target_os = "linux")]
-            if flags != 0 && (flags & libc::RENAME_NOREPLACE) != 0 && raw_new.exists() {
-                if let Some(r) = guard.take() {
-                    r.error(libc::EEXIST);
+            if flags != 0 && (flags & libc::RENAME_NOREPLACE) != 0 {
+                match fs::symlink_metadata(&raw_new) {
+                    Ok(_) => return Err(libc::EEXIST),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_err_to_errno(&e)),
                 }
-                return;
             }
 
-            let is_symlink = fs::symlink_metadata(&raw_old)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
+            let is_symlink = old_meta.file_type().is_symlink();
 
             if is_symlink && parent != newparent {
                 // O2: Symlinks are cryptographically bound to parent directory via AAD (dir_id).
                 // Re-encrypt symlink under new parent directory's dir_id.
-                let plain_target = match self.read_symlink(&old_child) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if let Some(r) = guard.take() {
-                            r.error(e);
-                        }
-                        return;
-                    }
-                };
-
-                if let Err(e) = self.create_symlink(&newparent_path, newname, &plain_target) {
-                    if let Some(r) = guard.take() {
-                        r.error(e);
-                    }
-                    return;
-                }
-
+                let plain_target = self.read_symlink(&old_child)?;
+                self.create_symlink(&newparent_path, newname, &plain_target)?;
                 let _ = fs::remove_file(&raw_old);
                 self.remove_longname_sidecar_if_any(&raw_old);
             } else {
-                if let Err(err) = fs::rename(&raw_old, &raw_new) {
-                    let errno = io_err_to_errno(&err);
-                    if let Some(r) = guard.take() {
-                        r.error(errno);
-                    }
-                    return;
-                }
+                fs::rename(&raw_old, &raw_new).map_err(|e| io_err_to_errno(&e))?;
 
                 let raw_new_parent = match raw_new.parent() {
                     Some(p) => p,
                     None => &self.raw_root,
                 };
-                if let Err(errno) = self.write_longname_sidecar_if_needed(raw_new_parent, &newparent_path, newname) {
+                if let Err(errno) =
+                    self.write_longname_sidecar_if_needed(raw_new_parent, &newparent_path, newname)
+                {
                     // O3: Rollback rename if sidecar creation fails
                     let _ = fs::rename(&raw_new, &raw_old);
-                    if let Some(r) = guard.take() {
-                        r.error(errno);
-                    }
-                    return;
+                    return Err(errno);
                 }
 
                 self.remove_longname_sidecar_if_any(&raw_old);
@@ -2710,6 +2943,9 @@ impl FsInner {
             self.inodes.write().rename(&old_child, new_child.clone());
             {
                 let mut dir_ids = self.dir_ids.write();
+                dir_ids.retain(|k, _| {
+                    k.as_path() != new_child.as_path() && !k.starts_with(&new_child)
+                });
                 let keys_to_update: Vec<(PathBuf, String)> = dir_ids
                     .iter()
                     .filter(|(k, _)| k.starts_with(&old_child))
@@ -2725,10 +2961,31 @@ impl FsInner {
                 }
             }
 
-            if let Some(r) = guard.take() {
-                r.ok();
+            Ok(())
+        })
+    }
+
+    fn do_rename(
+        &self,
+        parent: u64,
+        name: &str,
+        newparent: u64,
+        newname: &str,
+        flags: u32,
+        guard: ReplyGuard<ReplyEmpty>,
+    ) {
+        match self.rename_inner(parent, name, newparent, newname, flags) {
+            Ok(()) => {
+                if let Some(r) = guard.take() {
+                    r.ok();
+                }
             }
-        });
+            Err(errno) => {
+                if let Some(r) = guard.take() {
+                    r.error(errno);
+                }
+            }
+        }
     }
 
     fn do_statfs(&self, guard: ReplyGuard<ReplyStatfs>) {
@@ -2742,6 +2999,7 @@ impl FsInner {
             }
         };
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is a valid NUL-terminated path string and `stat` is a valid mutable `libc::statfs` buffer.
         let ret = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
         if ret == 0 {
             if let Some(r) = guard.take() {
@@ -2756,10 +3014,8 @@ impl FsInner {
                     stat.f_frsize as u32,
                 );
             }
-        } else {
-            if let Some(r) = guard.take() {
-                r.error(libc::EIO);
-            }
+        } else if let Some(r) = guard.take() {
+            r.error(libc::EIO);
         }
     }
 
@@ -2770,6 +3026,13 @@ impl FsInner {
         target: &Path,
         guard: ReplyGuard<ReplyEntry>,
     ) {
+        if let Err(e) = validate_entry_name(link_name) {
+            if let Some(r) = guard.take() {
+                r.error(e);
+            }
+            return;
+        }
+
         let parent_path = match self.inodes.read().get_path(parent) {
             Some(p) => p,
             None => {
@@ -2791,22 +3054,23 @@ impl FsInner {
         };
 
         let child_path = parent_path.join(link_name);
-        let raw_child = match self.to_raw_path(&child_path) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(r) = guard.take() {
-                    r.error(e);
-                }
-                return;
-            }
-        };
-
-        let raw_parent = match raw_child.parent() {
-            Some(p) => p,
-            None => &self.raw_root,
-        };
 
         self.inode_locks.with_locks(&[parent], || {
+            let raw_child = match self.to_raw_path_for_write(&child_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(r) = guard.take() {
+                        r.error(e);
+                    }
+                    return;
+                }
+            };
+
+            let raw_parent = match raw_child.parent() {
+                Some(p) => p,
+                None => &self.raw_root,
+            };
+
             let parent_dir_id = match self.get_or_create_dir_id(raw_parent, &parent_path, true) {
                 Ok(id) => id,
                 Err(e) => {
@@ -2817,7 +3081,8 @@ impl FsInner {
                 }
             };
 
-            let enc_target = match encrypt_filename(&self.engine, target_str, Some(&parent_dir_id)) {
+            let enc_target = match encrypt_filename(&self.engine, target_str, Some(&parent_dir_id))
+            {
                 Ok(t) => t,
                 Err(_) => {
                     if let Some(r) = guard.take() {
@@ -2845,7 +3110,9 @@ impl FsInner {
                 return;
             }
 
-            if let Err(errno) = self.write_longname_sidecar_if_needed(raw_parent, &parent_path, link_name) {
+            if let Err(errno) =
+                self.write_longname_sidecar_if_needed(raw_parent, &parent_path, link_name)
+            {
                 let _ = fs::remove_file(&raw_child);
                 if let Some(r) = guard.take() {
                     r.error(errno);
@@ -2931,19 +3198,21 @@ impl FsInner {
             }
         };
 
-        let plain_target = match decrypt_filename(&self.engine, enc_target_str, Some(&parent_dir_id)) {
-            Ok(s) => s,
-            Err(_) => {
-                if let Some(r) = guard.take() {
-                    r.error(libc::EIO);
+        let mut plain_target =
+            match decrypt_filename(&self.engine, enc_target_str, Some(&parent_dir_id)) {
+                Ok(s) => s,
+                Err(_) => {
+                    if let Some(r) = guard.take() {
+                        r.error(libc::EIO);
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
 
         if let Some(r) = guard.take() {
             r.data(plain_target.as_bytes());
         }
+        plain_target.zeroize();
     }
 }
 
@@ -2997,7 +3266,7 @@ pub fn ensure_v3_file_direct(
         (plain_total - 1) / (CHUNK_PLAIN_SIZE as u64) + 1
     };
 
-    // Pass 1 — Verification (Doğrulama): verify every v2 chunk MAC and drop plaintext immediately.
+    // Pass 1 — Verification: verify every v2 chunk MAC and zeroize plaintext immediately.
     for chunk_idx in 0..total_chunks {
         let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset(chunk_idx);
         let avail = (raw_len - cipher_offset) as usize;
@@ -3012,13 +3281,15 @@ pub fn ensure_v3_file_direct(
             .map_err(|e| io_err_to_errno(&e))?;
 
         let chunk_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, chunk_idx);
-        let plain_chunk = engine
-            .decrypt_chunk(&chunk_nonce, &cipher_buf)
-            .map_err(|_| libc::EIO)?;
-        drop(plain_chunk);
+        let mut plain_chunk = Zeroizing::new(
+            engine
+                .decrypt_chunk(&chunk_nonce, &cipher_buf)
+                .map_err(|_| libc::EIO)?,
+        );
+        plain_chunk.zeroize();
     }
 
-    // Pass 2 — Streaming Write (Akışkan Yazma): write 64-byte v3 header and stream each chunk directly to disk.
+    // Pass 2 — Streaming Write: write 64-byte v3 header and stream each chunk directly to disk.
     let (v3_header, file_id) = engine.create_v3_header();
 
     let rand_val = SystemTime::now()
@@ -3027,12 +3298,7 @@ pub fn ensure_v3_file_direct(
         .unwrap_or(0);
     let tmp_path = raw_path.with_extension(format!("aks3.tmp.{}.{}", std::process::id(), rand_val));
     let write_res = (|| -> Result<(), i32> {
-        let mut tmp = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| io_err_to_errno(&e))?;
+        let mut tmp = open_raw_create(&tmp_path, true, None).map_err(|e| io_err_to_errno(&e))?;
 
         tmp.write_all(&v3_header).map_err(|e| io_err_to_errno(&e))?;
 
@@ -3047,25 +3313,25 @@ pub fn ensure_v3_file_direct(
                 .map_err(|e| io_err_to_errno(&e))?;
 
             let chunk_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, chunk_idx);
-            let plain_chunk = engine
-                .decrypt_chunk(&chunk_nonce, &cipher_buf)
-                .map_err(|_| libc::EIO)?;
+            let mut plain_chunk = Zeroizing::new(
+                engine
+                    .decrypt_chunk(&chunk_nonce, &cipher_buf)
+                    .map_err(|_| libc::EIO)?,
+            );
 
             let is_last = (chunk_idx + 1) == total_chunks;
             let cipher_chunk = engine
                 .encrypt_chunk_v3(&file_id, chunk_idx, is_last, &plain_chunk)
                 .map_err(|_| libc::EIO)?;
+            plain_chunk.zeroize();
 
-            tmp.write_all(&cipher_chunk).map_err(|e| io_err_to_errno(&e))?;
+            tmp.write_all(&cipher_chunk)
+                .map_err(|e| io_err_to_errno(&e))?;
         }
 
         tmp.sync_all().map_err(|e| io_err_to_errno(&e))?;
         fs::rename(&tmp_path, raw_path).map_err(|e| io_err_to_errno(&e))?;
-        let reopened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(raw_path)
-            .map_err(|e| io_err_to_errno(&e))?;
+        let reopened = open_raw_readwrite(raw_path, false).map_err(|e| io_err_to_errno(&e))?;
         *file = reopened;
         Ok(())
     })();
@@ -3084,16 +3350,24 @@ pub fn migrate_directory_v2_to_v3(
     dir: &Path,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut count = 0;
-    if !dir.is_dir() {
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Ok(0);
     }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             count += migrate_directory_v2_to_v3(engine, &path)?;
-        } else if path.is_file() {
-            let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+        } else if meta.is_file() {
+            let mut file = match open_raw_readwrite(&path, false) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
@@ -3136,6 +3410,7 @@ impl EncryptedFs {
             handles: HandleTable::new(),
             inode_locks: InodeLocks::new(),
             diriv_create_lock: parking_lot::Mutex::new(()),
+            trash_lock: parking_lot::Mutex::new(()),
             worker_pool,
             timeout_scheduler,
             op_timeout_secs,
@@ -3306,8 +3581,8 @@ impl Filesystem for EncryptedFs {
         _req: &Request<'_>,
         parent: u64,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         flags: i32,
         reply: ReplyCreate,
     ) {
@@ -3320,7 +3595,7 @@ impl Filesystem for EncryptedFs {
         };
 
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_create(parent, &name_str, flags, guard);
+            inner.do_create(parent, &name_str, mode, umask, flags, guard);
         });
     }
 
@@ -3329,8 +3604,8 @@ impl Filesystem for EncryptedFs {
         _req: &Request<'_>,
         parent: u64,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         reply: ReplyEntry,
     ) {
         let name_str = match name.to_str() {
@@ -3342,7 +3617,7 @@ impl Filesystem for EncryptedFs {
         };
 
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_mkdir(parent, &name_str, guard);
+            inner.do_mkdir(parent, &name_str, mode, umask, guard);
         });
     }
 
@@ -3483,6 +3758,7 @@ impl Filesystem for EncryptedFs {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` is a standard process hardening call with no pointers.
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
@@ -3512,19 +3788,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .read_exact(&mut *key_buf)
             .map_err(|e| format!("Failed to read 32-byte master key from stdin: {e}"))?;
         CryptoEngine::from_key(*key_buf)
-    } else if let Some(hex_key) = args.key_hex {
-        let key_bytes = hex::decode(hex_key.trim())?;
+    } else if let Some(mut hex_key) = args.key_hex {
+        let mut key_bytes = Zeroizing::new(hex::decode(hex_key.trim())?);
+        hex_key.zeroize();
         if key_bytes.len() != 32 {
             return Err("Key hex must be exactly 32 bytes (64 hex characters)".into());
         }
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&key_bytes);
+        key_bytes.zeroize();
         CryptoEngine::from_key(*key)
-    } else if let Some(passphrase) = args.passphrase {
+    } else if let Some(mut passphrase) = args.passphrase {
         if let Some(salt_b64) = args.salt_base64 {
             let salt_bytes = base64::engine::general_purpose::STANDARD.decode(salt_b64.trim())?;
-            CryptoEngine::from_passphrase(&passphrase, &salt_bytes)?
+            let engine_res = CryptoEngine::from_passphrase(&passphrase, &salt_bytes);
+            passphrase.zeroize();
+            engine_res?
         } else {
+            passphrase.zeroize();
             return Err("When providing passphrase, --salt-base64 is required. Static salts are prohibited.".into());
         }
     } else {
@@ -3532,7 +3813,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if args.migrate_v3 {
-        info!("Running offline Format v2 -> v3 migration on {:?}", raw_path);
+        info!(
+            "Running offline Format v2 -> v3 migration on {:?}",
+            raw_path
+        );
         let count = migrate_directory_v2_to_v3(&engine, &raw_path)?;
         info!(
             "Migration completed successfully. {} files upgraded to Format v3.",
@@ -3549,13 +3833,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     #[cfg(unix)]
+    // SAFETY: `&fs.inner.engine` points to a valid initialized `CryptoEngine` value of `size_of::<CryptoEngine>()` bytes.
     unsafe {
         let res = libc::mlock(
             &fs.inner.engine as *const CryptoEngine as *const libc::c_void,
             std::mem::size_of::<CryptoEngine>(),
         );
         if res != 0 {
-            tracing::warn!("mlock on CryptoEngine failed: {}", std::io::Error::last_os_error());
+            tracing::warn!(
+                "mlock on CryptoEngine failed: {}",
+                std::io::Error::last_os_error()
+            );
         } else {
             tracing::debug!("mlock on CryptoEngine succeeded");
         }
@@ -3605,7 +3893,8 @@ mod tests {
         // Verify physical ciphertext file size on disk:
         // HEADER_SIZE_V3 (64) + chunk 0 (65536 + 40 = 65576) + chunk 1 (4464 + 40 = 4504) = 70144 bytes
         let raw_meta = fs::metadata(&raw_file).expect("stat failed");
-        let expected_raw_len = (HEADER_SIZE_V3 + CHUNK_DISK_SIZE_V3 + (4464 + CHUNK_OVERHEAD_V3)) as u64;
+        let expected_raw_len =
+            (HEADER_SIZE_V3 + CHUNK_DISK_SIZE_V3 + (4464 + CHUNK_OVERHEAD_V3)) as u64;
         assert_eq!(raw_meta.len(), expected_raw_len);
 
         // Read entire payload back
@@ -3846,7 +4135,9 @@ mod tests {
         fs_inst.write_payload(&raw_file, 0, &chunk0_data).unwrap();
 
         let chunk1_data = vec![0x88; 500];
-        fs_inst.write_payload(&raw_file, 65536, &chunk1_data).unwrap();
+        fs_inst
+            .write_payload(&raw_file, 65536, &chunk1_data)
+            .unwrap();
 
         let read_all = fs_inst.read_payload(&raw_file, 0, 66036).unwrap();
         assert_eq!(read_all.len(), 66036);
@@ -3960,8 +4251,12 @@ mod tests {
         let raw_file_a = temp_dir.join("file_a.bin");
         let raw_file_b = temp_dir.join("file_b.bin");
 
-        fs_inst.write_payload(&raw_file_a, 0, &vec![0xAA; 65536]).unwrap();
-        fs_inst.write_payload(&raw_file_b, 0, &vec![0xBB; 65536]).unwrap();
+        fs_inst
+            .write_payload(&raw_file_a, 0, &vec![0xAA; 65536])
+            .unwrap();
+        fs_inst
+            .write_payload(&raw_file_b, 0, &vec![0xBB; 65536])
+            .unwrap();
 
         let raw_a = fs::read(&raw_file_a).unwrap();
         let raw_b = fs::read(&raw_file_b).unwrap();
@@ -3990,7 +4285,9 @@ mod tests {
         let fs_inst = EncryptedFs::new_for_test(engine, temp_dir.clone());
         let raw_file = temp_dir.join("hdr_tamper.bin");
 
-        fs_inst.write_payload(&raw_file, 0, &vec![0xCC; 1000]).unwrap();
+        fs_inst
+            .write_payload(&raw_file, 0, &vec![0xCC; 1000])
+            .unwrap();
 
         let mut raw = fs::read(&raw_file).unwrap();
         raw[10] ^= 0x01; // Tamper with file_id in header
@@ -4003,7 +4300,10 @@ mod tests {
         assert_eq!(write_res, Err(libc::EIO));
 
         let raw_after = fs::read(&raw_file).unwrap();
-        assert_eq!(raw, raw_after, "Failed write must not modify the file on disk");
+        assert_eq!(
+            raw, raw_after,
+            "Failed write must not modify the file on disk"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -4016,7 +4316,8 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
 
         let engine = CryptoEngine::from_key([0x99; 32]);
-        let fs_inst = EncryptedFs::new_for_test(CryptoEngine::from_key([0x99; 32]), temp_dir.clone());
+        let fs_inst =
+            EncryptedFs::new_for_test(CryptoEngine::from_key([0x99; 32]), temp_dir.clone());
         let raw_file = temp_dir.join("v2_file.bin");
 
         // Construct 70,000 bytes v2 file manually
@@ -4029,8 +4330,12 @@ mod tests {
             *b = (i % 251) as u8;
         }
 
-        let c0 = engine.encrypt_chunk(&chunk0_nonce, &orig_data[..65536]).unwrap();
-        let c1 = engine.encrypt_chunk(&chunk1_nonce, &orig_data[65536..]).unwrap();
+        let c0 = engine
+            .encrypt_chunk(&chunk0_nonce, &orig_data[..65536])
+            .unwrap();
+        let c1 = engine
+            .encrypt_chunk(&chunk1_nonce, &orig_data[65536..])
+            .unwrap();
 
         let mut v2_raw = Vec::new();
         v2_raw.extend_from_slice(&base_nonce);
@@ -4047,7 +4352,11 @@ mod tests {
         fs_inst.write_payload(&raw_file, 100, patch).unwrap();
 
         let raw_v3 = fs::read(&raw_file).unwrap();
-        assert_eq!(&raw_v3[0..4], MAGIC_V3, "File must be upgraded to Format v3");
+        assert_eq!(
+            &raw_v3[0..4],
+            MAGIC_V3,
+            "File must be upgraded to Format v3"
+        );
 
         let read_v3 = fs_inst.read_payload(&raw_file, 0, 70000).unwrap();
         let mut expected = orig_data.clone();
@@ -4139,7 +4448,9 @@ mod tests {
                     let actual = fs_inst
                         .read_payload(&raw_file, offset, size)
                         .unwrap_or_else(|e| {
-                            panic!("Step {step} read failed at offset {offset} size {size}: err {e}");
+                            panic!(
+                                "Step {step} read failed at offset {offset} size {size}: err {e}"
+                            );
                         });
                     let expected_end = std::cmp::min(model.len(), (offset as usize) + size);
                     let expected = &model[(offset as usize)..expected_end];
@@ -4154,15 +4465,18 @@ mod tests {
 
         // Final verification: entire file content
         let final_read = fs_inst.read_payload(&raw_file, 0, model.len()).unwrap();
-        assert_eq!(final_read, model, "Final full read must match reference model");
+        assert_eq!(
+            final_read, model,
+            "Final full read must match reference model"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_directory_rename_preserves_nested_files_and_inodes() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_rename_nested_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_rename_nested_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4175,19 +4489,37 @@ mod tests {
 
         let raw_dir_a = fs_inst.inner.to_raw_path(&dir_a).unwrap();
         fs::create_dir_all(&raw_dir_a).unwrap();
-        fs_inst.inner.get_or_create_dir_id(&raw_dir_a, &dir_a, true).unwrap();
+        fs_inst
+            .inner
+            .get_or_create_dir_id(&raw_dir_a, &dir_a, true)
+            .unwrap();
 
         let raw_dir_a_sub = fs_inst.inner.to_raw_path(&dir_a_sub).unwrap();
         fs::create_dir_all(&raw_dir_a_sub).unwrap();
-        fs_inst.inner.get_or_create_dir_id(&raw_dir_a_sub, &dir_a_sub, true).unwrap();
+        fs_inst
+            .inner
+            .get_or_create_dir_id(&raw_dir_a_sub, &dir_a_sub, true)
+            .unwrap();
 
         let raw_file = fs_inst.inner.to_raw_path(&file_path).unwrap();
         let orig_physical_file_name = raw_file.file_name().unwrap().to_os_string();
         fs_inst.write_payload(&raw_file, 0, b"world").unwrap();
 
-        let dir_a_ino = fs_inst.inner.inodes.write().get_or_insert_ino(dir_a.clone());
-        let sub_ino = fs_inst.inner.inodes.write().get_or_insert_ino(dir_a_sub.clone());
-        let file_ino = fs_inst.inner.inodes.write().get_or_insert_ino(file_path.clone());
+        let dir_a_ino = fs_inst
+            .inner
+            .inodes
+            .write()
+            .get_or_insert_ino(dir_a.clone());
+        let sub_ino = fs_inst
+            .inner
+            .inodes
+            .write()
+            .get_or_insert_ino(dir_a_sub.clone());
+        let file_ino = fs_inst
+            .inner
+            .inodes
+            .write()
+            .get_or_insert_ino(file_path.clone());
 
         assert_eq!(
             fs_inst.inner.inodes.read().get_path(file_ino).unwrap(),
@@ -4252,8 +4584,10 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_cooldown() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_circuit_breaker_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mycloud_test_circuit_breaker_{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4277,8 +4611,8 @@ mod tests {
 
     #[test]
     fn test_long_filename_200_chars_roundtrip() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_longname_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_longname_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4322,7 +4656,12 @@ mod tests {
         let new_long_name = format!("{}_renamed_ğüşiöç.pdf", "b".repeat(170));
         let new_rel_path = PathBuf::from(&new_long_name);
         let new_raw_path = fs_inst.inner.to_raw_path(&new_rel_path).unwrap();
-        let new_raw_file_name = new_raw_path.file_name().unwrap().to_str().unwrap().to_string();
+        let new_raw_file_name = new_raw_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         assert!(new_raw_file_name.starts_with("AKS_LN_"));
 
         fs::rename(&raw_path, &new_raw_path).unwrap();
@@ -4331,25 +4670,36 @@ mod tests {
             .write_longname_sidecar_if_needed(&temp_dir, Path::new(""), &new_long_name)
             .unwrap();
 
-        assert!(!sidecar_path.exists(), "Old sidecar file must be removed after rename");
+        assert!(
+            !sidecar_path.exists(),
+            "Old sidecar file must be removed after rename"
+        );
         let new_sidecar_path = temp_dir.join(format!("{}.name", new_raw_file_name));
-        assert!(new_sidecar_path.exists(), "New sidecar file must exist after rename");
-        let new_read = fs_inst.read_payload(&new_raw_path, 0, payload.len()).unwrap();
+        assert!(
+            new_sidecar_path.exists(),
+            "New sidecar file must exist after rename"
+        );
+        let new_read = fs_inst
+            .read_payload(&new_raw_path, 0, payload.len())
+            .unwrap();
         assert_eq!(new_read, payload);
 
         // 7. Unlink sonrasında .name dosyasının da temizlendiğini doğrula
         fs::remove_file(&new_raw_path).unwrap();
         fs_inst.inner.remove_longname_sidecar_if_any(&new_raw_path);
         assert!(!new_raw_path.exists(), "Target file must be removed");
-        assert!(!new_sidecar_path.exists(), "Sidecar file must be removed after unlink");
+        assert!(
+            !new_sidecar_path.exists(),
+            "Sidecar file must be removed after unlink"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_symlink_and_readlink_encrypted_target() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_symlink_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_symlink_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4399,8 +4749,8 @@ mod tests {
 
     #[test]
     fn test_chmod_and_utimens_metadata() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_chmod_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_chmod_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4453,15 +4803,18 @@ mod tests {
         assert_eq!(attr.perm, 0o750, "File permissions must match 0o750");
 
         let mtime_sec = attr.mtime.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        assert_eq!(mtime_sec, target_time as u64, "mtime must match utimensat value");
+        assert_eq!(
+            mtime_sec, target_time as u64,
+            "mtime must match utimensat value"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_plain_filename_over_255_returns_enametoolong() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_toolong_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_toolong_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4482,8 +4835,8 @@ mod tests {
 
     #[test]
     fn test_corrupted_diriv_returns_eio_and_preserves_file() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_corrupt_diriv_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_corrupt_diriv_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4497,17 +4850,28 @@ mod tests {
         corrupted_hdr[4] = 3;
         fs::write(&diriv_path, corrupted_hdr).unwrap();
 
-        let res = fs_inst.inner.get_or_create_dir_id(&temp_dir, Path::new(""), true);
-        assert_eq!(res, Err(libc::EIO), "Corrupted .aksync_diriv must return EIO and never be deleted");
-        assert!(diriv_path.exists(), ".aksync_diriv must not be removed on verification failure");
+        let res = fs_inst
+            .inner
+            .get_or_create_dir_id(&temp_dir, Path::new(""), true);
+        assert_eq!(
+            res,
+            Err(libc::EIO),
+            "Corrupted .aksync_diriv must return EIO and never be deleted"
+        );
+        assert!(
+            diriv_path.exists(),
+            ".aksync_diriv must not be removed on verification failure"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_excessive_sparse_write_returns_efbig() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_excessive_sparse_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mycloud_test_excessive_sparse_{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4518,11 +4882,19 @@ mod tests {
         // Attempting to write at 300 MiB offset from empty file (> 256 MiB limit)
         let offset = 300 * 1024 * 1024;
         let res = fs_inst.write_payload(&raw_file, offset, b"data");
-        assert_eq!(res, Err(libc::EFBIG), "Excessive sparse write must return EFBIG");
+        assert_eq!(
+            res,
+            Err(libc::EFBIG),
+            "Excessive sparse write must return EFBIG"
+        );
 
         // Attempting to truncate to 300 MiB (> 256 MiB limit)
         let trunc_res = fs_inst.truncate_file(&raw_file, offset);
-        assert_eq!(trunc_res, Err(libc::EFBIG), "Excessive truncate must return EFBIG");
+        assert_eq!(
+            trunc_res,
+            Err(libc::EFBIG),
+            "Excessive truncate must return EFBIG"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -4530,7 +4902,9 @@ mod tests {
     #[test]
     fn test_trash_helpers_and_bypass() {
         assert!(FsInner::is_in_trash(Path::new("Trash")));
-        assert!(FsInner::is_in_trash(Path::new("Trash/home/Belgeler/report.txt")));
+        assert!(FsInner::is_in_trash(Path::new(
+            "Trash/home/Belgeler/report.txt"
+        )));
         assert!(FsInner::is_in_trash(Path::new("./Trash/report.txt")));
         assert!(!FsInner::is_in_trash(Path::new("")));
         assert!(!FsInner::is_in_trash(Path::new("home/Belgeler/report.txt")));
@@ -4550,8 +4924,8 @@ mod tests {
 
     #[test]
     fn test_unlink_moves_file_to_trash_preserving_content() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_trash_move_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_trash_move_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4576,7 +4950,10 @@ mod tests {
             .write()
             .get_or_insert_ino(file_rel.clone());
 
-        fs_inst.inner.unlink_inner(parent_ino, "report.txt").unwrap();
+        fs_inst
+            .inner
+            .unlink_inner(parent_ino, "report.txt")
+            .unwrap();
 
         assert!(!raw_file.exists(), "Original raw file must be moved out");
         assert!(
@@ -4586,9 +4963,14 @@ mod tests {
 
         let trashed_rel = PathBuf::from("Trash/home/Belgeler/report.txt");
         let raw_trashed = fs_inst.inner.to_raw_path(&trashed_rel).unwrap();
-        assert!(raw_trashed.exists(), "File must exist under Trash/home/Belgeler/report.txt");
+        assert!(
+            raw_trashed.exists(),
+            "File must exist under Trash/home/Belgeler/report.txt"
+        );
 
-        let read_back = fs_inst.read_payload(&raw_trashed, 0, payload.len()).unwrap();
+        let read_back = fs_inst
+            .read_payload(&raw_trashed, 0, payload.len())
+            .unwrap();
         assert_eq!(read_back, payload);
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -4596,8 +4978,8 @@ mod tests {
 
     #[test]
     fn test_unlink_inside_trash_permanently_deletes() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_trash_perm_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_trash_perm_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4614,10 +4996,15 @@ mod tests {
 
         let file_rel = parent_rel.join("report.txt");
         let raw_file = fs_inst.inner.to_raw_path(&file_rel).unwrap();
-        fs_inst.write_payload(&raw_file, 0, b"delete me twice").unwrap();
+        fs_inst
+            .write_payload(&raw_file, 0, b"delete me twice")
+            .unwrap();
 
         // First unlink moves it to Trash/home/Belgeler/report.txt
-        fs_inst.inner.unlink_inner(parent_ino, "report.txt").unwrap();
+        fs_inst
+            .inner
+            .unlink_inner(parent_ino, "report.txt")
+            .unwrap();
 
         let trash_parent_rel = PathBuf::from("Trash/home/Belgeler");
         let trash_file_rel = trash_parent_rel.join("report.txt");
@@ -4639,22 +5026,28 @@ mod tests {
             !raw_trashed.exists(),
             "Unlinking inside Trash must permanently delete raw file"
         );
-        let double_trash_raw = fs_inst
+        match fs_inst
             .inner
             .to_raw_path(Path::new("Trash/Trash/home/Belgeler/report.txt"))
-            .unwrap();
-        assert!(
-            !double_trash_raw.exists(),
-            "Unlinking inside Trash must not nest into Trash/Trash"
-        );
+        {
+            Ok(p) => assert!(
+                !p.exists(),
+                "Unlinking inside Trash must not nest into Trash/Trash"
+            ),
+            Err(e) => assert_eq!(
+                e,
+                libc::ENOENT,
+                "Expected ENOENT when Trash/Trash directory does not exist"
+            ),
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_unlink_duplicate_filename_appends_deleted_suffix() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_trash_dup_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_trash_dup_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4674,13 +5067,19 @@ mod tests {
         let raw_file_1 = fs_inst.inner.to_raw_path(&file_rel).unwrap();
         let v1_payload = b"first report version";
         fs_inst.write_payload(&raw_file_1, 0, v1_payload).unwrap();
-        fs_inst.inner.unlink_inner(parent_ino, "report.txt").unwrap();
+        fs_inst
+            .inner
+            .unlink_inner(parent_ino, "report.txt")
+            .unwrap();
 
         // Second version with same filename
         let raw_file_2 = fs_inst.inner.to_raw_path(&file_rel).unwrap();
         let v2_payload = b"second report version";
         fs_inst.write_payload(&raw_file_2, 0, v2_payload).unwrap();
-        fs_inst.inner.unlink_inner(parent_ino, "report.txt").unwrap();
+        fs_inst
+            .inner
+            .unlink_inner(parent_ino, "report.txt")
+            .unwrap();
 
         let trash_parent_rel = PathBuf::from("Trash/home/Belgeler");
         let raw_trash_parent = fs_inst.inner.to_raw_path(&trash_parent_rel).unwrap();
@@ -4696,13 +5095,17 @@ mod tests {
             if raw_name == DIRIV_FILENAME || is_longname_sidecar(&raw_name) {
                 continue;
             }
-            let plain_name = decrypt_filename(&fs_inst.inner.engine, &raw_name, Some(&trash_dir_id))
-                .unwrap();
+            let plain_name =
+                decrypt_filename(&fs_inst.inner.engine, &raw_name, Some(&trash_dir_id)).unwrap();
             let content = fs_inst.read_payload(&entry.path(), 0, 1024).unwrap();
             decrypted_files.push((plain_name, content));
         }
 
-        assert_eq!(decrypted_files.len(), 2, "Both trashed versions must be preserved");
+        assert_eq!(
+            decrypted_files.len(),
+            2,
+            "Both trashed versions must be preserved"
+        );
         assert!(
             decrypted_files
                 .iter()
@@ -4723,8 +5126,8 @@ mod tests {
 
     #[test]
     fn test_unlink_bypass_temp_file_permanently_deletes() {
-        let temp_dir = std::env::temp_dir()
-            .join(format!("mycloud_test_trash_bypass_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_trash_bypass_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -4741,18 +5144,379 @@ mod tests {
 
         let tmp_rel = parent_rel.join("upload.tmp");
         let raw_tmp = fs_inst.inner.to_raw_path(&tmp_rel).unwrap();
-        fs_inst.write_payload(&raw_tmp, 0, b"temporary data").unwrap();
+        fs_inst
+            .write_payload(&raw_tmp, 0, b"temporary data")
+            .unwrap();
 
-        fs_inst.inner.unlink_inner(parent_ino, "upload.tmp").unwrap();
+        fs_inst
+            .inner
+            .unlink_inner(parent_ino, "upload.tmp")
+            .unwrap();
 
         assert!(!raw_tmp.exists(), "Temp file must be permanently deleted");
-        let trash_raw = fs_inst
+        match fs_inst
             .inner
             .to_raw_path(Path::new("Trash/home/upload.tmp"))
+        {
+            Ok(p) => assert!(!p.exists(), "Temp file must not be moved to Trash"),
+            Err(e) => assert_eq!(
+                e,
+                libc::ENOENT,
+                "Expected ENOENT when Trash directory was never created"
+            ),
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_path_validation_rejects_traversal_and_reserved() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mycloud_test_path_validation_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = CryptoEngine::from_key([0xB1; 32]);
+        let fs_inst = EncryptedFs::new_for_test(engine, temp_dir.clone());
+
+        assert_eq!(validate_entry_name(""), Err(libc::EINVAL));
+        assert_eq!(validate_entry_name("."), Err(libc::EINVAL));
+        assert_eq!(validate_entry_name(".."), Err(libc::EINVAL));
+        assert_eq!(validate_entry_name("a/b"), Err(libc::EINVAL));
+        assert_eq!(validate_entry_name("a\0b"), Err(libc::EINVAL));
+        assert_eq!(
+            validate_entry_name(&"x".repeat(256)),
+            Err(libc::ENAMETOOLONG)
+        );
+        assert_eq!(validate_entry_name(DIRIV_FILENAME), Err(libc::EACCES));
+        assert_eq!(validate_entry_name("valid_file.txt"), Ok(()));
+
+        for bad_path in [
+            Path::new(".."),
+            Path::new("a/../../b"),
+            Path::new("."),
+            Path::new("./file.txt"),
+            Path::new("/abs/path"),
+        ] {
+            assert_eq!(
+                fs_inst.inner.to_raw_path(bad_path),
+                Err(libc::EINVAL),
+                "to_raw_path must reject {:?}",
+                bad_path
+            );
+            assert_eq!(
+                fs_inst.inner.ensure_rel_dir_chain(bad_path),
+                Err(libc::EINVAL),
+                "ensure_rel_dir_chain must reject {:?}",
+                bad_path
+            );
+        }
+
+        assert_eq!(
+            fs_inst.inner.to_raw_path(Path::new(DIRIV_FILENAME)),
+            Err(libc::EACCES)
+        );
+        assert_eq!(
+            fs_inst
+                .inner
+                .ensure_rel_dir_chain(Path::new(DIRIV_FILENAME)),
+            Err(libc::EACCES)
+        );
+
+        // Verify no escape directory or .aksync_diriv was created outside temp_dir
+        assert!(!temp_dir.join("a").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_readonly_to_raw_path_does_not_create_subdir_diriv() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mycloud_test_readonly_diriv_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = CryptoEngine::from_key([0xB2; 32]);
+        let fs_inst = EncryptedFs::new_for_test(engine, temp_dir.clone());
+
+        // Create a raw subdirectory directly without .aksync_diriv inside it
+        let sub_raw = fs_inst.inner.to_raw_path(Path::new("uninit_sub")).unwrap();
+        fs::create_dir_all(&sub_raw).unwrap();
+        assert!(!sub_raw.join(DIRIV_FILENAME).exists());
+
+        // Read-only resolution inside uninit_sub must fail with ENOENT and NOT create .aksync_diriv
+        let res = fs_inst
+            .inner
+            .to_raw_path(Path::new("uninit_sub/secret.txt"));
+        assert_eq!(res, Err(libc::ENOENT));
+        assert!(
+            !sub_raw.join(DIRIV_FILENAME).exists(),
+            "Read-only to_raw_path must never create .aksync_diriv in subdirectories"
+        );
+
+        // Write resolution initializes .aksync_diriv as expected
+        let write_res = fs_inst
+            .inner
+            .to_raw_path_for_write(Path::new("uninit_sub/secret.txt"));
+        assert!(write_res.is_ok());
+        assert!(sub_raw.join(DIRIV_FILENAME).exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_nofollow_blocks_raw_symlink_escape() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mycloud_test_nofollow_symlink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let host_target = temp_dir.join("external_host_secret.txt");
+        fs::write(&host_target, b"host secret data").unwrap();
+
+        let vault_dir = temp_dir.join("vault");
+        fs::create_dir_all(&vault_dir).unwrap();
+
+        let engine = CryptoEngine::from_key([0xB3; 32]);
+        let fs_inst = EncryptedFs::new_for_test(engine, vault_dir.clone());
+
+        let raw_evil_path = fs_inst.inner.to_raw_path(Path::new("evil.txt")).unwrap();
+        std::os::unix::fs::symlink(&host_target, &raw_evil_path).unwrap();
+
+        let read_res = fs_inst.read_payload(&raw_evil_path, 0, 64);
+        assert_eq!(
+            read_res,
+            Err(libc::ELOOP),
+            "read_payload must reject raw symlinks with ELOOP"
+        );
+
+        let write_res = fs_inst.write_payload(&raw_evil_path, 0, b"overwrite");
+        assert_eq!(
+            write_res,
+            Err(libc::ELOOP),
+            "write_payload must reject raw symlinks with ELOOP"
+        );
+        assert_eq!(
+            fs::read(&host_target).unwrap(),
+            b"host secret data",
+            "Host file outside vault must remain unmodified"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_inode_table_rename_overwrite_and_inode_locks_cleanup() {
+        let mut table = InodeTable::new();
+        let src_ino = table.get_or_insert_ino(PathBuf::from("src.txt"));
+        let dst_ino = table.get_or_insert_ino(PathBuf::from("dst.txt"));
+        assert_ne!(src_ino, dst_ino);
+
+        table.rename(Path::new("src.txt"), PathBuf::from("dst.txt"));
+        assert!(
+            table.get_path(dst_ino).is_none(),
+            "Overwritten destination inode must be removed from ino_to_path"
+        );
+        assert_eq!(
+            table.get_path(src_ino),
+            Some(PathBuf::from("dst.txt")),
+            "Renamed source inode must map to destination path"
+        );
+        assert_eq!(table.path_to_ino.get(Path::new("dst.txt")), Some(&src_ino));
+        assert!(!table.path_to_ino.contains_key(Path::new("src.txt")));
+
+        let locks = InodeLocks::new();
+        locks.with_locks(&[10, 20, 10], || {
+            assert_eq!(locks.locks.lock().len(), 2);
+        });
+        assert!(
+            locks.locks.lock().is_empty(),
+            "InodeLocks map must not retain idle entries after with_locks returns"
+        );
+    }
+
+    #[test]
+    fn test_posix_create_mode_open_trunc_and_health_init() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mycloud_test_posix_open_create_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Missing path must initialize RawMountHealth as unhealthy immediately
+        let missing_health = RawMountHealth::new(temp_dir.join("does_not_exist"), false);
+        assert!(
+            !missing_health.is_healthy(),
+            "RawMountHealth must initialize from first probe rather than assuming healthy"
+        );
+
+        let engine = CryptoEngine::from_key([0xB4; 32]);
+        let fs_inst = EncryptedFs::new_for_test(engine, temp_dir.clone());
+
+        // 1. Create file with mode 0o640 and umask 0o027 -> effective mode 0o640 & !0o027 = 0o640
+        let (attr, fh1) = fs_inst
+            .inner
+            .create_inner(
+                FUSE_ROOT_ID,
+                "posix.txt",
+                0o640,
+                0o027,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            )
             .unwrap();
-        assert!(!trash_raw.exists(), "Temp file must not be moved to Trash");
+        assert_eq!(attr.perm & 0o777, 0o640 & !0o027);
+        let ino = attr.ino;
+        fs_inst.inner.handles.remove(fh1);
+
+        // Write content to posix.txt
+        let raw_path = fs_inst.inner.to_raw_path(Path::new("posix.txt")).unwrap();
+        fs_inst
+            .write_payload(&raw_path, 0, b"initial secret")
+            .unwrap();
+
+        // 2. Non-exclusive create without O_TRUNC must preserve existing permissions and contents
+        let (attr2, fh2) = fs_inst
+            .inner
+            .create_inner(
+                FUSE_ROOT_ID,
+                "posix.txt",
+                0o600,
+                0o000,
+                libc::O_RDWR | libc::O_CREAT,
+            )
+            .unwrap();
+        assert_eq!(attr2.perm & 0o777, 0o640);
+        assert_eq!(
+            fs_inst.read_payload(&raw_path, 0, 64).unwrap(),
+            b"initial secret"
+        );
+        fs_inst.inner.handles.remove(fh2);
+
+        // 3. open_inner with O_RDWR | O_TRUNC must truncate file to 0 plaintext bytes
+        let fh_trunc = fs_inst
+            .inner
+            .open_inner(ino, libc::O_RDWR | libc::O_TRUNC)
+            .unwrap();
+        fs_inst.inner.handles.remove(fh_trunc);
+        assert!(fs_inst.read_payload(&raw_path, 0, 64).unwrap().is_empty());
+
+        // 4. Read-only file opened with O_WRONLY must fail without falling back to read-only
+        fs_inst
+            .inner
+            .setattr_inner(ino, None, Some(0o444), None, None, None)
+            .unwrap();
+        let open_ro_for_write = fs_inst.inner.open_inner(ino, libc::O_WRONLY);
+        assert!(
+            open_ro_for_write.is_err(),
+            "open_inner with O_WRONLY on 0o444 file must not silently fall back to read-only"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_mkdir_mode_symlink_chmod_and_rename_overwrite() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_mkdir_rename_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = CryptoEngine::from_key([0xB5; 32]);
+        let fs_inst = EncryptedFs::new_for_test(engine, temp_dir.clone());
+
+        // 1. mkdir_inner applies (mode & !umask) and returns EEXIST on duplicate
+        let dir_attr = fs_inst
+            .inner
+            .mkdir_inner(FUSE_ROOT_ID, "work", 0o755, 0o027)
+            .unwrap();
+        assert_eq!(dir_attr.perm & 0o777, 0o750);
+        assert_eq!(
+            fs_inst
+                .inner
+                .mkdir_inner(FUSE_ROOT_ID, "work", 0o755, 0o022),
+            Err(libc::EEXIST)
+        );
+
+        // 2. rename_inner overwrite cleans up overwritten destination inode
+        let (src_attr, fh_s) = fs_inst
+            .inner
+            .create_inner(
+                dir_attr.ino,
+                "src.txt",
+                0o644,
+                0o022,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            )
+            .unwrap();
+        fs_inst.inner.handles.remove(fh_s);
+        let (dst_attr, fh_d) = fs_inst
+            .inner
+            .create_inner(
+                dir_attr.ino,
+                "dst.txt",
+                0o644,
+                0o022,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            )
+            .unwrap();
+        fs_inst.inner.handles.remove(fh_d);
+
+        let raw_src = fs_inst
+            .inner
+            .to_raw_path(Path::new("work/src.txt"))
+            .unwrap();
+        fs_inst.write_payload(&raw_src, 0, b"new content").unwrap();
+
+        // RENAME_NOREPLACE must reject overwriting existing destination
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            fs_inst.inner.rename_inner(
+                dir_attr.ino,
+                "src.txt",
+                dir_attr.ino,
+                "dst.txt",
+                libc::RENAME_NOREPLACE,
+            ),
+            Err(libc::EEXIST)
+        );
+
+        fs_inst
+            .inner
+            .rename_inner(dir_attr.ino, "src.txt", dir_attr.ino, "dst.txt", 0)
+            .unwrap();
+        assert!(fs_inst.inner.inodes.read().get_path(dst_attr.ino).is_none());
+        assert_eq!(
+            fs_inst.inner.inodes.read().get_path(src_attr.ino),
+            Some(PathBuf::from("work/dst.txt"))
+        );
+
+        // 3. setattr_inner chmod on symlink must skip chmod without touching target file mode
+        fs_inst
+            .create_symlink(Path::new("work"), "link.lnk", "dst.txt")
+            .unwrap();
+        let link_ino = fs_inst
+            .inner
+            .inodes
+            .write()
+            .get_or_insert_ino(PathBuf::from("work/link.lnk"));
+        fs_inst
+            .inner
+            .setattr_inner(link_ino, None, Some(0o777), None, None, None)
+            .unwrap();
+        let dst_attr_after = fs_inst
+            .inner
+            .setattr_inner(src_attr.ino, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(dst_attr_after.perm & 0o777, 0o644);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
-

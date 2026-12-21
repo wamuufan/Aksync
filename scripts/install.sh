@@ -114,11 +114,11 @@ fi
 # ------------------------------------------------------------------------------
 # 3. Install Files & Permissions
 # ------------------------------------------------------------------------------
-INSTALL_DIR="${HOME}/.local/bin/Aksync"
-LOCAL_BIN_DIR="${HOME}/.local/bin"
+INSTALL_DIR="${HOME:?}/.local/bin/Aksync"
+LOCAL_BIN_DIR="${HOME:?}/.local/bin"
 
 echo "[INFO] Installing AkSync binaries and scripts to ${INSTALL_DIR}..."
-mkdir -p "${INSTALL_DIR}"
+mkdir -p "${INSTALL_DIR}" "${LOCAL_BIN_DIR}"
 
 cp "${BIN_SOURCE_DIR}/mycloud-daemon" "${INSTALL_DIR}/mycloud-daemon"
 cp "${BIN_SOURCE_DIR}/mycloud-fuse"   "${INSTALL_DIR}/mycloud-fuse"
@@ -139,7 +139,7 @@ ln -sf "${INSTALL_DIR}/aksync-launch.sh" "${LOCAL_BIN_DIR}/aksync"
 # ------------------------------------------------------------------------------
 # 4. Desktop Application Menu Entry
 # ------------------------------------------------------------------------------
-APPLICATIONS_DIR="${HOME}/.local/share/applications"
+APPLICATIONS_DIR="${HOME:?}/.local/share/applications"
 DESKTOP_FILE="${APPLICATIONS_DIR}/aksync.desktop"
 
 echo "[INFO] Creating application menu shortcut at ${DESKTOP_FILE}..."
@@ -150,7 +150,7 @@ cat <<EOF > "${DESKTOP_FILE}"
 Type=Application
 Name=AkSync
 Comment=Encrypted Cloud Drive
-Exec=${HOME}/.local/bin/Aksync/aksync-launch.sh
+Exec="${HOME}/.local/bin/Aksync/aksync-launch.sh"
 Icon=folder-cloud
 Terminal=false
 Categories=Utility;Network;

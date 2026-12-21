@@ -5,8 +5,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="${HOME}/.cargo/bin:${HOME}/.local/bin:${PATH}"
-export PKG_CONFIG_PATH="/home/user-0/.pkgconfig:${ROOT_DIR}/.pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+export PATH="${HOME:?}/.cargo/bin:${HOME:?}/.local/bin:${PATH}"
+export PKG_CONFIG_PATH="${HOME:?}/.pkgconfig:${ROOT_DIR}/.pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+DAEMON_PID=""
+LIBEXEC_TMP=""
 
 # ANSI Colors
 GREEN='\033[0;32m'
@@ -42,19 +45,19 @@ if [ ! -f "${ROOT_DIR}/target/release/mycloud-daemon" ] || \
     "${ROOT_DIR}/scripts/build.sh"
 fi
 
-# Clean up any leftover processes and mounts from prior sessions before starting
-pkill -f mycloud-daemon 2>/dev/null || true
-pkill -f mycloud-fuse 2>/dev/null || true
-pkill -f "rclone serve webdav" 2>/dev/null || true
-pkill -f "rclone mount" 2>/dev/null || true
-pkill -9 -f "rclone config" 2>/dev/null || true
+# Clean up any leftover AkSync processes and mounts from prior sessions before starting
+pkill -TERM -x "mycloud-daemon" 2>/dev/null || true
+pkill -TERM -x "mycloud-fuse" 2>/dev/null || true
+pkill -TERM -f "rclone.*127\.0\.0\.1:876[56]" 2>/dev/null || true
+pkill -TERM -f "rclone mount.*mycloud/raw_" 2>/dev/null || true
+pkill -TERM -f "rclone config create mycloud_gdrive" 2>/dev/null || true
 sleep 0.2
 
-fusermount3 -u -z "${HOME}/.local/share/mycloud/gdrive" 2>/dev/null || true
-fusermount3 -u -z "${HOME}/.local/share/mycloud/vault" 2>/dev/null || true
-fusermount3 -u -z "${HOME}/.cache/mycloud/raw_vault" 2>/dev/null || true
-fusermount3 -u -z "${HOME}/MyCloud" 2>/dev/null || true
-fusermount3 -u -z "${HOME}/.cache/mycloud/raw_mount" 2>/dev/null || true
+fusermount3 -u -z "${HOME:?}/.local/share/mycloud/gdrive" 2>/dev/null || true
+fusermount3 -u -z "${HOME:?}/.local/share/mycloud/vault" 2>/dev/null || true
+fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_vault" 2>/dev/null || true
+fusermount3 -u -z "${HOME:?}/MyCloud" 2>/dev/null || true
+fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_mount" 2>/dev/null || true
 if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
     fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_vault" 2>/dev/null || true
     fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_mount" 2>/dev/null || true
@@ -67,52 +70,41 @@ log_info "Starting mycloud-daemon process in background..."
 "${ROOT_DIR}/target/release/mycloud-daemon" &
 DAEMON_PID=$!
 
-# Guarantee cleanup of daemon upon script exit, interrupt or termination
+# Guarantee cleanup of daemon and temporary directories upon script exit or signal
 cleanup() {
-    log_warn "Stopping background mycloud-daemon (PID: ${DAEMON_PID})..."
-    kill "${DAEMON_PID}" 2>/dev/null || true
-    wait "${DAEMON_PID}" 2>/dev/null || true
-    pkill -f "rclone serve webdav" 2>/dev/null || true
-    pkill -f mycloud-fuse 2>/dev/null || true
-    pkill -f "rclone mount" 2>/dev/null || true
-    pkill -9 -f "rclone config" 2>/dev/null || true
+    if [ -n "${DAEMON_PID:-}" ]; then
+        log_warn "Stopping background mycloud-daemon (PID: ${DAEMON_PID})..."
+        kill -TERM "${DAEMON_PID}" 2>/dev/null || true
+        wait "${DAEMON_PID}" 2>/dev/null || true
+    fi
+    pkill -TERM -x "mycloud-fuse" 2>/dev/null || true
+    pkill -TERM -f "rclone.*127\.0\.0\.1:876[56]" 2>/dev/null || true
+    pkill -TERM -f "rclone mount.*mycloud/raw_" 2>/dev/null || true
+    pkill -TERM -f "rclone config create mycloud_gdrive" 2>/dev/null || true
+
     # Lazily unmount so file managers (e.g. Dolphin) never cause 'Device or resource busy'
-    fusermount3 -u -z "${HOME}/.local/share/mycloud/gdrive" 2>/dev/null || true
-    fusermount3 -u -z "${HOME}/.local/share/mycloud/vault" 2>/dev/null || true
-    fusermount3 -u -z "${HOME}/.cache/mycloud/raw_vault" 2>/dev/null || true
-    fusermount3 -u -z "${HOME}/MyCloud" 2>/dev/null || true
-    fusermount3 -u -z "${HOME}/.cache/mycloud/raw_mount" 2>/dev/null || true
+    fusermount3 -u -z "${HOME:?}/.local/share/mycloud/gdrive" 2>/dev/null || true
+    fusermount3 -u -z "${HOME:?}/.local/share/mycloud/vault" 2>/dev/null || true
+    fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_vault" 2>/dev/null || true
+    fusermount3 -u -z "${HOME:?}/MyCloud" 2>/dev/null || true
+    fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_mount" 2>/dev/null || true
     if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
         fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_vault" 2>/dev/null || true
+        fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_mount" 2>/dev/null || true
     fi
-    # Clean up WebDAV bookmarks from KDE Places so no stale links remain when stopped
-    if [ -f "${HOME}/.local/share/user-places.xbel" ]; then
-        python3 -c "
-import re
-path = '${HOME}/.local/share/user-places.xbel'
-try:
-    with open(path, 'r', encoding='utf-8') as f:
-        c = f.read()
-    patterns = [
-        r' *<bookmark href=\"webdav://[^\"]*876[56][^\"]*\".*?</bookmark>\n?',
-        r' *<bookmark[^>]*>\s*<title>Google Drive</title>.*?</bookmark>\n?',
-        r' *<bookmark[^>]*>\s*<title>MyCloud</title>.*?</bookmark>\n?'
-    ]
-    for pat in patterns:
-        c = re.sub(pat, '', c, flags=re.DOTALL)
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write(c)
-except Exception:
-    pass
-" 2>/dev/null || true
+
+    if [ -n "${LIBEXEC_TMP:-}" ] && [ -d "${LIBEXEC_TMP}" ]; then
+        rm -rf "${LIBEXEC_TMP:?}"
     fi
     log_success "Daemon process terminated cleanly."
 }
 trap cleanup EXIT INT TERM
 
 log_success "mycloud-daemon active (PID: ${DAEMON_PID}). Waiting for IPC readiness..."
-for i in {1..100}; do
-    [ -S "${HOME}/.cache/mycloud/mycloud.sock" ] && break
+for _ in {1..100}; do
+    if [ -S "${HOME:?}/.cache/mycloud/mycloud.sock" ]; then
+        break
+    fi
     sleep 0.02
 done
 
@@ -125,31 +117,31 @@ log_info "Launching Native MyCloud Desktop GUI..."
 export WEBKIT_DISABLE_COMPOSITING_MODE=1
 export WEBKIT_DISABLE_DMABUF_RENDERER=1
 
-if [ -d "/home/user-0/.cache/rpms/extracted/usr/lib64/webkit2gtk-4.1/injected-bundle" ]; then
-    export WEBKIT_INJECTED_BUNDLE_PATH="/home/user-0/.cache/rpms/extracted/usr/lib64/webkit2gtk-4.1/injected-bundle"
+if [ -d "${HOME:?}/.cache/rpms/extracted/usr/lib64/webkit2gtk-4.1/injected-bundle" ]; then
+    export WEBKIT_INJECTED_BUNDLE_PATH="${HOME:?}/.cache/rpms/extracted/usr/lib64/webkit2gtk-4.1/injected-bundle"
 fi
 
-export LD_LIBRARY_PATH="/home/user-0/.pkgconfig/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${HOME:?}/.pkgconfig/lib:${LD_LIBRARY_PATH:-}"
 
 if [ -d "/usr/libexec/libwebkit2gtk-4_1-0" ]; then
     "${ROOT_DIR}/target/release/mycloud-gui"
 elif command -v bwrap >/dev/null 2>&1; then
-    mkdir -p /tmp/my_libexec
-    cp -rs /usr/libexec/* /tmp/my_libexec/ 2>/dev/null || true
-    if [ -d "/home/user-0/.cache/rpms/extracted/usr/libexec/libwebkit2gtk-4_1-0" ]; then
-        cp -rs /home/user-0/.cache/rpms/extracted/usr/libexec/libwebkit2gtk-4_1-0 /tmp/my_libexec/ 2>/dev/null || true
+    LIBEXEC_TMP="$(mktemp -d)"
+    cp -rs /usr/libexec/* "${LIBEXEC_TMP}/" 2>/dev/null || true
+    if [ -d "${HOME:?}/.cache/rpms/extracted/usr/libexec/libwebkit2gtk-4_1-0" ]; then
+        cp -rs "${HOME:?}/.cache/rpms/extracted/usr/libexec/libwebkit2gtk-4_1-0" "${LIBEXEC_TMP}/" 2>/dev/null || true
     fi
     bwrap --ro-bind / / \
-          --ro-bind /tmp/my_libexec /usr/libexec \
+          --ro-bind "${LIBEXEC_TMP}" /usr/libexec \
           --bind /run /run \
-          --bind /home/user-0 /home/user-0 \
+          --bind "${HOME:?}" "${HOME:?}" \
           --bind /tmp /tmp \
           --dev-bind /dev /dev \
           --proc /proc \
           env WEBKIT_DISABLE_COMPOSITING_MODE=1 \
               WEBKIT_DISABLE_DMABUF_RENDERER=1 \
               WEBKIT_INJECTED_BUNDLE_PATH="${WEBKIT_INJECTED_BUNDLE_PATH:-}" \
-              LD_LIBRARY_PATH="/home/user-0/.pkgconfig/lib:${LD_LIBRARY_PATH:-}" \
+              LD_LIBRARY_PATH="${HOME:?}/.pkgconfig/lib:${LD_LIBRARY_PATH:-}" \
           "${ROOT_DIR}/target/release/mycloud-gui"
 else
     "${ROOT_DIR}/target/release/mycloud-gui"

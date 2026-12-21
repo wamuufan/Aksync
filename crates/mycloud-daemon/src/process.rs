@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
-use sha1::{Digest, Sha1};
 use tracing::{info, warn};
 
 #[derive(Error, Debug)]
@@ -25,10 +25,7 @@ pub enum ProcessError {
     RcReadinessTimeout(Duration),
 
     #[error("Mount at {path:?} timed out after {timeout:?}")]
-    MountTimeout {
-        path: PathBuf,
-        timeout: Duration,
-    },
+    MountTimeout { path: PathBuf, timeout: Duration },
 
     #[error("Reqwest HTTP error: {0}")]
     Http(#[from] reqwest::Error),
@@ -88,10 +85,10 @@ pub fn kill_stale_rclone_webdav() {
 /// Kills any stale `rclone config create` or `rclone authorize` processes holding OAuth port 53682
 pub fn cleanup_stale_rclone_oauth() {
     let _ = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", "rclone config create"])
+        .args(["-TERM", "-f", "rclone.*config create"])
         .output();
     let _ = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", "rclone authorize"])
+        .args(["-TERM", "-f", "rclone.*authorize"])
         .output();
 }
 
@@ -105,7 +102,10 @@ pub fn prepare_empty_mountpoint(path: &Path) -> Result<(), std::io::Error> {
     // 2. Double-check if still in mountinfo
     if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
         if is_mountpoint_ready(&mountinfo, path, "fuse") {
-            warn!("Mountpoint {:?} still reported mounted, issuing second unmount", path);
+            warn!(
+                "Mountpoint {:?} still reported mounted, issuing second unmount",
+                path
+            );
             unmount_path_lazy(path);
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -122,7 +122,10 @@ pub fn prepare_empty_mountpoint(path: &Path) -> Result<(), std::io::Error> {
         .unwrap_or(false);
 
     if is_mounted {
-        warn!("Cannot clean mountpoint {:?}: still actively mounted in kernel", path);
+        warn!(
+            "Cannot clean mountpoint {:?}: still actively mounted in kernel",
+            path
+        );
         return Ok(());
     }
 
@@ -139,7 +142,10 @@ pub fn prepare_empty_mountpoint(path: &Path) -> Result<(), std::io::Error> {
                 || file_name_str == ".aksync_diriv"
                 || file_name_str == ".aksync_vault.json"
             {
-                info!("Removing harmless marker file from unmounted mount point {:?}: {:?}", path, child);
+                info!(
+                    "Removing harmless marker file from unmounted mount point {:?}: {:?}",
+                    path, child
+                );
                 let _ = std::fs::remove_file(&child);
             } else {
                 let q_dir = match &quarantine_dir_opt {
@@ -169,6 +175,64 @@ pub fn prepare_empty_mountpoint(path: &Path) -> Result<(), std::io::Error> {
     }
 
     Ok(())
+}
+
+/// Formats a clean rclone remote target string combining remote name, optional root prefix (bucket/subfolder),
+/// and optional vault subpath.
+pub fn format_remote_spec(
+    remote: &str,
+    root_prefix: Option<&str>,
+    subpath: Option<&str>,
+) -> String {
+    let remote_clean = remote.trim().trim_end_matches(':').trim();
+    let prefix_clean = root_prefix
+        .map(|p| p.trim().trim_matches('/'))
+        .filter(|p| !p.is_empty());
+    let sub_clean = subpath
+        .map(|s| s.trim().trim_matches('/'))
+        .filter(|s| !s.is_empty());
+
+    match (prefix_clean, sub_clean) {
+        (None, None) => format!("{remote_clean}:"),
+        (Some(p), None) => format!("{remote_clean}:{p}"),
+        (None, Some(s)) => format!("{remote_clean}:{s}"),
+        (Some(p), Some(s)) => format!("{remote_clean}:{p}/{s}"),
+    }
+}
+
+/// Returns true only when the active remote is Google Drive (`type = drive`),
+/// guarding Google-Drive-only flags such as `--drive-pacer-*`.
+pub fn is_google_drive_provider(cloud_provider: &str, remote: &str) -> bool {
+    if let Some(detected) = crate::config::get_rclone_remote_type(remote) {
+        return detected.eq_ignore_ascii_case("drive");
+    }
+    cloud_provider.trim().eq_ignore_ascii_case("drive")
+}
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) for safe insertion into KDE XBEL files.
+pub fn escape_xml(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/// Formats a KDE Dolphin Places XML `<bookmark>` entry for the configured cloud provider WebDAV mount.
+pub fn format_kde_cloud_bookmark(href: &str, title: &str) -> String {
+    let escaped_href = escape_xml(href);
+    let escaped_title = escape_xml(title);
+    format!(
+        " <bookmark href=\"{}\">\n  <title>{}</title>\n  <info>\n   <metadata owner=\"http://freedesktop.org\">\n    <bookmark:icon name=\"folder-cloud\"/>\n   </metadata>\n   <metadata owner=\"http://www.kde.org\">\n    <ID>mycloud-gdrive-webdav</ID>\n    <isSystemItem>false</isSystemItem>\n    <IsHidden>false</IsHidden>\n   </metadata>\n  </info>\n </bookmark>\n",
+        escaped_href, escaped_title
+    )
 }
 
 /// Returns the sanitized cloud folder path for a vault: `Aksync/<vault_name>`
@@ -226,9 +290,27 @@ pub fn unescape_octal(s: &str) -> String {
     result
 }
 
-/// Checks whether target_path is mounted with a filesystem type matching fstype_prefix in /proc/self/mountinfo
-pub fn is_mountpoint_ready(mountinfo_content: &str, target_path: &Path, fstype_prefix: &str) -> bool {
-    let canonical_target = target_path.canonicalize().ok();
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_mountpoint_ready_with_canonical(
+    mountinfo_content: &str,
+    target_path: &Path,
+    canonical_target: Option<&Path>,
+    fstype_prefix: &str,
+) -> bool {
+    let lex_target = normalize_lexical(target_path);
     for line in mountinfo_content.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         // mountinfo format:
@@ -241,9 +323,11 @@ pub fn is_mountpoint_ready(mountinfo_content: &str, target_path: &Path, fstype_p
         let mount_point = unescape_octal(parts[4]);
         let mp_path = Path::new(&mount_point);
 
+        // Pure in-memory comparison: never call mp_path.canonicalize() inside the mountinfo loop
+        // because an unrelated hung mount (e.g. stale NFS/FUSE) would block indefinitely.
         let matches_path = mp_path == target_path
-            || canonical_target.as_ref().map(|ct| ct == mp_path).unwrap_or(false)
-            || mp_path.canonicalize().map(|mp_c| mp_c == target_path || canonical_target.as_ref() == Some(&mp_c)).unwrap_or(false);
+            || normalize_lexical(mp_path) == lex_target
+            || canonical_target.map(|ct| ct == mp_path).unwrap_or(false);
 
         if !matches_path {
             continue;
@@ -261,6 +345,21 @@ pub fn is_mountpoint_ready(mountinfo_content: &str, target_path: &Path, fstype_p
     false
 }
 
+/// Checks whether target_path is mounted with a filesystem type matching fstype_prefix in /proc/self/mountinfo
+pub fn is_mountpoint_ready(
+    mountinfo_content: &str,
+    target_path: &Path,
+    fstype_prefix: &str,
+) -> bool {
+    let canonical_target = target_path.canonicalize().ok();
+    is_mountpoint_ready_with_canonical(
+        mountinfo_content,
+        target_path,
+        canonical_target.as_deref(),
+        fstype_prefix,
+    )
+}
+
 /// Awaits until target_path appears in /proc/self/mountinfo with a filesystem starting with fstype_prefix
 pub async fn wait_for_mount(
     path: &Path,
@@ -274,9 +373,20 @@ pub async fn wait_for_mount(
         path, fstype_prefix, timeout
     );
 
+    let path_for_canon = path.to_path_buf();
+    let canonical_target = tokio::task::spawn_blocking(move || path_for_canon.canonicalize().ok())
+        .await
+        .ok()
+        .flatten();
+
     while start.elapsed() < timeout {
-        if let Ok(content) = std::fs::read_to_string("/proc/self/mountinfo") {
-            if is_mountpoint_ready(&content, path, fstype_prefix) {
+        if let Ok(content) = tokio::fs::read_to_string("/proc/self/mountinfo").await {
+            if is_mountpoint_ready_with_canonical(
+                &content,
+                path,
+                canonical_target.as_deref(),
+                fstype_prefix,
+            ) {
                 info!("Mount point at {:?} is confirmed ready", path);
                 return Ok(());
             }
@@ -326,40 +436,7 @@ pub fn get_gdrive_mount_path() -> PathBuf {
 
 /// Atomically writes content to path with 0o600 permissions using a .tmp sibling file
 pub fn write_file_atomic_0600(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let rand_val = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_val));
-    {
-        use std::fs::OpenOptions;
-        use std::io::Write;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&tmp_path, path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::config::write_file_atomic_0600(path, content)
 }
 
 fn remove_bookmarks_matching(content: &mut String, patterns: &[&str]) {
@@ -414,7 +491,10 @@ fn update_gtk_bookmarks() {
             .filter(|line| !is_mycloud_gtk_bookmark(line))
             .map(|s| s.to_string())
             .collect();
-        lines.push(format!("file://{}/.local/share/mycloud/vault MyCloud", home));
+        lines.push(format!(
+            "file://{}/.local/share/mycloud/vault MyCloud",
+            home
+        ));
         let new_content = lines.join("\n") + "\n";
         let _ = write_file_atomic_0600(&bookmarks_path, &new_content);
     }
@@ -446,6 +526,7 @@ pub fn update_kde_places(
     webdav_addr: &str,
     vault_webdav_addr: &str,
     webdav_token: &str,
+    provider_title: &str,
 ) {
     if let Ok(home) = std::env::var("HOME") {
         let xbel_path = PathBuf::from(&home).join(".local/share/user-places.xbel");
@@ -474,7 +555,11 @@ pub fn update_kde_places(
                             if block.contains("<IsHidden>true</IsHidden>") {
                                 break;
                             }
-                            let final_end = if cleaned[end_idx..].starts_with('\n') { end_idx + 1 } else { end_idx };
+                            let final_end = if cleaned[end_idx..].starts_with('\n') {
+                                end_idx + 1
+                            } else {
+                                end_idx
+                            };
                             cleaned.drain(block_start..final_end);
                             continue;
                         }
@@ -482,7 +567,11 @@ pub fn update_kde_places(
                     if let Some(block_start) = cleaned[..pos].rfind("<bookmark") {
                         if let Some(block_end) = cleaned[pos..].find("</bookmark>") {
                             let end_idx = pos + block_end + "</bookmark>".len();
-                            let final_end = if cleaned[end_idx..].starts_with('\n') { end_idx + 1 } else { end_idx };
+                            let final_end = if cleaned[end_idx..].starts_with('\n') {
+                                end_idx + 1
+                            } else {
+                                end_idx
+                            };
                             cleaned.drain(block_start..final_end);
                             continue;
                         }
@@ -493,6 +582,7 @@ pub fn update_kde_places(
 
             let stale_webdav_patterns = [
                 "mycloud-gdrive-webdav",
+                "mycloud-cloud-webdav",
                 "mycloud-vault-webdav",
                 "mycloud-vault-storage",
                 "webdav://127.0.0.1:8765",
@@ -542,14 +632,29 @@ pub fn update_kde_places(
             let runtime_udi = if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
                 format!("/org/kde/fstab/fuse.rclone{}/mycloud/raw_vault", rt)
             } else {
-                format!("/org/kde/fstab/fuse.rclone/run/user/{}/mycloud/raw_vault", uid)
+                format!(
+                    "/org/kde/fstab/fuse.rclone/run/user/{}/mycloud/raw_vault",
+                    uid
+                )
             };
 
-            let home_raw_vault_udi = format!("/org/kde/fstab/fuse.rclone{}/.cache/mycloud/raw_vault", home);
-            let run_uid_udi = format!("/org/kde/fstab/fuse.rclone/run/user/{}/mycloud/raw_vault", uid);
+            let home_raw_vault_udi = format!(
+                "/org/kde/fstab/fuse.rclone{}/.cache/mycloud/raw_vault",
+                home
+            );
+            let run_uid_udi = format!(
+                "/org/kde/fstab/fuse.rclone/run/user/{}/mycloud/raw_vault",
+                uid
+            );
 
-            let gdrive_fuse_udi = format!("/org/kde/fstab/fuse.rclone{}/.local/share/mycloud/gdrive", home);
-            let vault_fuse_mycloud_udi = format!("/org/kde/fstab/fuse.mycloud{}/.local/share/mycloud/vault", home);
+            let gdrive_fuse_udi = format!(
+                "/org/kde/fstab/fuse.rclone{}/.local/share/mycloud/gdrive",
+                home
+            );
+            let vault_fuse_mycloud_udi = format!(
+                "/org/kde/fstab/fuse.mycloud{}/.local/share/mycloud/vault",
+                home
+            );
             let vault_fuse_udi = format!("/org/kde/fstab/fuse{}/.local/share/mycloud/vault", home);
 
             let hide_targets = [
@@ -570,14 +675,11 @@ pub fn update_kde_places(
                 }
             }
 
-            additions.push_str(&format!(
-                " <bookmark href=\"{}\">\n  <title>Google Drive</title>\n  <info>\n   <metadata owner=\"http://freedesktop.org\">\n    <bookmark:icon name=\"folder-cloud\"/>\n   </metadata>\n   <metadata owner=\"http://www.kde.org\">\n    <ID>mycloud-gdrive-webdav</ID>\n    <isSystemItem>false</isSystemItem>\n    <IsHidden>false</IsHidden>\n   </metadata>\n  </info>\n </bookmark>\n",
-                gdrive_url
-            ));
+            additions.push_str(&format_kde_cloud_bookmark(&gdrive_url, provider_title));
 
             additions.push_str(&format!(
                 " <bookmark href=\"{}\">\n  <title>MyCloud</title>\n  <info>\n   <metadata owner=\"http://freedesktop.org\">\n    <bookmark:icon name=\"security-high\"/>\n   </metadata>\n   <metadata owner=\"http://www.kde.org\">\n    <ID>mycloud-vault-webdav</ID>\n    <isSystemItem>false</isSystemItem>\n    <IsHidden>false</IsHidden>\n   </metadata>\n  </info>\n </bookmark>\n",
-                vault_url
+                escape_xml(&vault_url)
             ));
 
             if let Some(pos) = cleaned.rfind("</xbel>") {
@@ -620,6 +722,7 @@ pub fn remove_kde_places(webdav_user: &str, webdav_addr: &str, vault_webdav_addr
                     "webdav://mycloud@",
                     "aksync_",
                     "mycloud-gdrive-webdav",
+                    "mycloud-cloud-webdav",
                     "mycloud-vault-webdav",
                     "mycloud-vault-storage",
                     ".local/share/mycloud/gdrive",
@@ -781,12 +884,142 @@ pub fn read_kwallet_webdav_password(
     None
 }
 
+/// Formats upload and download limits in KiB/s into rclone's `--bwlimit` / `core/bwlimit` syntax.
+/// Returns `"off"` when both are `0`, or `UPLOAD:DOWNLOAD` with `k` suffix and `off` for unlimited side.
+pub fn format_rclone_bwlimit(upload_kbps: u64, download_kbps: u64) -> String {
+    match (upload_kbps, download_kbps) {
+        (0, 0) => "off".to_string(),
+        (up, 0) => format!("{up}k:off"),
+        (0, down) => format!("off:{down}k"),
+        (up, down) => format!("{up}k:{down}k"),
+    }
+}
+
+/// Applies a live bandwidth limit to active rclone RC endpoints via `POST /core/bwlimit`.
+pub async fn apply_rclone_bwlimit(
+    rc_addr: &str,
+    vault_rc_addr: &str,
+    rc_user: &str,
+    rc_pass: &str,
+    rate: &str,
+) {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Failed to build HTTP client for core/bwlimit: {}", e);
+            return;
+        }
+    };
+
+    let payload = serde_json::json!({ "rate": rate });
+    let targets: Vec<&str> = if vault_rc_addr.is_empty() || vault_rc_addr == rc_addr {
+        vec![rc_addr]
+    } else {
+        vec![rc_addr, vault_rc_addr]
+    };
+
+    for addr in targets {
+        if addr.is_empty() {
+            continue;
+        }
+        let url = format!("http://{}/core/bwlimit", addr);
+        match client
+            .post(&url)
+            .basic_auth(rc_user, Some(rc_pass))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                info!("Applied rclone bandwidth limit '{}' on {}", rate, addr);
+            }
+            Ok(resp) => {
+                warn!(
+                    "rclone core/bwlimit on {} returned status {}",
+                    addr,
+                    resp.status()
+                );
+            }
+            Err(_) => {
+                // Mount or secondary RC endpoint may not be running yet
+            }
+        }
+    }
+}
+
+fn parse_busctl_metered(stdout: &str) -> Option<bool> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with("u 1") || trimmed.starts_with("u 3") {
+        Some(true)
+    } else if trimmed.starts_with("u 2") || trimmed.starts_with("u 4") || trimmed.starts_with("u 0")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_nmcli_metered(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let val = line
+            .split_once(':')
+            .map(|(_, v)| v.trim())
+            .unwrap_or(line.trim());
+        val.to_ascii_lowercase().contains("yes")
+    })
+}
+
+/// Checks non-blockingly whether the active Linux network connection is metered via NetworkManager.
+/// Returns `false` if NetworkManager is unavailable or times out.
+pub async fn is_metered_connection() -> bool {
+    let mut busctl_cmd = Command::new("busctl");
+    busctl_cmd
+        .args([
+            "--system",
+            "get-property",
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.NetworkManager",
+            "Metered",
+        ])
+        .kill_on_drop(true);
+
+    if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), busctl_cmd.output()).await
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(metered) = parse_busctl_metered(&stdout) {
+                return metered;
+            }
+        }
+    }
+
+    let mut nmcli_cmd = Command::new("nmcli");
+    nmcli_cmd
+        .args(["-t", "-f", "GENERAL.METERED", "dev", "show"])
+        .kill_on_drop(true);
+
+    if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), nmcli_cmd.output()).await {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return parse_nmcli_metered(&stdout);
+        }
+    }
+
+    false
+}
+
 /// Configuration options for spawning rclone and FUSE processes
 #[derive(Debug, Clone)]
 pub struct ProcessConfig {
     pub vault_name: String,
     pub rclone_bin: String,
     pub rclone_remote: String,
+    pub cloud_provider: String,
+    pub rclone_root_prefix: Option<String>,
     pub rc_addr: String,
     pub vault_rc_addr: String,
     pub rc_user: String,
@@ -800,6 +1033,7 @@ pub struct ProcessConfig {
     pub webdav_user: String,
     pub webdav_pass: String,
     pub htpasswd_path: PathBuf,
+    pub bwlimit: String,
     pub optimizations: crate::config::OptimizationConfig,
 }
 
@@ -814,6 +1048,8 @@ pub struct ProcessManager {
     /// Separate client with a long timeout for Drive's slow `operations/about` call
     about_client: reqwest::Client,
     last_about_attempt: Arc<tokio::sync::RwLock<Option<tokio::time::Instant>>>,
+    /// Set to true if the active backend reports that `operations/about` is unsupported (e.g. S3/WebDAV)
+    about_unsupported: Arc<AtomicBool>,
     /// Last successfully fetched (used, total) storage quota in bytes
     cached_quota: Arc<tokio::sync::RwLock<(u64, u64)>>,
     last_file_count_attempt: Arc<tokio::sync::RwLock<Option<tokio::time::Instant>>>,
@@ -826,11 +1062,47 @@ pub struct ProcessManager {
 
 impl ProcessManager {
     pub fn set_remote(&mut self, remote: String) {
+        if self.config.rclone_remote != remote {
+            self.about_unsupported.store(false, Ordering::Relaxed);
+            if let Ok(mut w) = self.last_about_attempt.try_write() {
+                *w = None;
+            }
+            if let Ok(mut q) = self.cached_quota.try_write() {
+                *q = (0, 0);
+            }
+        }
         self.config.rclone_remote = remote;
+    }
+
+    pub fn set_provider(&mut self, provider: String) {
+        if self.config.cloud_provider != provider {
+            self.about_unsupported.store(false, Ordering::Relaxed);
+            if let Ok(mut w) = self.last_about_attempt.try_write() {
+                *w = None;
+            }
+            if let Ok(mut q) = self.cached_quota.try_write() {
+                *q = (0, 0);
+            }
+        }
+        self.config.cloud_provider = provider;
+    }
+
+    pub fn set_root_prefix(&mut self, root_prefix: Option<String>) {
+        if self.config.rclone_root_prefix != root_prefix {
+            self.about_unsupported.store(false, Ordering::Relaxed);
+            if let Ok(mut w) = self.last_about_attempt.try_write() {
+                *w = None;
+            }
+        }
+        self.config.rclone_root_prefix = root_prefix;
     }
 
     pub fn set_vault_name(&mut self, vault_name: String) {
         self.config.vault_name = vault_name;
+    }
+
+    pub fn set_bwlimit(&mut self, bwlimit: String) {
+        self.config.bwlimit = bwlimit;
     }
 
     pub fn raw_mount_path(&self) -> &std::path::Path {
@@ -859,6 +1131,7 @@ impl ProcessManager {
             http_client,
             about_client,
             last_about_attempt: Arc::new(tokio::sync::RwLock::new(None)),
+            about_unsupported: Arc::new(AtomicBool::new(false)),
             cached_quota: Arc::new(tokio::sync::RwLock::new(initial_quota)),
             last_file_count_attempt: Arc::new(tokio::sync::RwLock::new(None)),
             cached_files_count: Arc::new(AtomicU64::new(initial_files)),
@@ -924,11 +1197,11 @@ impl ProcessManager {
             self.refresh_htpasswd_from_kwallet();
         }
 
-        let remote_spec = if self.config.rclone_remote.ends_with(':') {
-            self.config.rclone_remote.clone()
-        } else {
-            format!("{}:", self.config.rclone_remote)
-        };
+        let remote_spec = format_remote_spec(
+            &self.config.rclone_remote,
+            self.config.rclone_root_prefix.as_deref(),
+            None,
+        );
 
         // Start WebDAV server on 127.0.0.1:8765
         let bind_addr = ensure_localhost_addr(&self.config.webdav_addr);
@@ -979,17 +1252,33 @@ impl ProcessManager {
             .arg("--dir-cache-time")
             .arg(&self.config.optimizations.cache.dir_cache_time)
             .arg("--poll-interval")
-            .arg(&self.config.optimizations.cache.poll_interval)
-            .arg("--drive-pacer-min-sleep")
-            .arg(&self.config.optimizations.network.drive_pacer_min_sleep)
-            .arg("--drive-pacer-burst")
-            .arg(self.config.optimizations.network.drive_pacer_burst.to_string())
-            .arg("--timeout")
+            .arg(&self.config.optimizations.cache.poll_interval);
+
+        if is_google_drive_provider(&self.config.cloud_provider, &self.config.rclone_remote) {
+            cmd.arg("--drive-pacer-min-sleep")
+                .arg(&self.config.optimizations.network.drive_pacer_min_sleep)
+                .arg("--drive-pacer-burst")
+                .arg(
+                    self.config
+                        .optimizations
+                        .network
+                        .drive_pacer_burst
+                        .to_string(),
+                );
+        }
+
+        cmd.arg("--timeout")
             .arg(&self.config.optimizations.network.timeout)
             .arg("--contimeout")
             .arg(&self.config.optimizations.network.contimeout)
             .arg("--low-level-retries")
-            .arg(self.config.optimizations.network.low_level_retries.to_string())
+            .arg(
+                self.config
+                    .optimizations
+                    .network
+                    .low_level_retries
+                    .to_string(),
+            )
             .arg("--retries")
             .arg(self.config.optimizations.network.retries.to_string())
             .arg("--retries-sleep")
@@ -999,8 +1288,11 @@ impl ProcessManager {
             cmd.arg("--no-checksum");
         }
 
-        cmd.stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+        if !self.config.bwlimit.is_empty() && self.config.bwlimit != "off" {
+            cmd.arg("--bwlimit").arg(&self.config.bwlimit);
+        }
+
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
 
         let mut child = cmd.spawn().map_err(|e| ProcessError::SpawnFailed {
             name: "rclone-webdav",
@@ -1011,7 +1303,10 @@ impl ProcessManager {
         info!("rclone serve webdav spawned with PID {}", pid);
 
         if let Ok(Some(status)) = child.try_wait() {
-            warn!("rclone serve webdav exited prematurely with status: {}", status);
+            warn!(
+                "rclone serve webdav exited prematurely with status: {}",
+                status
+            );
         }
 
         self.webdav_child = Some(child);
@@ -1026,11 +1321,18 @@ impl ProcessManager {
         } else {
             ""
         };
+        let provider_title =
+            if crate::config::get_rclone_remote_info(&self.config.rclone_remote).is_some() {
+                crate::config::get_provider_name(&self.config.rclone_remote)
+            } else {
+                crate::config::provider_display_name(&self.config.cloud_provider, None, None)
+            };
         update_kde_places(
             user,
             &self.config.webdav_addr,
             &self.config.vault_webdav_addr,
             &self.config.webdav_pass,
+            &provider_title,
         );
 
         Ok(pid)
@@ -1040,9 +1342,12 @@ impl ProcessManager {
     pub async fn spawn_rclone(&mut self) -> Result<u32, ProcessError> {
         cleanup_stale_port_processes(&self.config.rc_addr);
 
-        let remote_clean = self.config.rclone_remote.trim_end_matches(':');
         let vault_subpath = get_remote_vault_path(&self.config.vault_name);
-        let vault_remote = format!("{}:{}/", remote_clean, vault_subpath);
+        let vault_remote = format_remote_spec(
+            &self.config.rclone_remote,
+            self.config.rclone_root_prefix.as_deref(),
+            Some(&vault_subpath),
+        );
 
         info!(
             "Ensuring remote vault folder '{}' exists via rclone mkdir...",
@@ -1072,7 +1377,10 @@ impl ProcessManager {
         }
 
         if let Err(e) = prepare_empty_mountpoint(&self.config.raw_mount_path) {
-            warn!("Failed to prepare empty raw mount point {:?}: {}", self.config.raw_mount_path, e);
+            warn!(
+                "Failed to prepare empty raw mount point {:?}: {}",
+                self.config.raw_mount_path, e
+            );
         }
 
         let mut cmd = Command::new(&self.config.rclone_bin);
@@ -1096,17 +1404,33 @@ impl ProcessManager {
             .arg("--attr-timeout")
             .arg(&self.config.optimizations.cache.attr_timeout)
             .arg("--poll-interval")
-            .arg(&self.config.optimizations.cache.poll_interval)
-            .arg("--drive-pacer-min-sleep")
-            .arg(&self.config.optimizations.network.drive_pacer_min_sleep)
-            .arg("--drive-pacer-burst")
-            .arg(self.config.optimizations.network.drive_pacer_burst.to_string())
-            .arg("--timeout")
+            .arg(&self.config.optimizations.cache.poll_interval);
+
+        if is_google_drive_provider(&self.config.cloud_provider, &self.config.rclone_remote) {
+            cmd.arg("--drive-pacer-min-sleep")
+                .arg(&self.config.optimizations.network.drive_pacer_min_sleep)
+                .arg("--drive-pacer-burst")
+                .arg(
+                    self.config
+                        .optimizations
+                        .network
+                        .drive_pacer_burst
+                        .to_string(),
+                );
+        }
+
+        cmd.arg("--timeout")
             .arg(&self.config.optimizations.network.timeout)
             .arg("--contimeout")
             .arg(&self.config.optimizations.network.contimeout)
             .arg("--low-level-retries")
-            .arg(self.config.optimizations.network.low_level_retries.to_string())
+            .arg(
+                self.config
+                    .optimizations
+                    .network
+                    .low_level_retries
+                    .to_string(),
+            )
             .arg("--retries")
             .arg(self.config.optimizations.network.retries.to_string())
             .arg("--retries-sleep")
@@ -1118,6 +1442,10 @@ impl ProcessManager {
 
         if self.config.optimizations.network.no_checksum {
             cmd.arg("--no-checksum");
+        }
+
+        if !self.config.bwlimit.is_empty() && self.config.bwlimit != "off" {
+            cmd.arg("--bwlimit").arg(&self.config.bwlimit);
         }
 
         cmd.arg("--rc")
@@ -1152,7 +1480,8 @@ impl ProcessManager {
         );
 
         let start = tokio::time::Instant::now();
-        let retry_interval = Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
+        let retry_interval =
+            Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
 
         while start.elapsed() < timeout {
             match self
@@ -1221,21 +1550,28 @@ impl ProcessManager {
         });
     }
 
-    /// Queries real Google Drive storage quota and live transfer stats via rclone RC API
+    /// Queries cloud storage quota and live transfer stats via rclone RC API
     pub async fn query_rclone_stats(&self) -> RcloneStats {
         let mut stats = RcloneStats::default();
 
-        let remote_spec = if self.config.rclone_remote.ends_with(':') {
-            self.config.rclone_remote.clone()
-        } else {
-            format!("{}:", self.config.rclone_remote)
-        };
+        let remote_spec = format_remote_spec(
+            &self.config.rclone_remote,
+            self.config.rclone_root_prefix.as_deref(),
+            None,
+        );
 
         // 1. Quota from operations/about: cached, refreshed at most every about_refresh_interval_secs.
         // Google Drive about calls are network-bound and take several seconds.
         // We fetch quota in a non-blocking background task so 1-second transfer ticks never freeze.
-        let about_refresh_interval = Duration::from_secs(self.config.optimizations.network.about_refresh_interval_secs);
-        let should_refresh = {
+        let about_refresh_interval = Duration::from_secs(
+            self.config
+                .optimizations
+                .network
+                .about_refresh_interval_secs,
+        );
+        let should_refresh = if self.about_unsupported.load(Ordering::Relaxed) {
+            false
+        } else {
             let mut last_attempt = self.last_about_attempt.write().await;
             let due = match *last_attempt {
                 Some(inst) => inst.elapsed() >= about_refresh_interval,
@@ -1253,17 +1589,28 @@ impl ProcessManager {
             let rc_pass = self.config.rc_pass.clone();
             let rclone_bin = self.config.rclone_bin.clone();
             let remote_spec_clone = remote_spec.clone();
+            let cloud_provider_clone = self.config.cloud_provider.clone();
             let about_client = self.about_client.clone();
             let cached_quota = Arc::clone(&self.cached_quota);
             let last_about_attempt = Arc::clone(&self.last_about_attempt);
+            let about_unsupported = Arc::clone(&self.about_unsupported);
 
             tokio::spawn(async move {
+                let is_unsupported_msg = |msg: &str| -> bool {
+                    let lower = msg.to_ascii_lowercase();
+                    lower.contains("doesn't support about")
+                        || lower.contains("not supported")
+                        || lower.contains("unsupported")
+                        || lower.contains("not implemented")
+                };
+
                 info!(
                     "Querying cloud storage quota for '{}' via RC API...",
                     remote_spec_clone
                 );
                 let about_url = format!("http://{}/operations/about", rc_addr);
                 let mut fetched = None;
+                let mut unsupported = false;
 
                 // Primary attempt: RC operations/about
                 match about_client
@@ -1280,16 +1627,24 @@ impl ProcessManager {
                                 let used = about_data.used.unwrap_or(0);
                                 if total > 0 {
                                     fetched = Some((used, total));
+                                } else if cloud_provider_clone.eq_ignore_ascii_case("s3") {
+                                    unsupported = true;
                                 }
                             }
                             Err(e) => warn!("Failed to parse rclone about JSON response: {}", e),
                         }
                     }
                     Ok(resp) => {
-                        warn!(
-                            "rclone operations/about returned HTTP non-success status: {}",
-                            resp.status()
-                        );
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        if is_unsupported_msg(&body) {
+                            unsupported = true;
+                        } else {
+                            warn!(
+                                "rclone operations/about returned HTTP non-success status: {}",
+                                status
+                            );
+                        }
                     }
                     Err(e) => {
                         warn!("rclone operations/about HTTP request failed: {}", e);
@@ -1297,38 +1652,48 @@ impl ProcessManager {
                 }
 
                 // Resilient fallback: CLI `rclone about <remote> --json`
-                if fetched.is_none() {
+                if fetched.is_none() && !unsupported && rclone_bin != "true" {
                     info!(
                         "Falling back to CLI 'rclone about' for '{}'...",
                         remote_spec_clone
                     );
-                    match Command::new(&rclone_bin)
+                    let mut cli_cmd = Command::new(&rclone_bin);
+                    cli_cmd
                         .arg("about")
                         .arg(&remote_spec_clone)
                         .arg("--json")
-                        .output()
-                        .await
-                    {
-                        Ok(output) if output.status.success() => {
+                        .kill_on_drop(true);
+                    match tokio::time::timeout(Duration::from_secs(15), cli_cmd.output()).await {
+                        Ok(Ok(output)) if output.status.success() => {
                             match serde_json::from_slice::<RcloneAboutResponse>(&output.stdout) {
                                 Ok(about_data) => {
                                     let total = about_data.total.unwrap_or(0);
                                     let used = about_data.used.unwrap_or(0);
                                     if total > 0 {
                                         fetched = Some((used, total));
+                                    } else {
+                                        unsupported = true;
                                     }
                                 }
                                 Err(e) => warn!("Failed to parse CLI rclone about JSON: {}", e),
                             }
                         }
-                        Ok(output) => {
-                            warn!(
-                                "CLI rclone about exited with non-zero code: {:?}",
-                                output.status.code()
-                            );
+                        Ok(Ok(output)) => {
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            if is_unsupported_msg(&stderr) {
+                                unsupported = true;
+                            } else {
+                                warn!(
+                                    "CLI rclone about exited with non-zero code: {:?}",
+                                    output.status.code()
+                                );
+                            }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             warn!("Failed to execute CLI rclone about fallback: {}", e);
+                        }
+                        Err(_) => {
+                            warn!("CLI rclone about timed out for '{}'", remote_spec_clone);
                         }
                     }
                 }
@@ -1339,11 +1704,22 @@ impl ProcessManager {
                         used, total
                     );
                     *cached_quota.write().await = (used, total);
+                } else if unsupported {
+                    info!(
+                        "Cloud provider for '{}' does not report storage quota via rclone about; skipping repeated quota retries",
+                        remote_spec_clone
+                    );
+                    about_unsupported.store(true, Ordering::Relaxed);
                 } else {
-                    warn!("Failed to fetch cloud storage quota; scheduling retry in 10s");
-                    // On failure, schedule retry in 10 seconds instead of backing off 5 minutes
+                    warn!("Failed to fetch cloud storage quota; scheduling retry in 30s");
                     let mut attempt = last_about_attempt.write().await;
-                    *attempt = Some(tokio::time::Instant::now() - Duration::from_secs(290));
+                    let backoff_step =
+                        about_refresh_interval.saturating_sub(Duration::from_secs(30));
+                    *attempt = Some(
+                        tokio::time::Instant::now()
+                            .checked_sub(backoff_step)
+                            .unwrap_or_else(tokio::time::Instant::now),
+                    );
                 }
             });
         }
@@ -1364,7 +1740,7 @@ impl ProcessManager {
         {
             if resp.status().is_success() {
                 if let Ok(core_data) = resp.json::<RcloneCoreStatsResponse>().await {
-                    let speed = core_data.speed.unwrap_or(0.0) as u64;
+                    let speed = core_data.speed.unwrap_or(0.0).max(0.0) as u64;
                     stats.download_speed = speed;
                 }
             }
@@ -1420,7 +1796,10 @@ impl ProcessManager {
         unmount_path_lazy(&self.config.target_mount_path);
 
         if let Err(e) = prepare_empty_mountpoint(&self.config.target_mount_path) {
-            warn!("Failed to prepare empty target mount point {:?}: {}", self.config.target_mount_path, e);
+            warn!(
+                "Failed to prepare empty target mount point {:?}: {}",
+                self.config.target_mount_path, e
+            );
         }
 
         let mut cmd = Command::new(&self.config.fuse_bin);
@@ -1451,9 +1830,17 @@ impl ProcessManager {
         self.fuse_child = Some(child);
 
         // Wait for target mount to be ready before Vault WebDAV and freeze prevention (1.4)
-        let mount_timeout = Duration::from_secs(self.config.optimizations.network.rc_ready_timeout_secs);
-        let retry_interval = Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
-        wait_for_mount(&self.config.target_mount_path, "fuse", mount_timeout, retry_interval).await?;
+        let mount_timeout =
+            Duration::from_secs(self.config.optimizations.network.rc_ready_timeout_secs);
+        let retry_interval =
+            Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
+        wait_for_mount(
+            &self.config.target_mount_path,
+            "fuse",
+            mount_timeout,
+            retry_interval,
+        )
+        .await?;
 
         if self.config.optimizations.features.enable_freeze_prevention {
             apply_folder_freeze_prevention_rules(&self.config.target_mount_path);
@@ -1532,8 +1919,7 @@ impl ProcessManager {
         let pid = child.id().unwrap_or(0);
         info!(
             "Vault WebDAV server spawned with PID {} on {}",
-            pid,
-            vault_bind_addr
+            pid, vault_bind_addr
         );
 
         if let Ok(Some(status)) = child.try_wait() {
@@ -1553,11 +1939,18 @@ impl ProcessManager {
         } else {
             ""
         };
+        let provider_title =
+            if crate::config::get_rclone_remote_info(&self.config.rclone_remote).is_some() {
+                crate::config::get_provider_name(&self.config.rclone_remote)
+            } else {
+                crate::config::provider_display_name(&self.config.cloud_provider, None, None)
+            };
         update_kde_places(
             user,
             &self.config.webdav_addr,
             &self.config.vault_webdav_addr,
             &self.config.webdav_pass,
+            &provider_title,
         );
         Ok(pid)
     }
@@ -1571,10 +1964,18 @@ impl ProcessManager {
     ) -> Result<(), ProcessError> {
         if exited_name == "rclone" && !skip_rclone {
             self.spawn_rclone().await?;
-            let rc_timeout = Duration::from_secs(self.config.optimizations.network.rc_ready_timeout_secs);
-            let retry_interval = Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
+            let rc_timeout =
+                Duration::from_secs(self.config.optimizations.network.rc_ready_timeout_secs);
+            let retry_interval =
+                Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
             self.wait_rclone_rc_ready(rc_timeout).await?;
-            wait_for_mount(&self.config.raw_mount_path, "fuse", rc_timeout, retry_interval).await?;
+            wait_for_mount(
+                &self.config.raw_mount_path,
+                "fuse",
+                rc_timeout,
+                retry_interval,
+            )
+            .await?;
             if self.config.optimizations.features.enable_freeze_prevention {
                 apply_folder_freeze_prevention_rules(&self.config.raw_mount_path);
             }
@@ -1686,7 +2087,8 @@ impl ProcessManager {
     /// Sends SIGTERM to all child processes and cleans up mount points
     pub async fn terminate_all(&mut self) -> Result<(), ProcessError> {
         info!("Initiating graceful termination of child processes");
-        let sigterm_timeout = Duration::from_secs(self.config.optimizations.process.sigterm_timeout_secs);
+        let sigterm_timeout =
+            Duration::from_secs(self.config.optimizations.process.sigterm_timeout_secs);
 
         // 0. Terminate WebDAV
         if let Some(mut webdav) = self.webdav_child.take() {
@@ -1772,7 +2174,11 @@ impl ProcessManager {
         unmount_path_lazy(&self.config.raw_mount_path);
 
         // 5. Clean up WebDAV bookmarks from KDE Places so no stale links remain when stopped
-        remove_kde_places(&self.config.webdav_user, &self.config.webdav_addr, &self.config.vault_webdav_addr);
+        remove_kde_places(
+            &self.config.webdav_user,
+            &self.config.webdav_addr,
+            &self.config.vault_webdav_addr,
+        );
 
         // 6. Clean up temporary htpasswd file
         let _ = std::fs::remove_file(&self.config.htpasswd_path);
@@ -1789,8 +2195,14 @@ mod tests {
     #[test]
     fn test_unescape_octal() {
         assert_eq!(unescape_octal(r"hello\040world"), "hello world");
-        assert_eq!(unescape_octal(r"/home/testuser/My\040Cloud/Vault"), "/home/testuser/My Cloud/Vault");
-        assert_eq!(unescape_octal(r"normal_path/no_escapes"), "normal_path/no_escapes");
+        assert_eq!(
+            unescape_octal(r"/home/testuser/My\040Cloud/Vault"),
+            "/home/testuser/My Cloud/Vault"
+        );
+        assert_eq!(
+            unescape_octal(r"normal_path/no_escapes"),
+            "normal_path/no_escapes"
+        );
         assert_eq!(unescape_octal(r"\011tab\012newline"), "\ttab\nnewline");
     }
 
@@ -1805,21 +2217,37 @@ mod tests {
 
         // Matching fuse.rclone
         let target_raw = Path::new("/home/testuser/.cache/mycloud/raw_vault");
-        assert!(is_mountpoint_ready(sample_mountinfo, target_raw, "fuse.rclone"));
+        assert!(is_mountpoint_ready(
+            sample_mountinfo,
+            target_raw,
+            "fuse.rclone"
+        ));
         assert!(is_mountpoint_ready(sample_mountinfo, target_raw, "fuse"));
 
         // Matching path with octal escape (\040 space)
         let target_space = Path::new("/home/testuser/My Cloud");
-        assert!(is_mountpoint_ready(sample_mountinfo, target_space, "fuse.mycloud"));
+        assert!(is_mountpoint_ready(
+            sample_mountinfo,
+            target_space,
+            "fuse.mycloud"
+        ));
         assert!(is_mountpoint_ready(sample_mountinfo, target_space, "fuse"));
 
         // Matching fuse
         let target_desktop = Path::new("/home/testuser/Desktop");
-        assert!(is_mountpoint_ready(sample_mountinfo, target_desktop, "fuse"));
+        assert!(is_mountpoint_ready(
+            sample_mountinfo,
+            target_desktop,
+            "fuse"
+        ));
 
         // Non-matching path
         let target_nonexistent = Path::new("/home/testuser/nonexistent");
-        assert!(!is_mountpoint_ready(sample_mountinfo, target_nonexistent, "fuse"));
+        assert!(!is_mountpoint_ready(
+            sample_mountinfo,
+            target_nonexistent,
+            "fuse"
+        ));
 
         // Wrong fstype prefix
         assert!(!is_mountpoint_ready(sample_mountinfo, target_raw, "ext4"));
@@ -1829,13 +2257,17 @@ mod tests {
     fn test_ensure_localhost_addr() {
         assert_eq!(ensure_localhost_addr("127.0.0.1:8765"), "127.0.0.1:8765");
         assert_eq!(ensure_localhost_addr("0.0.0.0:8765"), "127.0.0.1:8765");
-        assert_eq!(ensure_localhost_addr("192.168.1.100:9999"), "127.0.0.1:9999");
+        assert_eq!(
+            ensure_localhost_addr("192.168.1.100:9999"),
+            "127.0.0.1:9999"
+        );
         assert_eq!(ensure_localhost_addr("8765"), "127.0.0.1:8765");
     }
 
     #[test]
     fn test_prepare_empty_mountpoint() {
-        let temp_dir = std::env::temp_dir().join(format!("mycloud_test_mountpoint_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_mountpoint_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).expect("create temp dir failed");
 
@@ -1870,7 +2302,8 @@ mod tests {
 
     #[test]
     fn test_write_htpasswd_file() {
-        let existing_kw = read_kwallet_webdav_password("mycloud", "127.0.0.1:8765", "127.0.0.1:8766");
+        let existing_kw =
+            read_kwallet_webdav_password("mycloud", "127.0.0.1:8765", "127.0.0.1:8766");
         let path = write_htpasswd_file("testuser", "testpass").expect("write htpasswd failed");
         assert!(path.exists());
         let content = std::fs::read_to_string(&path).expect("read htpasswd failed");
@@ -1887,6 +2320,8 @@ mod tests {
             vault_name: "Vault".to_string(),
             rclone_bin: "true".to_string(),
             rclone_remote: "drive:".to_string(),
+            cloud_provider: "drive".to_string(),
+            rclone_root_prefix: None,
             rc_addr: "127.0.0.1:5572".to_string(),
             vault_rc_addr: "127.0.0.1:5574".to_string(),
             rc_user: "u".to_string(),
@@ -1900,6 +2335,7 @@ mod tests {
             webdav_user: "u".to_string(),
             webdav_pass: "p".to_string(),
             htpasswd_path: PathBuf::from("/tmp/htpasswd"),
+            bwlimit: "off".to_string(),
             optimizations: opt,
         };
         let mut pm = ProcessManager::new(cfg, (0, 0), 0);
@@ -1953,7 +2389,8 @@ mod tests {
   </info>
  </bookmark>
 </xbel>
-"#.to_string();
+"#
+        .to_string();
 
         let stale_patterns = ["mycloud-gdrive-webdav", "mycloud-vault-webdav"];
         remove_bookmarks_matching(&mut xbel, &stale_patterns);
@@ -1976,7 +2413,8 @@ mod tests {
   </info>
  </bookmark>
 </xbel>
-"#.to_string();
+"#
+        .to_string();
 
         let stale_patterns = ["folder-cloud"];
         remove_bookmarks_matching(&mut xbel, &stale_patterns);
@@ -1986,7 +2424,8 @@ mod tests {
 
     #[test]
     fn test_write_file_atomic_0600() {
-        let temp_dir = std::env::temp_dir().join(format!("mycloud_test_atomic_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_atomic_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         let target_file = temp_dir.join("test_file.txt");
 
@@ -2003,5 +2442,96 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_format_rclone_bwlimit() {
+        assert_eq!(format_rclone_bwlimit(0, 0), "off");
+        assert_eq!(format_rclone_bwlimit(1024, 0), "1024k:off");
+        assert_eq!(format_rclone_bwlimit(0, 2048), "off:2048k");
+        assert_eq!(format_rclone_bwlimit(512, 4096), "512k:4096k");
+    }
+
+    #[test]
+    fn test_metered_output_parsers() {
+        assert_eq!(parse_busctl_metered("u 1\n"), Some(true));
+        assert_eq!(parse_busctl_metered("u 3\n"), Some(true));
+        assert_eq!(parse_busctl_metered("u 2\n"), Some(false));
+        assert_eq!(parse_busctl_metered("u 4\n"), Some(false));
+        assert_eq!(parse_busctl_metered("u 0\n"), Some(false));
+        assert_eq!(parse_busctl_metered("unexpected"), None);
+
+        assert!(parse_nmcli_metered("GENERAL.METERED:yes\n"));
+        assert!(parse_nmcli_metered(
+            "GENERAL.METERED:unknown\nGENERAL.METERED:yes (guessed)\n"
+        ));
+        assert!(!parse_nmcli_metered(
+            "GENERAL.METERED:no\nGENERAL.METERED:unknown\n"
+        ));
+    }
+
+    #[test]
+    fn test_format_remote_spec() {
+        assert_eq!(
+            format_remote_spec("mycloud_drive", None, None),
+            "mycloud_drive:"
+        );
+        assert_eq!(
+            format_remote_spec("mycloud_drive:", Some("  "), None),
+            "mycloud_drive:"
+        );
+        assert_eq!(
+            format_remote_spec("mycloud_drive", None, Some("Aksync/Vault")),
+            "mycloud_drive:Aksync/Vault"
+        );
+        assert_eq!(
+            format_remote_spec("mycloud_s3", Some("my-bucket"), None),
+            "mycloud_s3:my-bucket"
+        );
+        assert_eq!(
+            format_remote_spec("mycloud_s3:", Some("/my-bucket/"), Some("/Aksync/Vault/")),
+            "mycloud_s3:my-bucket/Aksync/Vault"
+        );
+        assert_eq!(
+            format_remote_spec("  mycloud_webdav: ", Some("/cloud/root/"), Some("Aksync")),
+            "mycloud_webdav:cloud/root/Aksync"
+        );
+    }
+
+    #[test]
+    fn test_is_google_drive_provider() {
+        assert!(is_google_drive_provider(
+            "drive",
+            "__nonexistent_test_remote__"
+        ));
+        assert!(is_google_drive_provider(
+            "DRIVE",
+            "__nonexistent_test_remote__"
+        ));
+        assert!(!is_google_drive_provider(
+            "s3",
+            "__nonexistent_test_remote__"
+        ));
+        assert!(!is_google_drive_provider(
+            "webdav",
+            "__nonexistent_test_remote__"
+        ));
+        assert!(!is_google_drive_provider(
+            "onedrive",
+            "__nonexistent_test_remote__"
+        ));
+    }
+
+    #[test]
+    fn test_escape_xml_and_kde_bookmark() {
+        let raw = r#"Cloud & "My" <Vault> 'Test'"#;
+        assert_eq!(
+            escape_xml(raw),
+            "Cloud &amp; &quot;My&quot; &lt;Vault&gt; &apos;Test&apos;"
+        );
+
+        let bookmark = format_kde_cloud_bookmark("webdav://127.0.0.1:8765/", "S3 & <R2>");
+        assert!(bookmark.contains("<title>S3 &amp; &lt;R2&gt;</title>"));
+        assert!(bookmark.contains("<ID>mycloud-gdrive-webdav</ID>"));
     }
 }

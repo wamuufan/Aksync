@@ -23,6 +23,30 @@ fn default_rclone_remote() -> String {
     "mycloud_drive".to_string()
 }
 
+fn default_cloud_provider() -> String {
+    "drive".to_string()
+}
+
+fn default_trash_retention_days() -> u32 {
+    30
+}
+
+fn default_trash_max_size_mb() -> u64 {
+    5120
+}
+
+fn default_max_delete_threshold() -> u32 {
+    100
+}
+
+/// User-configured custom directory (inside or outside $HOME) synced to `vault/custom/<alias>`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSyncFolder {
+    pub alias: String,
+    pub local_path: String,
+    pub enabled: bool,
+}
+
 /// Persistent daemon configuration stored in ~/.config/mycloud/config.toml
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -33,6 +57,14 @@ pub struct DaemonConfig {
     /// Remote name configured in rclone (default: "mycloud_drive")
     #[serde(default = "default_rclone_remote")]
     pub rclone_remote: String,
+
+    /// Cloud storage provider identifier (e.g. "drive", "onedrive", "dropbox", "pcloud", "box", "s3", "webdav")
+    #[serde(default = "default_cloud_provider")]
+    pub cloud_provider: String,
+
+    /// Optional S3 bucket name or remote base subfolder prefix (normalized without leading/trailing '/')
+    #[serde(default)]
+    pub rclone_root_prefix: Option<String>,
 
     /// Whether rclone remote has been successfully authorized and configured
     #[serde(default)]
@@ -66,6 +98,10 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub selected_sync_folders: Vec<String>,
 
+    /// Custom user-specified folders (inside or outside $HOME) synced to `vault/custom/<alias>`
+    #[serde(default)]
+    pub custom_sync_folders: Vec<CustomSyncFolder>,
+
     /// Whether to synchronize hidden files and directories (starting with dot) (default: false)
     #[serde(default)]
     pub sync_hidden_files: bool,
@@ -89,6 +125,30 @@ pub struct DaemonConfig {
     /// Hex-encoded wrapped Data Master Key (encrypted with KEK derived from recovery key)
     #[serde(default)]
     pub wrapped_dmk_recovery: Option<String>,
+
+    /// Number of days to retain deleted files in Trash (0 disables age-based pruning)
+    #[serde(default = "default_trash_retention_days")]
+    pub trash_retention_days: u32,
+
+    /// Maximum allowed Trash size in MiB before oldest files are pruned (0 disables size-based pruning)
+    #[serde(default = "default_trash_max_size_mb")]
+    pub trash_max_size_mb: u64,
+
+    /// Maximum deletions allowed in a single folder sync cycle before aborting (0 disables limit)
+    #[serde(default = "default_max_delete_threshold")]
+    pub max_delete_threshold: u32,
+
+    /// Upload bandwidth limit in KiB/s applied to rclone (0 = unlimited)
+    #[serde(default)]
+    pub upload_limit_kbps: u64,
+
+    /// Download bandwidth limit in KiB/s applied to rclone (0 = unlimited)
+    #[serde(default)]
+    pub download_limit_kbps: u64,
+
+    /// Whether to skip scheduled background syncs on metered connections
+    #[serde(default)]
+    pub pause_on_metered: bool,
 }
 
 impl Default for DaemonConfig {
@@ -97,6 +157,8 @@ impl Default for DaemonConfig {
         Self {
             vault_name: default_vault_name(),
             rclone_remote: "mycloud_drive".to_string(),
+            cloud_provider: default_cloud_provider(),
+            rclone_root_prefix: None,
             rclone_configured: false,
             vault_salt_base64: None,
             vault_initialized: false,
@@ -105,12 +167,19 @@ impl Default for DaemonConfig {
             cached_storage_total: 0,
             cached_files_count: 0,
             selected_sync_folders: Vec::new(),
+            custom_sync_folders: Vec::new(),
             sync_hidden_files: opt.sync.default_sync_hidden_files,
             webdav_password: None,
             custom_client_id: None,
             custom_client_secret: None,
             wrapped_dmk: None,
             wrapped_dmk_recovery: None,
+            trash_retention_days: default_trash_retention_days(),
+            trash_max_size_mb: default_trash_max_size_mb(),
+            max_delete_threshold: default_max_delete_threshold(),
+            upload_limit_kbps: 0,
+            download_limit_kbps: 0,
+            pause_on_metered: false,
         }
     }
 }
@@ -201,47 +270,492 @@ impl DaemonConfig {
     }
 }
 
-/// Determines the human-friendly cloud provider name (e.g. "Google Drive", "OneDrive", "Dropbox")
-pub fn get_provider_name(remote: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let rclone_conf = format!("{home}/.config/rclone/rclone.conf");
-    let target_section = format!("[{}]", remote.trim_end_matches(':'));
+/// Normalizes an optional remote root prefix (bucket or subfolder) by trimming leading/trailing slashes.
+pub fn normalize_root_prefix(prefix: Option<&str>) -> Option<String> {
+    let raw = prefix?.trim().trim_matches('/');
+    if raw.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = raw
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
 
-    if let Ok(content) = std::fs::read_to_string(&rclone_conf) {
-        let mut in_section = false;
-        for line in content.lines() {
-            let t = line.trim();
-            if t == target_section {
-                in_section = true;
-            } else if t.starts_with('[') {
-                in_section = false;
-            } else if in_section && t.starts_with("type") {
-                if let Some((_, val)) = t.split_once('=') {
-                    match val.trim().to_lowercase().as_str() {
-                        "drive" => return "Google Drive".to_string(),
-                        "onedrive" => return "OneDrive".to_string(),
-                        "dropbox" => return "Dropbox".to_string(),
-                        "s3" => return "Amazon S3".to_string(),
-                        "webdav" => return "WebDAV".to_string(),
-                        "pcloud" => return "pCloud".to_string(),
-                        "mega" => return "MEGA".to_string(),
-                        "box" => return "Box".to_string(),
-                        other => {
-                            if !other.is_empty() {
-                                let mut chars = other.chars();
-                                return match chars.next() {
-                                    None => "Google Drive".to_string(),
-                                    Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
-                                };
-                            }
-                        }
+/// Validates an rclone remote name strictly to `[A-Za-z0-9_-]{1,64}` (and never starting with `-`).
+pub fn validate_remote_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim().trim_end_matches(':');
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("Remote name must be 1 to 64 characters long".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Remote name cannot start with '-'".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Remote name may only contain ASCII letters, digits, '_' and '-'".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates an optional bucket/subpath prefix, rejecting traversal (`..`), NUL, and control characters.
+pub fn validate_root_prefix(
+    prefix: Option<&str>,
+    required: bool,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = prefix {
+        if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') || raw.contains('\\') {
+            return Err(
+                "Root prefix cannot contain NUL, newline, or backslash characters".to_string(),
+            );
+        }
+        if raw.contains(':') {
+            return Err("Root prefix cannot contain ':'".to_string());
+        }
+        if raw.contains("..") {
+            return Err("Root prefix cannot contain '..'".to_string());
+        }
+        for seg in raw.trim().trim_matches('/').split('/') {
+            let s = seg.trim();
+            if s == "." || s == ".." {
+                return Err("Root prefix cannot contain '.' or '..' segments".to_string());
+            }
+        }
+    }
+    let normalized = normalize_root_prefix(prefix);
+    if required && normalized.is_none() {
+        return Err("Bucket name is required for S3-compatible storage".to_string());
+    }
+    Ok(normalized)
+}
+
+/// Atomically writes content to `path` with `0o600` permissions (and `0o700` parent directory).
+pub fn write_file_atomic_0600(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let rand_val = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_val));
+    {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Resolves the active `rclone.conf` path from environment variables without spawning a subprocess.
+pub fn resolve_rclone_config_path_sync() -> PathBuf {
+    if let Ok(explicit) = std::env::var("RCLONE_CONFIG") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(xdg_cfg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg_cfg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("rclone/rclone.conf");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config/rclone/rclone.conf")
+}
+
+/// Discovers the `rclone.conf` path via `rclone config file` (with `RCLONE_CONFIG` and `~/.config/rclone/rclone.conf` fallback).
+pub async fn resolve_rclone_config_path(rclone_bin: &str) -> PathBuf {
+    if let Ok(explicit) = std::env::var("RCLONE_CONFIG") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if rclone_bin != "true" {
+        let mut cmd = tokio::process::Command::new(rclone_bin);
+        cmd.args(["config", "file"]).kill_on_drop(true);
+        if let Ok(Ok(out)) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output()).await
+        {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Some(last_line) = stdout.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+                    let candidate = PathBuf::from(last_line);
+                    if candidate.is_absolute() {
+                        return candidate;
                     }
                 }
             }
         }
     }
+    resolve_rclone_config_path_sync()
+}
+
+/// Lists section names (`[remote]`) present in an `rclone.conf` string.
+pub fn parse_rclone_remote_names(content: &str) -> Vec<String> {
+    let mut remotes = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
+            let name = trimmed[1..trimmed.len() - 1].trim();
+            if !name.is_empty() && !remotes.iter().any(|r| r == name) {
+                remotes.push(name.to_string());
+            }
+        }
+    }
+    remotes
+}
+
+fn validate_ini_section(section: &str) -> Result<(), String> {
+    if section.is_empty()
+        || section.contains('\n')
+        || section.contains('\r')
+        || section.contains('\0')
+        || section.contains('[')
+        || section.contains(']')
+    {
+        return Err("Invalid rclone remote section name".to_string());
+    }
+    Ok(())
+}
+
+fn validate_ini_kv(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key.contains('\n')
+        || key.contains('\r')
+        || key.contains('\0')
+        || key.contains('=')
+        || key.contains('[')
+        || key.contains(']')
+        || key.chars().any(char::is_whitespace)
+    {
+        return Err(format!("Invalid rclone configuration key '{key}'"));
+    }
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        return Err(format!(
+            "Configuration value for '{key}' contains forbidden newline or NUL characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Replaces or inserts `[section_name]` inside `existing` INI content while preserving all other sections.
+pub fn upsert_rclone_conf_section_in_content(
+    existing: &str,
+    section_name: &str,
+    entries: &[(&str, &str)],
+) -> Result<String, String> {
+    validate_ini_section(section_name)?;
+    for (k, v) in entries {
+        validate_ini_kv(k, v)?;
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_target = false;
+    let mut found_target = false;
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            let sec = trimmed[1..trimmed.len() - 1].trim();
+            if in_target && out_lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                out_lines.push(String::new());
+            }
+            if sec == section_name {
+                in_target = true;
+                found_target = true;
+                out_lines.push(format!("[{section_name}]"));
+                for (k, v) in entries {
+                    out_lines.push(format!("{k} = {v}"));
+                }
+            } else {
+                in_target = false;
+                out_lines.push(line.to_string());
+            }
+        } else if !in_target {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    if !found_target {
+        if !out_lines.is_empty() && out_lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+            out_lines.push(String::new());
+        }
+        out_lines.push(format!("[{section_name}]"));
+        for (k, v) in entries {
+            out_lines.push(format!("{k} = {v}"));
+        }
+    }
+
+    let mut result = out_lines.join("\n");
+    if !result.is_empty() {
+        result.push('\n');
+    }
+    Ok(result)
+}
+
+/// Atomically writes/updates `[section_name]` in `conf_path` with `0o600` permissions.
+pub fn upsert_rclone_conf_section(
+    conf_path: &Path,
+    section_name: &str,
+    entries: &[(&str, &str)],
+) -> Result<(), String> {
+    let existing = if conf_path.exists() {
+        std::fs::read_to_string(conf_path)
+            .map_err(|e| format!("Failed to read rclone config {:?}: {e}", conf_path))?
+    } else {
+        String::new()
+    };
+    let updated = upsert_rclone_conf_section_in_content(&existing, section_name, entries)?;
+    write_file_atomic_0600(conf_path, &updated)
+        .map_err(|e| format!("Failed to write rclone config {:?}: {e}", conf_path))
+}
+
+/// Updates or removes specific keys inside an existing `[section_name]` without disturbing other keys (like `token`) or sections.
+pub fn update_rclone_conf_keys_in_content(
+    existing: &str,
+    section_name: &str,
+    updates: &[(&str, Option<&str>)],
+) -> Result<Option<String>, String> {
+    validate_ini_section(section_name)?;
+    for (k, v_opt) in updates {
+        validate_ini_kv(k, v_opt.unwrap_or(""))?;
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_target = false;
+    let mut found_target = false;
+    let mut handled = vec![false; updates.len()];
+
+    let flush_missing_updates = |out: &mut Vec<String>, handled_flags: &[bool]| {
+        // Insert new keys before any trailing blank line of the section
+        let mut trailing_blanks = 0usize;
+        while out.last().map(|l| l.is_empty()).unwrap_or(false) {
+            out.pop();
+            trailing_blanks += 1;
+        }
+        for (idx, (k, v_opt)) in updates.iter().enumerate() {
+            if !handled_flags[idx] {
+                if let Some(v) = v_opt {
+                    out.push(format!("{k} = {v}"));
+                }
+            }
+        }
+        for _ in 0..trailing_blanks {
+            out.push(String::new());
+        }
+    };
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            if in_target {
+                flush_missing_updates(&mut out_lines, &handled);
+            }
+            let sec = trimmed[1..trimmed.len() - 1].trim();
+            in_target = sec == section_name;
+            if in_target {
+                found_target = true;
+            }
+            out_lines.push(line.to_string());
+        } else if in_target {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                let key_clean = k.trim();
+                if let Some((idx, (_, v_opt))) = updates
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (uk, _))| *uk == key_clean)
+                {
+                    handled[idx] = true;
+                    if let Some(v) = v_opt {
+                        out_lines.push(format!("{key_clean} = {v}"));
+                    }
+                    continue;
+                }
+            }
+            out_lines.push(line.to_string());
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    if !found_target {
+        return Ok(None);
+    }
+    if in_target {
+        flush_missing_updates(&mut out_lines, &handled);
+    }
+
+    let mut result = out_lines.join("\n");
+    if !result.is_empty() {
+        result.push('\n');
+    }
+    Ok(Some(result))
+}
+
+/// Updates or removes specific keys in an existing `[section_name]` inside `conf_path`.
+pub fn update_rclone_conf_keys(
+    conf_path: &Path,
+    section_name: &str,
+    updates: &[(&str, Option<&str>)],
+) -> Result<bool, String> {
+    if !conf_path.exists() {
+        return Ok(false);
+    }
+    let existing = std::fs::read_to_string(conf_path)
+        .map_err(|e| format!("Failed to read rclone config {:?}: {e}", conf_path))?;
+    match update_rclone_conf_keys_in_content(&existing, section_name, updates)? {
+        Some(updated) => {
+            write_file_atomic_0600(conf_path, &updated)
+                .map_err(|e| format!("Failed to write rclone config {:?}: {e}", conf_path))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Extracts `(type, provider, vendor)` for `[remote]` from `rclone.conf` content.
+pub fn get_rclone_remote_info_from_content(
+    content: &str,
+    remote: &str,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let target_name = remote.trim().trim_end_matches(':');
+    let mut in_section = false;
+    let mut r_type: Option<String> = None;
+    let mut s3_provider: Option<String> = None;
+    let mut webdav_vendor: Option<String> = None;
+
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+            if in_section {
+                break;
+            }
+            in_section = t[1..t.len() - 1].trim() == target_name;
+        } else if in_section {
+            if let Some((k, v)) = t.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if key == "type" && !val.is_empty() {
+                    r_type = Some(val.to_ascii_lowercase());
+                } else if key == "provider" && !val.is_empty() {
+                    s3_provider = Some(val.to_string());
+                } else if key == "vendor" && !val.is_empty() {
+                    webdav_vendor = Some(val.to_string());
+                }
+            }
+        }
+    }
+
+    r_type.map(|t| (t, s3_provider, webdav_vendor))
+}
+
+/// Reads `(type, provider, vendor)` for `remote` from the active `rclone.conf`.
+pub fn get_rclone_remote_info(remote: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let conf_path = resolve_rclone_config_path_sync();
+    let content = std::fs::read_to_string(conf_path).ok()?;
+    get_rclone_remote_info_from_content(&content, remote)
+}
+
+/// Returns the rclone backend `type` (e.g. `"drive"`, `"s3"`, `"webdav"`) for `remote` if present in `rclone.conf`.
+pub fn get_rclone_remote_type(remote: &str) -> Option<String> {
+    get_rclone_remote_info(remote).map(|(t, _, _)| t)
+}
+
+/// Maps an rclone backend type and optional S3/WebDAV metadata to a human-friendly display name.
+pub fn provider_display_name(
+    provider_type: &str,
+    s3_provider: Option<&str>,
+    webdav_vendor: Option<&str>,
+) -> String {
+    match provider_type.trim().to_ascii_lowercase().as_str() {
+        "drive" => "Google Drive".to_string(),
+        "onedrive" => "OneDrive".to_string(),
+        "dropbox" => "Dropbox".to_string(),
+        "pcloud" => "pCloud".to_string(),
+        "box" => "Box".to_string(),
+        "mega" => "MEGA".to_string(),
+        "s3" => match s3_provider
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("cloudflare") => "Cloudflare R2 (S3)".to_string(),
+            Some("minio") => "MinIO (S3)".to_string(),
+            Some("wasabi") => "Wasabi (S3)".to_string(),
+            Some("backblaze") => "Backblaze B2 (S3)".to_string(),
+            Some("other") => "S3 Compatible".to_string(),
+            Some("aws") | None | Some("") => "Amazon S3".to_string(),
+            Some(_) => format!("{} (S3)", s3_provider.unwrap_or("S3").trim()),
+        },
+        "webdav" => match webdav_vendor
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("nextcloud") => "Nextcloud (WebDAV)".to_string(),
+            Some("owncloud") => "ownCloud (WebDAV)".to_string(),
+            _ => "WebDAV".to_string(),
+        },
+        other if !other.is_empty() => {
+            let mut chars = other.chars();
+            match chars.next() {
+                None => "Cloud Storage".to_string(),
+                Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        }
+        _ => "Google Drive".to_string(),
+    }
+}
+
+/// Determines the human-friendly cloud provider name (e.g. "Google Drive", "OneDrive", "Dropbox", "Amazon S3")
+pub fn get_provider_name(remote: &str) -> String {
+    if let Some((t, s3_p, wd_v)) = get_rclone_remote_info(remote) {
+        return provider_display_name(&t, s3_p.as_deref(), wd_v.as_deref());
+    }
 
     "Google Drive".to_string()
+}
+
+/// Resolves the human-friendly provider display name for a `DaemonConfig`, falling back to `cloud_provider`.
+pub fn get_provider_display_name_for_config(cfg: &DaemonConfig) -> String {
+    if let Some((t, s3_p, wd_v)) = get_rclone_remote_info(&cfg.rclone_remote) {
+        return provider_display_name(&t, s3_p.as_deref(), wd_v.as_deref());
+    }
+    provider_display_name(&cfg.cloud_provider, None, None)
 }
 
 // ----------------- Performance & VFS Optimization Config -----------------
@@ -338,37 +852,99 @@ pub struct FeaturesSection {
     pub enable_freeze_prevention: bool,
 }
 
-fn default_vfs_cache_mode() -> String { "writes".to_string() }
-fn default_vfs_cache_max_size() -> String { "1G".to_string() }
-fn default_vfs_cache_max_age() -> String { "1h".to_string() }
-fn default_vfs_read_chunk_size() -> String { "128k".to_string() }
-fn default_vfs_read_chunk_size_limit() -> String { "64M".to_string() }
-fn default_vfs_read_ahead() -> String { "128k".to_string() }
-fn default_buffer_size() -> String { "128k".to_string() }
-fn default_dir_cache_time() -> String { "24h".to_string() }
-fn default_attr_timeout() -> String { "5s".to_string() }
-fn default_poll_interval() -> String { "1m".to_string() }
-fn default_drive_pacer_min_sleep() -> String { "200ms".to_string() }
-fn default_drive_pacer_burst() -> u32 { 10 }
-fn default_true() -> bool { true }
-fn default_http_timeout_secs() -> u64 { 3 }
-fn default_about_timeout_secs() -> u64 { 30 }
-fn default_about_refresh_interval_secs() -> u64 { 300 }
-fn default_rc_ready_timeout_secs() -> u64 { 60 }
-fn default_rc_ready_retry_ms() -> u64 { 250 }
-fn default_home_sync_interval_secs() -> u64 { 30 }
-fn default_stats_interval_ms() -> u64 { 1000 }
-fn default_transfers() -> u32 { 4 }
-fn default_sync_hidden_files() -> bool { false }
-fn default_sigterm_timeout_secs() -> u64 { 3 }
-fn default_webdav_bind_addr() -> String { "127.0.0.1:8765".to_string() }
-fn default_vault_webdav_bind_addr() -> String { "127.0.0.1:8766".to_string() }
-fn default_rc_bind_addr() -> String { "127.0.0.1:5572".to_string() }
-fn default_vault_rc_bind_addr() -> String { "127.0.0.1:5573".to_string() }
-fn default_rclone_timeout() -> String { "30s".to_string() }
-fn default_rclone_contimeout() -> String { "10s".to_string() }
-fn default_rclone_low_level_retries() -> u32 { 3 }
-fn default_rclone_retries() -> u32 { 3 }
+fn default_vfs_cache_mode() -> String {
+    "writes".to_string()
+}
+fn default_vfs_cache_max_size() -> String {
+    "1G".to_string()
+}
+fn default_vfs_cache_max_age() -> String {
+    "1h".to_string()
+}
+fn default_vfs_read_chunk_size() -> String {
+    "128k".to_string()
+}
+fn default_vfs_read_chunk_size_limit() -> String {
+    "64M".to_string()
+}
+fn default_vfs_read_ahead() -> String {
+    "128k".to_string()
+}
+fn default_buffer_size() -> String {
+    "128k".to_string()
+}
+fn default_dir_cache_time() -> String {
+    "24h".to_string()
+}
+fn default_attr_timeout() -> String {
+    "5s".to_string()
+}
+fn default_poll_interval() -> String {
+    "1m".to_string()
+}
+fn default_drive_pacer_min_sleep() -> String {
+    "200ms".to_string()
+}
+fn default_drive_pacer_burst() -> u32 {
+    10
+}
+fn default_true() -> bool {
+    true
+}
+fn default_http_timeout_secs() -> u64 {
+    3
+}
+fn default_about_timeout_secs() -> u64 {
+    30
+}
+fn default_about_refresh_interval_secs() -> u64 {
+    300
+}
+fn default_rc_ready_timeout_secs() -> u64 {
+    60
+}
+fn default_rc_ready_retry_ms() -> u64 {
+    250
+}
+fn default_home_sync_interval_secs() -> u64 {
+    30
+}
+fn default_stats_interval_ms() -> u64 {
+    1000
+}
+fn default_transfers() -> u32 {
+    4
+}
+fn default_sync_hidden_files() -> bool {
+    false
+}
+fn default_sigterm_timeout_secs() -> u64 {
+    3
+}
+fn default_webdav_bind_addr() -> String {
+    "127.0.0.1:8765".to_string()
+}
+fn default_vault_webdav_bind_addr() -> String {
+    "127.0.0.1:8766".to_string()
+}
+fn default_rc_bind_addr() -> String {
+    "127.0.0.1:5572".to_string()
+}
+fn default_vault_rc_bind_addr() -> String {
+    "127.0.0.1:5573".to_string()
+}
+fn default_rclone_timeout() -> String {
+    "30s".to_string()
+}
+fn default_rclone_contimeout() -> String {
+    "10s".to_string()
+}
+fn default_rclone_low_level_retries() -> u32 {
+    3
+}
+fn default_rclone_retries() -> u32 {
+    3
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OptimizationConfig {
@@ -470,7 +1046,10 @@ impl OptimizationConfig {
                 cfg
             }
             Err(e) => {
-                tracing::error!("Failed to parse embedded optimizations.toml: {}. Using fallback defaults.", e);
+                tracing::error!(
+                    "Failed to parse embedded optimizations.toml: {}. Using fallback defaults.",
+                    e
+                );
                 Self::default()
             }
         }
@@ -523,7 +1102,119 @@ mod tests {
         assert_eq!(loaded.custom_client_secret.as_deref(), Some("test-secret"));
         assert!(loaded.vault_initialized);
         assert!(loaded.is_setup_complete());
+        assert_eq!(loaded.trash_retention_days, 30);
+        assert_eq!(loaded.trash_max_size_mb, 5120);
+        assert_eq!(loaded.max_delete_threshold, 100);
+        assert_eq!(loaded.upload_limit_kbps, 0);
+        assert_eq!(loaded.download_limit_kbps, 0);
+        assert!(!loaded.pause_on_metered);
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_config_legacy_upgrade_defaults() {
+        let legacy_toml = r#"
+vault_name = "Vault"
+rclone_remote = "mycloud_drive"
+rclone_configured = true
+vault_initialized = true
+"#;
+        let loaded: DaemonConfig =
+            toml::from_str(legacy_toml).expect("Failed to parse legacy TOML");
+        assert_eq!(loaded.cloud_provider, "drive");
+        assert!(loaded.rclone_root_prefix.is_none());
+        assert!(loaded.custom_sync_folders.is_empty());
+        assert_eq!(loaded.trash_retention_days, 30);
+        assert_eq!(loaded.trash_max_size_mb, 5120);
+        assert_eq!(loaded.max_delete_threshold, 100);
+        assert_eq!(loaded.upload_limit_kbps, 0);
+        assert_eq!(loaded.download_limit_kbps, 0);
+        assert!(!loaded.pause_on_metered);
+    }
+
+    #[test]
+    fn test_rclone_conf_upsert_and_ini_injection_guard() {
+        let initial = "\
+[existing_drive]
+type = drive
+token = {\"access_token\":\"abc\"}
+
+[aksync_s3]
+type = s3
+provider = AWS
+";
+        let updated = upsert_rclone_conf_section_in_content(
+            initial,
+            "aksync_s3",
+            &[
+                ("type", "s3"),
+                ("provider", "Cloudflare"),
+                ("endpoint", "https://r2.example.com"),
+            ],
+        )
+        .expect("upsert existing section");
+        assert!(
+            updated.contains("[existing_drive]\ntype = drive\ntoken = {\"access_token\":\"abc\"}")
+        );
+        assert!(updated.contains(
+            "[aksync_s3]\ntype = s3\nprovider = Cloudflare\nendpoint = https://r2.example.com"
+        ));
+        assert!(!updated.contains("provider = AWS"));
+
+        let added = upsert_rclone_conf_section_in_content(
+            initial,
+            "aksync_webdav",
+            &[("type", "webdav"), ("url", "https://nc.example.com/dav")],
+        )
+        .expect("append new section");
+        assert!(added.contains("[existing_drive]"));
+        assert!(added.contains("[aksync_s3]"));
+        assert!(added.contains("[aksync_webdav]\ntype = webdav\nurl = https://nc.example.com/dav"));
+
+        // Reject newline INI injection in keys and values
+        assert!(upsert_rclone_conf_section_in_content(
+            initial,
+            "aksync_s3",
+            &[("endpoint", "https://ok.com\n[evil]\ntype = local")]
+        )
+        .is_err());
+        assert!(upsert_rclone_conf_section_in_content(
+            initial,
+            "aksync_s3",
+            &[("bad\rkey", "val")]
+        )
+        .is_err());
+        assert!(
+            upsert_rclone_conf_section_in_content(initial, "bad]\n[evil", &[("type", "s3")])
+                .is_err()
+        );
+
+        // Atomic 0o600 file write preserving unrelated sections
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_rclone_conf_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let conf_path = temp_dir.join("rclone.conf");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(&conf_path, initial).unwrap();
+
+        upsert_rclone_conf_section(
+            &conf_path,
+            "aksync_webdav",
+            &[("type", "webdav"), ("vendor", "nextcloud")],
+        )
+        .expect("write rclone.conf");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&conf_path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        let on_disk = std::fs::read_to_string(&conf_path).unwrap();
+        assert!(on_disk.contains("[existing_drive]\ntype = drive"));
+        assert!(on_disk.contains("[aksync_webdav]\ntype = webdav\nvendor = nextcloud"));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
@@ -549,7 +1240,8 @@ mod tests {
 
     #[test]
     fn test_corrupted_config_backup() {
-        let temp_dir = std::env::temp_dir().join(format!("mycloud_test_corrupt_cfg_{}", std::process::id()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_corrupt_cfg_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let config_path = temp_dir.join("config.toml");
@@ -558,7 +1250,10 @@ mod tests {
         std::fs::write(&config_path, "invalid_toml = [").unwrap();
         let res = DaemonConfig::load_from(&config_path);
         assert!(res.is_err());
-        assert!(bak_path.exists(), "Corrupted config must be backed up to .bak");
+        assert!(
+            bak_path.exists(),
+            "Corrupted config must be backed up to .bak"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

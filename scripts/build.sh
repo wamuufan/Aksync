@@ -9,6 +9,11 @@ export PATH="${HOME}/.cargo/bin:${HOME}/.local/bin:${PATH}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PKG_CONFIG_PATH="${HOME}/.pkgconfig:${ROOT_DIR}/.pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
 
+cleanup() {
+    rm -rf "${ROOT_DIR:?}/target/dist-pkg"
+}
+trap cleanup EXIT
+
 # ANSI Colors
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -51,8 +56,8 @@ cargo build --workspace --release
 # ------------------------------------------------------------------------------
 log_info "Step 3/3: Packaging standalone release archive (aksync-linux-x86_64.tar.gz)..."
 PKG_NAME="aksync-linux-x86_64"
-PKG_STAGE="${ROOT_DIR}/target/dist-pkg/${PKG_NAME}"
-rm -rf "${ROOT_DIR}/target/dist-pkg"
+PKG_STAGE="${ROOT_DIR:?}/target/dist-pkg/${PKG_NAME}"
+rm -rf "${ROOT_DIR:?}/target/dist-pkg"
 mkdir -p "${PKG_STAGE}/Aksync-bin"
 
 cp "${ROOT_DIR}/target/release/mycloud-daemon" "${PKG_STAGE}/Aksync-bin/"
@@ -71,7 +76,7 @@ done
 
 tar -czf "${ROOT_DIR}/${PKG_NAME}.tar.gz" -C "${ROOT_DIR}/target/dist-pkg" "${PKG_NAME}"
 sha256sum "${ROOT_DIR}/${PKG_NAME}.tar.gz" > "${ROOT_DIR}/${PKG_NAME}.tar.gz.sha256"
-rm -rf "${ROOT_DIR}/target/dist-pkg"
+rm -rf "${ROOT_DIR:?}/target/dist-pkg"
 
 log_success "Build and packaging complete!"
 log_info "  - Daemon:  ${ROOT_DIR}/target/release/mycloud-daemon"

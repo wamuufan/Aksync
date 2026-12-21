@@ -25,9 +25,9 @@ log_info "Cleaning Cargo build artifacts..."
 cargo clean
 
 log_info "Removing Trunk distribution artifacts..."
-rm -rf "${ROOT_DIR}/crates/mycloud-gui/dist"
+rm -rf "${ROOT_DIR:?}/crates/mycloud-gui/dist"
 
 log_info "Removing Tauri build bundles..."
-rm -rf "${ROOT_DIR}/crates/mycloud-gui/src-tauri/target"
+rm -rf "${ROOT_DIR:?}/crates/mycloud-gui/src-tauri/target"
 
 log_success "Workspace thoroughly cleaned."

@@ -127,30 +127,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_setup_done = initial_config.is_setup_complete();
 
     // Ensure rclone.conf has the exact custom_client_id and custom_client_secret from config.toml
-    if initial_config.rclone_configured && !cli.skip_rclone {
+    // without passing client_secret on CLI arguments.
+    if initial_config.rclone_configured
+        && !cli.skip_rclone
+        && initial_config.cloud_provider.eq_ignore_ascii_case("drive")
+    {
         let cid = initial_config
             .custom_client_id
             .as_deref()
-            .unwrap_or("")
-            .trim();
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let cs = initial_config
             .custom_client_secret
             .as_deref()
-            .unwrap_or("")
-            .trim();
-        let _ = std::process::Command::new(&cli.rclone_bin)
-            .arg("config")
-            .arg("update")
-            .arg(&initial_config.rclone_remote)
-            .arg("client_id")
-            .arg(cid)
-            .arg("client_secret")
-            .arg(cs)
-            .arg("config_refresh_token=false")
-            .output();
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if cid.is_some() || cs.is_some() {
+            let conf_path = config::resolve_rclone_config_path(&cli.rclone_bin).await;
+            if let Err(e) = config::update_rclone_conf_keys(
+                &conf_path,
+                &initial_config.rclone_remote,
+                &[("client_id", cid), ("client_secret", cs)],
+            ) {
+                warn!(
+                    "Failed to sync custom OAuth credentials to rclone.conf: {}",
+                    e
+                );
+            }
+        }
     }
 
-    let _provider_name = config::get_provider_name(&initial_config.rclone_remote);
+    let _provider_name = config::get_provider_display_name_for_config(&initial_config);
     let raw_path = match cli.raw_path {
         Some(ref p) => expand_home_dir(p),
         None => {
@@ -246,7 +253,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             zeroize::Zeroize::zeroize(&mut pass);
         }
-    } else if std::env::var("MYCLOUD_KEY_HEX").is_ok() || std::env::var("MYCLOUD_PASSPHRASE").is_ok() {
+    } else if std::env::var("MYCLOUD_KEY_HEX").is_ok()
+        || std::env::var("MYCLOUD_PASSPHRASE").is_ok()
+    {
         warn!("Ignoring MYCLOUD_KEY_HEX / MYCLOUD_PASSPHRASE in release build for security");
     }
 
@@ -298,6 +307,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rclone_stats: Arc::clone(&rclone_stats_shared),
         rclone_bin: cli.rclone_bin.clone(),
         master_key: Arc::clone(&master_key_shared),
+        vault_init_lock: tokio::sync::Mutex::new(()),
         optimizations: optimizations.clone(),
         rc_addr: cli.rc_addr.clone(),
         rc_user: rc_user.clone(),
@@ -317,6 +327,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vault_name: initial_config.vault_name.clone(),
         rclone_bin: cli.rclone_bin.clone(),
         rclone_remote: initial_config.rclone_remote.clone(),
+        cloud_provider: initial_config.cloud_provider.clone(),
+        rclone_root_prefix: initial_config.rclone_root_prefix.clone(),
         rc_addr: cli.rc_addr.clone(),
         vault_rc_addr: optimizations.process.vault_rc_bind_addr.clone(),
         rc_user: rc_user.clone(),
@@ -330,14 +342,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         webdav_user: webdav_user.clone(),
         webdav_pass: webdav_pass.clone(),
         htpasswd_path,
+        bwlimit: process::format_rclone_bwlimit(
+            initial_config.upload_limit_kbps,
+            initial_config.download_limit_kbps,
+        ),
         optimizations: optimizations.clone(),
     };
 
-    let mut process_manager = ProcessManager::new(
-        process_config,
-        (0, 0),
-        0,
-    );
+    let mut process_manager = ProcessManager::new(process_config, (0, 0), 0);
 
     // If key is available and setup is complete, launch subprocesses directly
     if initial_state == SyncState::Connecting {
@@ -354,7 +366,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(pid) => {
                         *rclone_pid_shared.write().await = Some(pid);
                         if let Err(e) = process_manager
-                            .wait_rclone_rc_ready(Duration::from_secs(optimizations.network.rc_ready_timeout_secs))
+                            .wait_rclone_rc_ready(Duration::from_secs(
+                                optimizations.network.rc_ready_timeout_secs,
+                            ))
                             .await
                         {
                             warn!("Rclone RC API readiness check failed: {}", e);
@@ -362,9 +376,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         // Wait for raw mount before freeze prevention rules and spawn_fuse (1.4)
                         let raw_mount = process_manager.raw_mount_path().to_path_buf();
-                        let mount_timeout = Duration::from_secs(optimizations.network.rc_ready_timeout_secs);
-                        let retry_interval = Duration::from_millis(optimizations.network.rc_ready_retry_ms);
-                        if let Err(e) = process::wait_for_mount(&raw_mount, "fuse", mount_timeout, retry_interval).await {
+                        let mount_timeout =
+                            Duration::from_secs(optimizations.network.rc_ready_timeout_secs);
+                        let retry_interval =
+                            Duration::from_millis(optimizations.network.rc_ready_retry_ms);
+                        if let Err(e) = process::wait_for_mount(
+                            &raw_mount,
+                            "fuse",
+                            mount_timeout,
+                            retry_interval,
+                        )
+                        .await
+                        {
                             error!("Raw mount readiness check failed: {}", e);
                             let _ = sync_state_tx.send(SyncState::Error(e.to_string()));
                             rclone_ok = false;
@@ -407,8 +430,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Configure graceful termination signal handlers (Ctrl+C and SIGTERM)
     let mut sigterm = signal(SignalKind::terminate())?;
-    let mut stats_interval = tokio::time::interval(Duration::from_millis(optimizations.sync.stats_interval_ms));
-    let mut home_sync_interval = tokio::time::interval(Duration::from_secs(optimizations.sync.home_sync_interval_secs));
+    let mut stats_interval =
+        tokio::time::interval(Duration::from_millis(optimizations.sync.stats_interval_ms));
+    let mut home_sync_interval = tokio::time::interval(Duration::from_secs(
+        optimizations.sync.home_sync_interval_secs,
+    ));
     home_sync_interval.tick().await;
 
     loop {
@@ -428,47 +454,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = home_sync_interval.tick() => {
                 let current_state = sync_state_rx.borrow().clone();
                 if current_state == SyncState::Idle {
-                    let (selected, is_fuse_mounted, sync_hidden) = {
+                    let (
+                        selected,
+                        custom_folders,
+                        is_fuse_mounted,
+                        sync_hidden,
+                        safety_policy,
+                        pause_on_metered,
+                    ) = {
                         let cfg = daemon_config_shared.read().await;
                         (
                             cfg.selected_sync_folders.clone(),
+                            cfg.custom_sync_folders.clone(),
                             fuse_pid_shared.read().await.is_some(),
                             cfg.sync_hidden_files,
+                            crate::home_sync::SyncSafetyPolicy {
+                                trash_retention_days: cfg.trash_retention_days,
+                                trash_max_size_mb: cfg.trash_max_size_mb,
+                                max_delete_threshold: cfg.max_delete_threshold,
+                            },
+                            cfg.pause_on_metered,
                         )
                     };
-                    if !selected.is_empty() && is_fuse_mounted {
-                        let rclone_bin = cli.rclone_bin.clone();
-                        let target_mount = mount_path.clone();
-                        let sync_state = sync_state_tx.clone();
-                        let opt = optimizations.clone();
-                        let rc_addr_arg = cli.rc_addr.clone();
-                        let rc_user_arg = rc_user.clone();
-                        let rc_pass_arg = rc_pass.clone();
-                        tokio::spawn(async move {
-                            let _ = sync_state.send(SyncState::Syncing);
-                            match crate::home_sync::execute_home_sync(
-                                &rclone_bin,
-                                &target_mount,
-                                &selected,
-                                sync_hidden,
-                                opt.sync.transfers,
-                                &rc_addr_arg,
-                                &opt.process.vault_rc_bind_addr,
-                                &rc_user_arg,
-                                &rc_pass_arg,
-                            ).await {
-                                Ok(()) => {
-                                    if *sync_state.borrow() == SyncState::Syncing {
-                                        let _ = sync_state.send(SyncState::Idle);
-                                    }
-                                }
-                                Err(err) => {
-                                    if *sync_state.borrow() == SyncState::Syncing {
-                                        let _ = sync_state.send(SyncState::Error(err));
-                                    }
-                                }
-                            }
-                        });
+                    let has_enabled_custom = custom_folders.iter().any(|c| c.enabled);
+                    if (!selected.is_empty() || has_enabled_custom) && is_fuse_mounted {
+                        if pause_on_metered && process::is_metered_connection().await {
+                            info!(
+                                "Metered network connection detected; skipping scheduled background sync"
+                            );
+                        } else {
+                            let rclone_bin = cli.rclone_bin.clone();
+                            let target_mount = mount_path.clone();
+                            let sync_state = sync_state_tx.clone();
+                            let opt = optimizations.clone();
+                            let rc_addr_arg = cli.rc_addr.clone();
+                            let rc_user_arg = rc_user.clone();
+                            let rc_pass_arg = rc_pass.clone();
+                            tokio::spawn(async move {
+                                let _ = crate::home_sync::execute_home_sync_with_state(
+                                    &sync_state,
+                                    &rclone_bin,
+                                    &target_mount,
+                                    &selected,
+                                    &custom_folders,
+                                    sync_hidden,
+                                    opt.sync.transfers,
+                                    &rc_addr_arg,
+                                    &opt.process.vault_rc_bind_addr,
+                                    &rc_user_arg,
+                                    &rc_pass_arg,
+                                    safety_policy,
+                                )
+                                .await;
+                            });
+                        }
                     }
                 }
             }
@@ -572,6 +611,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(()) = sync_state_rx.changed() => {
                 let current = sync_state_rx.borrow().clone();
                 if current == SyncState::Locked {
+                    crate::home_sync::cancel_active_home_sync();
                     let has_running_children = process_manager.fuse_pid().is_some()
                         || process_manager.rclone_pid().is_some()
                         || process_manager.vault_webdav_pid().is_some();
@@ -589,12 +629,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let key_opt = master_key_shared.read().await.clone();
                     if let Some(key) = key_opt {
                         info!("Master key present. Spawning background mounts...");
-                        let (remote, vault_name) = {
+                        let (remote, cloud_provider, root_prefix, vault_name, bwlimit) = {
                             let cfg = daemon_config_shared.read().await;
-                            (cfg.rclone_remote.clone(), cfg.vault_name.clone())
+                            (
+                                cfg.rclone_remote.clone(),
+                                cfg.cloud_provider.clone(),
+                                cfg.rclone_root_prefix.clone(),
+                                cfg.vault_name.clone(),
+                                process::format_rclone_bwlimit(
+                                    cfg.upload_limit_kbps,
+                                    cfg.download_limit_kbps,
+                                ),
+                            )
                         };
                         process_manager.set_remote(remote);
+                        process_manager.set_provider(cloud_provider);
+                        process_manager.set_root_prefix(root_prefix);
                         process_manager.set_vault_name(vault_name);
+                        process_manager.set_bwlimit(bwlimit);
                         *raw_mount_shared.write().await = process_manager.raw_mount_path().to_path_buf();
 
                         let mut raw_mount_ok = true;
@@ -641,12 +693,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     info!("FUSE filesystem mounted successfully with derived key.");
                                     let _ = sync_state_tx.send(SyncState::Idle);
 
-                                    // Trigger immediate encrypted home sync for any selected folders upon unlock
-                                    let (selected, sync_hidden) = {
+                                    // Trigger immediate encrypted sync for any selected home or custom folders upon unlock
+                                    let (selected, custom_folders, sync_hidden, safety_policy) = {
                                         let cfg = daemon_config_shared.read().await;
-                                        (cfg.selected_sync_folders.clone(), cfg.sync_hidden_files)
+                                        (
+                                            cfg.selected_sync_folders.clone(),
+                                            cfg.custom_sync_folders.clone(),
+                                            cfg.sync_hidden_files,
+                                            crate::home_sync::SyncSafetyPolicy {
+                                                trash_retention_days: cfg.trash_retention_days,
+                                                trash_max_size_mb: cfg.trash_max_size_mb,
+                                                max_delete_threshold: cfg.max_delete_threshold,
+                                            },
+                                        )
                                     };
-                                    if !selected.is_empty() {
+                                    let has_enabled_custom =
+                                        custom_folders.iter().any(|c| c.enabled);
+                                    if !selected.is_empty() || has_enabled_custom {
                                         let rclone_bin = cli.rclone_bin.clone();
                                         let target_mount = mount_path.clone();
                                         let sync_tx = sync_state_tx.clone();
@@ -655,29 +718,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let rc_user_arg = rc_user.clone();
                                         let rc_pass_arg = rc_pass.clone();
                                         tokio::spawn(async move {
-                                            let _ = sync_tx.send(SyncState::Syncing);
-                                            match crate::home_sync::execute_home_sync(
+                                            let _ = crate::home_sync::execute_home_sync_with_state(
+                                                &sync_tx,
                                                 &rclone_bin,
                                                 &target_mount,
                                                 &selected,
+                                                &custom_folders,
                                                 sync_hidden,
                                                 opt.sync.transfers,
                                                 &rc_addr_arg,
                                                 &opt.process.vault_rc_bind_addr,
                                                 &rc_user_arg,
                                                 &rc_pass_arg,
-                                            ).await {
-                                                Ok(()) => {
-                                                    if *sync_tx.borrow() == SyncState::Syncing {
-                                                        let _ = sync_tx.send(SyncState::Idle);
-                                                    }
-                                                }
-                                                Err(err) => {
-                                                    if *sync_tx.borrow() == SyncState::Syncing {
-                                                        let _ = sync_tx.send(SyncState::Error(err));
-                                                    }
-                                                }
-                                            }
+                                                safety_policy,
+                                            )
+                                            .await;
                                         });
                                     }
                                 }
@@ -708,6 +763,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("Initiating graceful daemon shutdown sequence...");
+    crate::home_sync::cancel_active_home_sync();
     let _ = sync_state_tx.send(SyncState::Offline);
 
     // Stop IPC server
@@ -717,6 +773,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Terminate children
     if let Err(e) = process_manager.terminate_all().await {
         error!("Error during process cleanup: {}", e);
+    }
+
+    {
+        let mut guard = master_key_shared.write().await;
+        if let Some(ref k) = *guard {
+            ipc::munlock_key_slice(k);
+        }
+        *guard = None;
     }
 
     process::remove_kde_places(&webdav_user, &cli.webdav_addr, &cli.vault_webdav_addr);

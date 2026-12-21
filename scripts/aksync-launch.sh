@@ -2,14 +2,14 @@
 # ==============================================================================
 # AkSync: Unified Application Launcher & Lifecycle Wrapper
 # ==============================================================================
-set -u
+set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 BIN_DIR="$(dirname "${SCRIPT_PATH}")"
 
-SOCK_PATH="${HOME}/.cache/mycloud/mycloud.sock"
-FUSE_MOUNT="${HOME}/.local/share/mycloud/vault"
-CACHE_RAW_MOUNT="${HOME}/.cache/mycloud/raw_vault"
+SOCK_PATH="${HOME:?}/.cache/mycloud/mycloud.sock"
+FUSE_MOUNT="${HOME:?}/.local/share/mycloud/vault"
+CACHE_RAW_MOUNT="${HOME:?}/.cache/mycloud/raw_vault"
 RUNTIME_RAW_MOUNT=""
 if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
     RUNTIME_RAW_MOUNT="${XDG_RUNTIME_DIR}/mycloud/raw_vault"
@@ -27,6 +27,21 @@ unmount_fuse_mounts() {
     fi
 }
 
+signal_aksync_procs() {
+    local sig="$1"
+    pkill "-${sig}" -x "mycloud-daemon" >/dev/null 2>&1 || true
+    pkill "-${sig}" -x "mycloud-fuse" >/dev/null 2>&1 || true
+    pkill "-${sig}" -f "rclone.*127\.0\.0\.1:876[56]" >/dev/null 2>&1 || true
+    pkill "-${sig}" -f "rclone mount.*mycloud/raw_" >/dev/null 2>&1 || true
+}
+
+aksync_procs_running() {
+    pgrep -x "mycloud-daemon" >/dev/null 2>&1 \
+        || pgrep -x "mycloud-fuse" >/dev/null 2>&1 \
+        || pgrep -f "rclone.*127\.0\.0\.1:876[56]" >/dev/null 2>&1 \
+        || pgrep -f "rclone mount.*mycloud/raw_" >/dev/null 2>&1
+}
+
 cleanup() {
     if [ "${CLEANED_UP}" -eq 1 ]; then
         return
@@ -34,33 +49,24 @@ cleanup() {
     CLEANED_UP=1
 
     if [ "${STARTED_DAEMON}" -eq 1 ] || pgrep -x "mycloud-daemon" >/dev/null 2>&1; then
-        # Gracefully stop daemon first, then FUSE and rclone child processes
+        # Gracefully stop daemon first, then FUSE and AkSync rclone child processes
         if [ -n "${DAEMON_PID}" ] && kill -0 "${DAEMON_PID}" >/dev/null 2>&1; then
             kill -TERM "${DAEMON_PID}" >/dev/null 2>&1 || true
         fi
-        pkill -TERM -x "mycloud-daemon" >/dev/null 2>&1 || true
-        pkill -TERM -x "mycloud-fuse" >/dev/null 2>&1 || true
-        pkill -TERM -f "rclone serve webdav" >/dev/null 2>&1 || true
-        pkill -TERM -f "rclone mount" >/dev/null 2>&1 || true
+        signal_aksync_procs TERM
 
         # Brief wait for graceful shutdown
         local i=0
         while [ "${i}" -lt 20 ]; do
-            if ! pgrep -x "mycloud-daemon" >/dev/null 2>&1 \
-               && ! pgrep -x "mycloud-fuse" >/dev/null 2>&1 \
-               && ! pgrep -f "rclone serve webdav" >/dev/null 2>&1 \
-               && ! pgrep -f "rclone mount" >/dev/null 2>&1; then
+            if ! aksync_procs_running; then
                 break
             fi
             sleep 0.1
             i=$((i + 1))
         done
 
-        # Force kill any remaining stubborn processes
-        pkill -KILL -x "mycloud-daemon" >/dev/null 2>&1 || true
-        pkill -KILL -x "mycloud-fuse" >/dev/null 2>&1 || true
-        pkill -KILL -f "rclone serve webdav" >/dev/null 2>&1 || true
-        pkill -KILL -f "rclone mount" >/dev/null 2>&1 || true
+        # Force kill any remaining stubborn AkSync processes
+        signal_aksync_procs KILL
 
         unmount_fuse_mounts
     fi

@@ -43,6 +43,57 @@ pub struct SetupStatusPayload {
     pub rclone_configured: bool,
     pub vault_initialized: bool,
     pub remote_name: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_display_name: String,
+    #[serde(default)]
+    pub root_prefix: Option<String>,
+}
+
+/// Multi-provider cloud storage configuration request
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloudProviderConfigRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub remote_name: Option<String>,
+    #[serde(default)]
+    pub root_prefix: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub s3_provider: Option<String>,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    #[serde(default)]
+    pub s3_access_key_id: Option<String>,
+    #[serde(default)]
+    pub s3_secret_access_key: Option<String>,
+    #[serde(default)]
+    pub webdav_url: Option<String>,
+    #[serde(default)]
+    pub webdav_vendor: Option<String>,
+    #[serde(default)]
+    pub webdav_user: Option<String>,
+    #[serde(default)]
+    pub webdav_password: Option<String>,
+}
+
+/// Active cloud provider status and discovered rclone remotes
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CloudProviderStatusPayload {
+    pub configured: bool,
+    pub provider: String,
+    pub provider_display_name: String,
+    pub remote_name: String,
+    #[serde(default)]
+    pub root_prefix: Option<String>,
+    #[serde(default)]
+    pub available_rclone_remotes: Vec<String>,
 }
 
 /// Folder item metadata for home folders sync selection
@@ -55,6 +106,14 @@ pub struct SyncFolderInfo {
     pub icon: String,
 }
 
+/// User-configured custom directory outside standard XDG home folders
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSyncFolder {
+    pub alias: String,
+    pub local_path: String,
+    pub enabled: bool,
+}
+
 /// Custom Google Drive API credentials for rclone
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +124,79 @@ pub struct DriveApiCredentialsPayload {
     pub client_secret: String,
 }
 
+/// Storage safety and Trash lifecycle settings payload
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageSafetySettingsPayload {
+    pub trash_retention_days: u32,
+    pub trash_max_size_mb: u64,
+    pub max_delete_threshold: u32,
+}
+
+/// Vault Trash usage statistics payload
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TrashStatsPayload {
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+/// Kind of synchronization event recorded in the bounded Sync Activity changelog
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncActivityKind {
+    Uploaded,
+    Downloaded,
+    Trashed,
+    DeletedLocal,
+    Conflict,
+    Blocked,
+}
+
+/// Single synchronization activity entry returned from daemon IPC
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncActivityEntry {
+    pub timestamp_secs: u64,
+    pub kind: SyncActivityKind,
+    pub scope: String,
+    pub folder: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub detail: Option<String>,
+}
+
+/// Bandwidth limit and metered-connection settings payload
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct NetworkSettingsPayload {
+    pub upload_limit_kbps: u64,
+    pub download_limit_kbps: u64,
+    pub pause_on_metered: bool,
+    pub is_currently_metered: bool,
+}
+
+/// Compile-time application metadata for the Settings About section
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AboutInfoPayload {
+    pub app_name: String,
+    pub version: String,
+    pub authors: String,
+    pub license: String,
+    pub repository_url: String,
+    pub rustc_version: String,
+    pub build_timestamp: String,
+    pub target_triple: String,
+    pub build_profile: String,
+    pub tech_stack: String,
+}
+
+/// Result of an explicit manual GitHub Releases update check
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckPayload {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub published_at: Option<String>,
+}
+
 /// Generic Daemon IPC response
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", content = "data")]
@@ -73,8 +205,14 @@ pub enum DaemonIpcResponse {
     SetupStatus(SetupStatusPayload),
     TransferStats(TransferStats),
     SyncFolders(Vec<SyncFolderInfo>),
+    CustomSyncFolders(Vec<CustomSyncFolder>),
     SyncHiddenFiles(bool),
     DriveApiCredentials(DriveApiCredentialsPayload),
+    StorageSafetySettings(StorageSafetySettingsPayload),
+    NetworkSettings(NetworkSettingsPayload),
+    TrashStats(TrashStatsPayload),
+    SyncActivity(Vec<SyncActivityEntry>),
+    CloudProviderStatus(CloudProviderStatusPayload),
     RemoteVaults(Vec<String>),
     Ok(String),
     Err(String),
@@ -156,7 +294,10 @@ impl GuiState {
 
     /// Dynamically updates enabled/disabled state of tray actions based on vault lock status
     pub fn update_tray_state(&self, state: &SyncState) {
-        let is_unlocked = matches!(state, SyncState::Idle | SyncState::Syncing | SyncState::Paused);
+        let is_unlocked = matches!(
+            state,
+            SyncState::Idle | SyncState::Syncing | SyncState::Paused
+        );
         if let Ok(guard) = self.folder_item.lock() {
             if let Some(ref item) = *guard {
                 let _ = item.set_enabled(is_unlocked);
@@ -187,11 +328,12 @@ impl GuiState {
             return Err("Daemon socket does not exist (offline)".to_string());
         }
 
-        let timeout_dur = if cmd.contains("TriggerDriveAuth") {
-            std::time::Duration::from_secs(180)
-        } else {
-            std::time::Duration::from_secs(30)
-        };
+        let timeout_dur =
+            if cmd.contains("TriggerDriveAuth") || cmd.contains("ConfigureCloudProvider") {
+                std::time::Duration::from_secs(180)
+            } else {
+                std::time::Duration::from_secs(30)
+            };
 
         tokio::time::timeout(timeout_dur, async {
             let mut stream = UnixStream::connect(&self.socket_path)
@@ -285,6 +427,90 @@ pub mod commands {
         }
     }
 
+    /// Retrieves the active cloud storage provider status and discovered rclone remotes
+    #[tauri::command]
+    pub async fn get_cloud_provider_status(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<CloudProviderStatusPayload, String> {
+        match state
+            .query_daemon("{\"cmd\":\"GetCloudProviderStatus\"}")
+            .await
+        {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::CloudProviderStatus(payload) => Ok(payload),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Daemon offline: {e}")),
+        }
+    }
+
+    /// Configures or switches the active cloud storage provider via rclone
+    #[tauri::command]
+    pub async fn configure_cloud_provider(
+        request: CloudProviderConfigRequest,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<String, String> {
+        let provider = request.provider.trim().to_ascii_lowercase();
+        let valid_provider = matches!(
+            provider.as_str(),
+            "drive" | "onedrive" | "dropbox" | "pcloud" | "box" | "s3" | "webdav" | "existing"
+        );
+        if !valid_provider {
+            return Err(format!(
+                "Unsupported cloud provider '{}'",
+                request.provider.trim()
+            ));
+        }
+        if let Some(ref remote) = request.remote_name {
+            let trimmed = remote.trim().trim_end_matches(':');
+            if !trimmed.is_empty()
+                && (trimmed.len() > 64
+                    || trimmed.starts_with('-')
+                    || !trimmed
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            {
+                return Err(
+                    "Remote name may only contain ASCII letters, digits, '_' and '-' (max 64 chars)"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(ref prefix) = request.root_prefix {
+            if prefix.contains('\0')
+                || prefix.contains('\n')
+                || prefix.contains('\r')
+                || prefix.contains("..")
+            {
+                return Err("Invalid root prefix".to_string());
+            }
+        }
+
+        let cmd = serde_json::to_string(&serde_json::json!({
+            "cmd": "ConfigureCloudProvider",
+            "data": request
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match state.query_daemon(&cmd).await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::Ok(msg) => Ok(msg),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
     /// Triggers Google Drive OAuth authorization via rclone
     #[tauri::command]
     pub async fn trigger_drive_auth(
@@ -364,9 +590,7 @@ pub mod commands {
 
     /// Locks cryptographic vault and drops master key from memory
     #[tauri::command]
-    pub async fn lock_vault(
-        state: tauri::State<'_, Arc<GuiState>>,
-    ) -> Result<String, String> {
+    pub async fn lock_vault(state: tauri::State<'_, Arc<GuiState>>) -> Result<String, String> {
         match state.query_daemon("{\"cmd\":\"LockVault\"}").await {
             Ok(raw_json) => {
                 let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
@@ -612,22 +836,71 @@ pub mod commands {
         state.query_daemon("{\"cmd\":\"TriggerSync\"}").await
     }
 
-    /// Opens the user-facing decrypted target mount directory in the desktop file manager
-    #[tauri::command]
-    pub async fn open_cloud_folder() -> Result<(), String> {
+    /// Unescapes octal sequences (e.g. \040, \011, \012, \134) in /proc/self/mountinfo paths.
+    pub fn unescape_mountinfo_path(raw: &str) -> std::path::PathBuf {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 3 < bytes.len() {
+                let d0 = bytes[i + 1];
+                let d1 = bytes[i + 2];
+                let d2 = bytes[i + 3];
+                if (b'0'..=b'3').contains(&d0)
+                    && (b'0'..=b'7').contains(&d1)
+                    && (b'0'..=b'7').contains(&d2)
+                {
+                    let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                    out.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(out))
+        }
+        #[cfg(not(unix))]
+        {
+            std::path::PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+        }
+    }
+
+    /// Resolves the active vault mount directory and opens it in the desktop file manager.
+    pub async fn open_cloud_folder_impl(gui_state: &GuiState) -> Result<(), String> {
         let home = std::env::var("HOME").map_err(|e| e.to_string())?;
-        let path = format!("{home}/.local/share/mycloud/vault");
+        let default_path = format!("{home}/.local/share/mycloud/vault");
+        let mut path = match gui_state.query_daemon("{\"cmd\":\"GetStatus\"}").await {
+            Ok(raw_json) => match serde_json::from_str::<DaemonIpcResponse>(&raw_json) {
+                Ok(DaemonIpcResponse::Status(status))
+                    if !status.target_mount_path.trim().is_empty() =>
+                {
+                    status.target_mount_path
+                }
+                _ => default_path,
+            },
+            Err(_) => default_path,
+        };
+        if let Some(rest) = path.strip_prefix("~/") {
+            path = format!("{home}/{rest}");
+        }
+
         let target_path = std::path::Path::new(&path);
 
-        let is_mounted = std::fs::read_to_string("/proc/self/mountinfo")
+        let is_mounted = tokio::fs::read_to_string("/proc/self/mountinfo")
+            .await
             .map(|info| {
                 info.lines().any(|line| {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() < 7 {
                         return false;
                     }
-                    let mp = parts[4].replace("\\040", " ");
-                    if std::path::Path::new(&mp) != target_path {
+                    let mp = unescape_mountinfo_path(parts[4]);
+                    if mp.as_path() != target_path {
                         return false;
                     }
                     if let Some(dash_idx) = parts.iter().position(|&p| p == "-") {
@@ -641,7 +914,9 @@ pub mod commands {
             .unwrap_or(false);
 
         if !is_mounted {
-            return Err("Encrypted vault is not mounted yet. Please unlock your vault first.".to_string());
+            return Err(
+                "Encrypted vault is not mounted yet. Please unlock your vault first.".to_string(),
+            );
         }
 
         std::process::Command::new("xdg-open")
@@ -649,6 +924,12 @@ pub mod commands {
             .spawn()
             .map_err(|e| format!("Failed to open folder: {e}"))?;
         Ok(())
+    }
+
+    /// Opens the user-facing decrypted target mount directory in the desktop file manager
+    #[tauri::command]
+    pub async fn open_cloud_folder(state: tauri::State<'_, Arc<GuiState>>) -> Result<(), String> {
+        open_cloud_folder_impl(&state).await
     }
 
     /// Retrieves discoverable user home directories and their sync status
@@ -694,6 +975,181 @@ pub mod commands {
             }
             Err(e) => Err(format!("Failed to contact daemon: {e}")),
         }
+    }
+
+    async fn parse_custom_folders_response(
+        raw_json: &str,
+    ) -> Result<Vec<CustomSyncFolder>, String> {
+        let parsed: DaemonIpcResponse =
+            serde_json::from_str(raw_json).map_err(|e| format!("JSON parse error: {e}"))?;
+        match parsed {
+            DaemonIpcResponse::CustomSyncFolders(folders) => Ok(folders),
+            DaemonIpcResponse::Err(e) => Err(e),
+            _ => Err("Unexpected response type from daemon".to_string()),
+        }
+    }
+
+    /// Retrieves user-configured custom sync folders
+    #[tauri::command]
+    pub async fn get_custom_sync_folders(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<Vec<CustomSyncFolder>, String> {
+        match state
+            .query_daemon("{\"cmd\":\"GetCustomSyncFolders\"}")
+            .await
+        {
+            Ok(raw_json) => parse_custom_folders_response(&raw_json).await,
+            Err(e) => Err(format!("Daemon offline: {e}")),
+        }
+    }
+
+    /// Validates and adds a new custom folder for bidirectional vault sync
+    #[tauri::command]
+    pub async fn add_custom_sync_folder(
+        alias: String,
+        local_path: String,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<Vec<CustomSyncFolder>, String> {
+        let cmd = serde_json::to_string(&serde_json::json!({
+            "cmd": "AddCustomSyncFolder",
+            "data": {
+                "alias": alias,
+                "local_path": local_path
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match state.query_daemon(&cmd).await {
+            Ok(raw_json) => parse_custom_folders_response(&raw_json).await,
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    /// Enables or disables synchronization for an existing custom folder
+    #[tauri::command]
+    pub async fn toggle_custom_sync_folder(
+        alias: String,
+        enabled: bool,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<Vec<CustomSyncFolder>, String> {
+        let cmd = serde_json::to_string(&serde_json::json!({
+            "cmd": "ToggleCustomSyncFolder",
+            "data": {
+                "alias": alias,
+                "enabled": enabled
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match state.query_daemon(&cmd).await {
+            Ok(raw_json) => parse_custom_folders_response(&raw_json).await,
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    /// Removes a custom folder from sync tracking without deleting user files
+    #[tauri::command]
+    pub async fn remove_custom_sync_folder(
+        alias: String,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<Vec<CustomSyncFolder>, String> {
+        let cmd = serde_json::to_string(&serde_json::json!({
+            "cmd": "RemoveCustomSyncFolder",
+            "data": {
+                "alias": alias
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match state.query_daemon(&cmd).await {
+            Ok(raw_json) => parse_custom_folders_response(&raw_json).await,
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    async fn try_folder_picker(bin: &str, args: &[&str]) -> Result<Option<Option<String>>, String> {
+        match tokio::process::Command::new(bin).args(args).output().await {
+            Ok(output) => {
+                if output.status.success() {
+                    let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if selected.is_empty() {
+                        Ok(Some(None))
+                    } else {
+                        Ok(Some(Some(selected)))
+                    }
+                } else if output.status.code() == Some(1) {
+                    Ok(Some(None))
+                } else {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    Err(if stderr.is_empty() {
+                        format!("Folder picker '{bin}' exited with status {}", output.status)
+                    } else {
+                        format!("Folder picker '{bin}' failed: {stderr}")
+                    })
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("Failed to launch '{bin}': {e}")),
+        }
+    }
+
+    /// Opens a native Linux folder picker dialog (kdialog on KDE, zenity fallback) without blocking the UI
+    #[tauri::command]
+    pub async fn pick_local_folder() -> Result<Option<String>, String> {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+        let desktop_raw = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_uppercase();
+        let is_kde = desktop_raw.contains("KDE")
+            || desktop_raw.contains("PLASMA")
+            || std::env::var("KDE_FULL_SESSION").is_ok();
+
+        let candidates: [(&str, [&str; 3]); 2] = if is_kde {
+            [
+                ("kdialog", ["--getexistingdirectory", &home, "--title"]),
+                (
+                    "zenity",
+                    [
+                        "--file-selection",
+                        "--directory",
+                        "--title=Select Folder to Sync",
+                    ],
+                ),
+            ]
+        } else {
+            [
+                (
+                    "zenity",
+                    [
+                        "--file-selection",
+                        "--directory",
+                        "--title=Select Folder to Sync",
+                    ],
+                ),
+                ("kdialog", ["--getexistingdirectory", &home, "--title"]),
+            ]
+        };
+
+        for (bin, raw_args) in candidates {
+            let args: Vec<&str> = if bin == "kdialog" {
+                vec![
+                    "--getexistingdirectory",
+                    &home,
+                    "--title",
+                    "Select Folder to Sync",
+                ]
+            } else {
+                raw_args.to_vec()
+            };
+            if let Some(result) = try_folder_picker(bin, &args).await? {
+                return Ok(result);
+            }
+        }
+
+        Err(
+            "No native folder picker (kdialog/zenity) found; please type the folder path manually."
+                .to_string(),
+        )
     }
 
     /// Retrieves whether hidden files should be synchronized
@@ -746,7 +1202,10 @@ pub mod commands {
     pub async fn get_drive_api_credentials(
         state: tauri::State<'_, Arc<GuiState>>,
     ) -> Result<DriveApiCredentialsPayload, String> {
-        match state.query_daemon("{\"cmd\":\"GetDriveApiCredentials\"}").await {
+        match state
+            .query_daemon("{\"cmd\":\"GetDriveApiCredentials\"}")
+            .await
+        {
             Ok(raw_json) => {
                 let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
                     .map_err(|e| format!("JSON parse error: {e}"))?;
@@ -788,6 +1247,348 @@ pub mod commands {
             }
             Err(e) => Err(format!("Failed to contact daemon: {e}")),
         }
+    }
+
+    /// Retrieves Trash lifecycle and mass-deletion threshold settings
+    #[tauri::command]
+    pub async fn get_storage_safety_settings(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<StorageSafetySettingsPayload, String> {
+        match state
+            .query_daemon("{\"cmd\":\"GetStorageSafetySettings\"}")
+            .await
+        {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::StorageSafetySettings(payload) => Ok(payload),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Daemon offline: {e}")),
+        }
+    }
+
+    /// Updates Trash lifecycle and mass-deletion threshold settings
+    #[tauri::command]
+    pub async fn set_storage_safety_settings(
+        trash_retention_days: u32,
+        trash_max_size_mb: u64,
+        max_delete_threshold: u32,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<String, String> {
+        if trash_retention_days > 3650 {
+            return Err("Trash retention days must be between 0 and 3650".to_string());
+        }
+        if trash_max_size_mb > 1_048_576 {
+            return Err("Max trash size must be between 0 and 1048576 MiB".to_string());
+        }
+        if max_delete_threshold > 1_000_000 {
+            return Err("Max delete threshold must be between 0 and 1000000".to_string());
+        }
+
+        let cmd = serde_json::to_string(&serde_json::json!({
+            "cmd": "SetStorageSafetySettings",
+            "data": {
+                "trash_retention_days": trash_retention_days,
+                "trash_max_size_mb": trash_max_size_mb,
+                "max_delete_threshold": max_delete_threshold
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match state.query_daemon(&cmd).await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::Ok(msg) => Ok(msg),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    /// Retrieves on-demand Trash file count and total size
+    #[tauri::command]
+    pub async fn get_trash_stats(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<TrashStatsPayload, String> {
+        match state.query_daemon("{\"cmd\":\"GetTrashStats\"}").await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::TrashStats(stats) => Ok(stats),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Daemon offline: {e}")),
+        }
+    }
+
+    /// Permanently empties the vault Trash directory
+    #[tauri::command]
+    pub async fn empty_trash(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<TrashStatsPayload, String> {
+        match state.query_daemon("{\"cmd\":\"EmptyTrash\"}").await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::TrashStats(stats) => Ok(stats),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    /// Retrieves the bounded synchronization activity changelog from the daemon
+    #[tauri::command]
+    pub async fn get_sync_activity(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<Vec<SyncActivityEntry>, String> {
+        match state.query_daemon("{\"cmd\":\"GetSyncActivity\"}").await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::SyncActivity(entries) => Ok(entries),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Daemon offline: {e}")),
+        }
+    }
+
+    /// Clears the synchronization activity changelog on the daemon
+    #[tauri::command]
+    pub async fn clear_sync_activity(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<String, String> {
+        match state.query_daemon("{\"cmd\":\"ClearSyncActivity\"}").await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::Ok(msg) => Ok(msg),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    pub fn parse_semver_tuple(version: &str) -> Option<(u64, u64, u64)> {
+        let clean = version.trim().trim_start_matches(['v', 'V']);
+        let core = clean.split(['-', '+']).next().unwrap_or("");
+        if core.is_empty() {
+            return None;
+        }
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        Some((major, minor, patch))
+    }
+
+    pub fn is_newer_version(current: &str, latest: &str) -> bool {
+        match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
+            (Some(c), Some(l)) => l > c,
+            _ => false,
+        }
+    }
+
+    pub fn validate_external_url(url: &str) -> Result<String, String> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("Invalid URL".to_string());
+        }
+        if trimmed == "https://github.com/Akcali/Aksync"
+            || trimmed.starts_with("https://github.com/Akcali/Aksync/")
+        {
+            Ok(trimmed.to_string())
+        } else {
+            Err("URL is outside the allowed AkSync GitHub repository".to_string())
+        }
+    }
+
+    /// Retrieves bandwidth limit and metered-connection settings from the daemon
+    #[tauri::command]
+    pub async fn get_network_settings(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<NetworkSettingsPayload, String> {
+        match state.query_daemon("{\"cmd\":\"GetNetworkSettings\"}").await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::NetworkSettings(payload) => Ok(payload),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Daemon offline: {e}")),
+        }
+    }
+
+    /// Updates bandwidth limits and metered-connection pause toggle on the daemon
+    #[tauri::command]
+    pub async fn set_network_settings(
+        upload_limit_kbps: u64,
+        download_limit_kbps: u64,
+        pause_on_metered: bool,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<String, String> {
+        if upload_limit_kbps > 10_485_760 || download_limit_kbps > 10_485_760 {
+            return Err("Bandwidth limit must be between 0 and 10485760 KB/s".to_string());
+        }
+
+        let cmd = serde_json::to_string(&serde_json::json!({
+            "cmd": "SetNetworkSettings",
+            "data": {
+                "upload_limit_kbps": upload_limit_kbps,
+                "download_limit_kbps": download_limit_kbps,
+                "pause_on_metered": pause_on_metered
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match state.query_daemon(&cmd).await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::Ok(msg) => Ok(msg),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    /// Returns compile-time build metadata and application information
+    #[tauri::command]
+    pub fn get_about_info() -> AboutInfoPayload {
+        AboutInfoPayload {
+            app_name: "AkSync".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            authors: "Akcali & AkSync Contributors".to_string(),
+            license: "BSD-2-Clause".to_string(),
+            repository_url: "https://github.com/Akcali/Aksync".to_string(),
+            rustc_version: env!("AKSYNC_RUSTC_VERSION").to_string(),
+            build_timestamp: env!("AKSYNC_BUILD_TIMESTAMP").to_string(),
+            target_triple: env!("AKSYNC_TARGET_TRIPLE").to_string(),
+            build_profile: env!("AKSYNC_BUILD_PROFILE").to_string(),
+            tech_stack: "Rust • Tauri v2 • Leptos 0.6 (WASM) • fuser • XChaCha20-Poly1305 + Argon2id (AKS3) • rclone VFS".to_string(),
+        }
+    }
+
+    /// Queries GitHub Releases on explicit user request to check for a newer AkSync release
+    #[tauri::command]
+    pub async fn check_for_updates() -> Result<UpdateCheckPayload, String> {
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+        let fallback_releases_url = "https://github.com/Akcali/Aksync/releases".to_string();
+
+        let output = tokio::process::Command::new("curl")
+            .args([
+                "-sSL",
+                "--max-time",
+                "8",
+                "-w",
+                "\n%{http_code}",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: AkSync-UpdateChecker",
+                "https://api.github.com/repos/Akcali/Aksync/releases/latest",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| format!("Failed to invoke curl for update check: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("Update check failed (curl status {})", output.status)
+            } else {
+                format!("Update check failed: {stderr}")
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (body, status_str) = stdout
+            .trim_end()
+            .rsplit_once('\n')
+            .unwrap_or(("", stdout.trim()));
+        let status_code = status_str
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "Unexpected HTTP status from GitHub Releases API".to_string())?;
+
+        if status_code == 404 {
+            return Ok(UpdateCheckPayload {
+                current_version: current_version.clone(),
+                latest_version: current_version,
+                update_available: false,
+                release_url: fallback_releases_url,
+                published_at: None,
+            });
+        }
+
+        if status_code != 200 {
+            return Err(format!("GitHub Releases API returned HTTP {status_code}"));
+        }
+
+        let json: serde_json::Value = serde_json::from_str(body)
+            .map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
+        let tag_name = json
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&current_version)
+            .trim();
+        let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+        let update_available = is_newer_version(&current_version, tag_name);
+        let release_url = json
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .and_then(|u| validate_external_url(u).ok())
+            .unwrap_or(fallback_releases_url);
+        let published_at = json
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        Ok(UpdateCheckPayload {
+            current_version,
+            latest_version,
+            update_available,
+            release_url,
+            published_at,
+        })
+    }
+
+    /// Opens an external AkSync GitHub URL in the user's browser, enforcing a strict URL allowlist
+    #[tauri::command]
+    pub fn open_external_url(url: String) -> Result<(), String> {
+        let validated = validate_external_url(&url)?;
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
     }
 
     fn parse_rgb_to_hex(val: &str) -> Option<String> {
@@ -854,7 +1655,9 @@ pub mod commands {
                     ("Colors:Window", "ForegroundNormal") => window_fg = Some(val.to_string()),
                     ("Colors:View", "BackgroundNormal") => view_bg = Some(val.to_string()),
                     ("Colors:Button", "BackgroundNormal") => button_bg = Some(val.to_string()),
-                    ("Colors:Selection", "BackgroundNormal") => selection_bg = Some(val.to_string()),
+                    ("Colors:Selection", "BackgroundNormal") => {
+                        selection_bg = Some(val.to_string())
+                    }
                     _ => {}
                 }
             }
@@ -864,7 +1667,9 @@ pub mod commands {
         let scheme_name = if !color_scheme.is_empty() {
             color_scheme.clone()
         } else if !look_and_feel.is_empty() {
-            look_and_feel.replace("org.kde.", "").replace(".desktop", "")
+            look_and_feel
+                .replace("org.kde.", "")
+                .replace(".desktop", "")
         } else {
             String::new()
         };
@@ -890,11 +1695,23 @@ pub mod commands {
                             let key = k.trim();
                             let val = v.trim();
                             match (sec.as_str(), key) {
-                                ("Colors:Window", "BackgroundNormal") if window_bg.is_none() => window_bg = Some(val.to_string()),
-                                ("Colors:Window", "ForegroundNormal") if window_fg.is_none() => window_fg = Some(val.to_string()),
-                                ("Colors:View", "BackgroundNormal") if view_bg.is_none() => view_bg = Some(val.to_string()),
-                                ("Colors:Button", "BackgroundNormal") if button_bg.is_none() => button_bg = Some(val.to_string()),
-                                ("Colors:Selection", "BackgroundNormal") if selection_bg.is_none() => selection_bg = Some(val.to_string()),
+                                ("Colors:Window", "BackgroundNormal") if window_bg.is_none() => {
+                                    window_bg = Some(val.to_string())
+                                }
+                                ("Colors:Window", "ForegroundNormal") if window_fg.is_none() => {
+                                    window_fg = Some(val.to_string())
+                                }
+                                ("Colors:View", "BackgroundNormal") if view_bg.is_none() => {
+                                    view_bg = Some(val.to_string())
+                                }
+                                ("Colors:Button", "BackgroundNormal") if button_bg.is_none() => {
+                                    button_bg = Some(val.to_string())
+                                }
+                                ("Colors:Selection", "BackgroundNormal")
+                                    if selection_bg.is_none() =>
+                                {
+                                    selection_bg = Some(val.to_string())
+                                }
                                 _ => {}
                             }
                         }
@@ -916,22 +1733,68 @@ pub mod commands {
 
         let final_accent = accent_color
             .or_else(|| selection_bg.as_deref().and_then(parse_rgb_to_hex))
-            .unwrap_or_else(|| if is_dark { "#3daee9".to_string() } else { "#1d99f3".to_string() }); // Breeze Blue
+            .unwrap_or_else(|| {
+                if is_dark {
+                    "#3daee9".to_string()
+                } else {
+                    "#1d99f3".to_string()
+                }
+            }); // Breeze Blue
 
-        let final_window_bg = window_bg.as_deref().and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| if is_dark { "#232629".to_string() } else { "#eff0f1".to_string() });
+        let final_window_bg = window_bg
+            .as_deref()
+            .and_then(parse_rgb_to_hex)
+            .unwrap_or_else(|| {
+                if is_dark {
+                    "#232629".to_string()
+                } else {
+                    "#eff0f1".to_string()
+                }
+            });
 
-        let final_view_bg = view_bg.as_deref().and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| if is_dark { "#1b1e20".to_string() } else { "#fcfcfc".to_string() });
+        let final_view_bg = view_bg
+            .as_deref()
+            .and_then(parse_rgb_to_hex)
+            .unwrap_or_else(|| {
+                if is_dark {
+                    "#1b1e20".to_string()
+                } else {
+                    "#fcfcfc".to_string()
+                }
+            });
 
-        let final_card_bg = button_bg.as_deref().and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| if is_dark { "#31363b".to_string() } else { "#ffffff".to_string() });
+        let final_card_bg = button_bg
+            .as_deref()
+            .and_then(parse_rgb_to_hex)
+            .unwrap_or_else(|| {
+                if is_dark {
+                    "#31363b".to_string()
+                } else {
+                    "#ffffff".to_string()
+                }
+            });
 
-        let final_text = window_fg.as_deref().and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| if is_dark { "#eff0f1".to_string() } else { "#232629".to_string() });
+        let final_text = window_fg
+            .as_deref()
+            .and_then(parse_rgb_to_hex)
+            .unwrap_or_else(|| {
+                if is_dark {
+                    "#eff0f1".to_string()
+                } else {
+                    "#232629".to_string()
+                }
+            });
 
-        let final_text_sec = if is_dark { "#bdc3c7".to_string() } else { "#6e747b".to_string() };
-        let border = if is_dark { "rgba(255, 255, 255, 0.12)".to_string() } else { "rgba(0, 0, 0, 0.12)".to_string() };
+        let final_text_sec = if is_dark {
+            "#bdc3c7".to_string()
+        } else {
+            "#6e747b".to_string()
+        };
+        let border = if is_dark {
+            "rgba(255, 255, 255, 0.12)".to_string()
+        } else {
+            "rgba(0, 0, 0, 0.12)".to_string()
+        };
 
         let display_name = if !color_scheme.is_empty() {
             format!("KDE Plasma ({color_scheme})")
@@ -969,8 +1832,13 @@ pub mod commands {
                     let trimmed = line.trim();
                     if let Some((k, v)) = trimmed.split_once('=') {
                         match k.trim() {
-                            "gtk-theme-name" if theme_name.is_empty() => theme_name = v.trim().to_string(),
-                            "gtk-application-prefer-dark-theme" => prefer_dark = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
+                            "gtk-theme-name" if theme_name.is_empty() => {
+                                theme_name = v.trim().to_string()
+                            }
+                            "gtk-application-prefer-dark-theme" => {
+                                prefer_dark =
+                                    v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")
+                            }
                             _ => {}
                         }
                     }
@@ -983,7 +1851,10 @@ pub mod commands {
                 .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
                 .output()
             {
-                let s = String::from_utf8_lossy(&out.stdout).trim().trim_matches('\'').to_string();
+                let s = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .trim_matches('\'')
+                    .to_string();
                 if !s.is_empty() && !s.contains("No such") {
                     theme_name = s;
                 }
@@ -1038,17 +1909,55 @@ pub mod commands {
             }
         }
 
-        let accent = sel_color.unwrap_or_else(|| if is_dark { "#3584e4".to_string() } else { "#1c71d8".to_string() });
-        let win_bg = bg_color.unwrap_or_else(|| if is_dark { "#242424".to_string() } else { "#fafafa".to_string() });
-        let card_bg = if is_dark { "#303030".to_string() } else { "#ffffff".to_string() };
-        let view_bg = if is_dark { "#1e1e1e".to_string() } else { "#f0f0f0".to_string() };
-        let text = fg_color.unwrap_or_else(|| if is_dark { "#ffffff".to_string() } else { "#1e1e1e".to_string() });
-        let text_sec = if is_dark { "#a0a0a0".to_string() } else { "#5e5e5e".to_string() };
-        let border = if is_dark { "rgba(255, 255, 255, 0.08)".to_string() } else { "rgba(0, 0, 0, 0.08)".to_string() };
+        let accent = sel_color.unwrap_or_else(|| {
+            if is_dark {
+                "#3584e4".to_string()
+            } else {
+                "#1c71d8".to_string()
+            }
+        });
+        let win_bg = bg_color.unwrap_or_else(|| {
+            if is_dark {
+                "#242424".to_string()
+            } else {
+                "#fafafa".to_string()
+            }
+        });
+        let card_bg = if is_dark {
+            "#303030".to_string()
+        } else {
+            "#ffffff".to_string()
+        };
+        let view_bg = if is_dark {
+            "#1e1e1e".to_string()
+        } else {
+            "#f0f0f0".to_string()
+        };
+        let text = fg_color.unwrap_or_else(|| {
+            if is_dark {
+                "#ffffff".to_string()
+            } else {
+                "#1e1e1e".to_string()
+            }
+        });
+        let text_sec = if is_dark {
+            "#a0a0a0".to_string()
+        } else {
+            "#5e5e5e".to_string()
+        };
+        let border = if is_dark {
+            "rgba(255, 255, 255, 0.08)".to_string()
+        } else {
+            "rgba(0, 0, 0, 0.08)".to_string()
+        };
 
         Some(SystemThemeInfo {
             desktop_env: "GNOME / GTK".to_string(),
-            theme_name: if theme_name.is_empty() { "Adwaita".to_string() } else { theme_name },
+            theme_name: if theme_name.is_empty() {
+                "Adwaita".to_string()
+            } else {
+                theme_name
+            },
             is_dark,
             accent_color: accent,
             window_bg: win_bg,
@@ -1061,11 +1970,12 @@ pub mod commands {
         })
     }
 
-    /// Dynamically inspects the Linux desktop environment (KDE Plasma, GNOME, or FreeDesktop portal)
+    /// Synchronously inspects the Linux desktop environment (KDE Plasma, GNOME, or FreeDesktop portal)
     /// to extract the exact system theme color palette.
-    #[tauri::command]
-    pub fn get_system_theme_info() -> SystemThemeInfo {
-        let desktop_raw = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase();
+    pub fn detect_system_theme_info_sync() -> SystemThemeInfo {
+        let desktop_raw = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_uppercase();
         let home = std::env::var("HOME").unwrap_or_default();
 
         let is_kde = desktop_raw.contains("KDE")
@@ -1090,9 +2000,12 @@ pub mod commands {
             .args([
                 "call",
                 "--session",
-                "--dest", "org.freedesktop.portal.Desktop",
-                "--object-path", "/org/freedesktop/portal/desktop",
-                "--method", "org.freedesktop.portal.Settings.Read",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.Read",
                 "org.freedesktop.appearance",
                 "color-scheme",
             ])
@@ -1107,24 +2020,71 @@ pub mod commands {
         }
 
         SystemThemeInfo {
-            desktop_env: if desktop_raw.is_empty() { "Standard Desktop".to_string() } else { desktop_raw },
-            theme_name: if is_dark { "Default Dark (Fallback)".to_string() } else { "Default Light (Fallback)".to_string() },
+            desktop_env: if desktop_raw.is_empty() {
+                "Standard Desktop".to_string()
+            } else {
+                desktop_raw
+            },
+            theme_name: if is_dark {
+                "Default Dark (Fallback)".to_string()
+            } else {
+                "Default Light (Fallback)".to_string()
+            },
             is_dark,
-            accent_color: if is_dark { "#3daee9".to_string() } else { "#1d99f3".to_string() },
-            window_bg: if is_dark { "#232629".to_string() } else { "#eff0f1".to_string() },
-            view_bg: if is_dark { "#1b1e20".to_string() } else { "#fcfcfc".to_string() },
-            card_bg: if is_dark { "#31363b".to_string() } else { "#ffffff".to_string() },
-            text_primary: if is_dark { "#eff0f1".to_string() } else { "#232629".to_string() },
-            text_secondary: if is_dark { "#bdc3c7".to_string() } else { "#6e747b".to_string() },
-            border_color: if is_dark { "rgba(255, 255, 255, 0.12)".to_string() } else { "rgba(0, 0, 0, 0.12)".to_string() },
+            accent_color: if is_dark {
+                "#3daee9".to_string()
+            } else {
+                "#1d99f3".to_string()
+            },
+            window_bg: if is_dark {
+                "#232629".to_string()
+            } else {
+                "#eff0f1".to_string()
+            },
+            view_bg: if is_dark {
+                "#1b1e20".to_string()
+            } else {
+                "#fcfcfc".to_string()
+            },
+            card_bg: if is_dark {
+                "#31363b".to_string()
+            } else {
+                "#ffffff".to_string()
+            },
+            text_primary: if is_dark {
+                "#eff0f1".to_string()
+            } else {
+                "#232629".to_string()
+            },
+            text_secondary: if is_dark {
+                "#bdc3c7".to_string()
+            } else {
+                "#6e747b".to_string()
+            },
+            border_color: if is_dark {
+                "rgba(255, 255, 255, 0.12)".to_string()
+            } else {
+                "rgba(0, 0, 0, 0.12)".to_string()
+            },
             is_fallback: true,
         }
+    }
+
+    /// Dynamically inspects the Linux desktop environment off the main UI thread.
+    #[tauri::command]
+    pub async fn get_system_theme_info() -> Result<SystemThemeInfo, String> {
+        tokio::task::spawn_blocking(detect_system_theme_info_sync)
+            .await
+            .map_err(|e| format!("Failed to detect system theme: {e}"))
     }
 }
 
 // ----------------- System Cloud Tray Icon Resolution -----------------
 
-fn load_or_render_icon(path: &std::path::Path, is_dark: bool) -> Option<tauri::image::Image<'static>> {
+fn load_or_render_icon(
+    path: &std::path::Path,
+    is_dark: bool,
+) -> Option<tauri::image::Image<'static>> {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     if ext.eq_ignore_ascii_case("png") {
         if let Ok(bytes) = std::fs::read(path) {
@@ -1307,7 +2267,8 @@ pub fn find_system_cloud_icon(is_dark: bool) -> Option<tauri::image::Image<'stat
     // Direct /usr/share/pixmaps check
     for icon_name in &icon_candidates {
         for ext in &["png", "svg"] {
-            let path = std::path::Path::new("/usr/share/pixmaps").join(format!("{icon_name}.{ext}"));
+            let path =
+                std::path::Path::new("/usr/share/pixmaps").join(format!("{icon_name}.{ext}"));
             if path.exists() {
                 if let Some(img) = load_or_render_icon(&path, is_dark) {
                     tracing::info!("Resolved system pixmap tray icon: {:?}", path);
@@ -1326,7 +2287,7 @@ pub fn render_breeze_cloudstatus_rgba(width: u32, height: u32, is_dark: bool) ->
     let (r, g, b) = if is_dark {
         (252, 252, 252) // KDE Breeze Dark ColorScheme-Text #fcfcfc
     } else {
-        (35, 38, 41)    // KDE Breeze Light ColorScheme-Text #232629
+        (35, 38, 41) // KDE Breeze Light ColorScheme-Text #232629
     };
 
     let scale = (width.min(height) as f32) / 24.0;
@@ -1362,7 +2323,8 @@ pub fn render_breeze_cloudstatus_rgba(width: u32, height: u32, is_dark: bool) ->
                 }
             }
 
-            let alpha = ((inside_count as f32) / ((SAMPLES * SAMPLES) as f32) * 255.0).round() as u8;
+            let alpha =
+                ((inside_count as f32) / ((SAMPLES * SAMPLES) as f32) * 255.0).round() as u8;
             let idx = ((y * width + x) * 4) as usize;
             rgba[idx] = r;
             rgba[idx + 1] = g;
@@ -1443,7 +2405,7 @@ pub fn run() {
                 )?;
 
                 // Setup System Tray with system cloud/sync icon
-                let sys_theme = commands::get_system_theme_info();
+                let sys_theme = commands::detect_system_theme_info_sync();
                 let tray_icon = find_system_cloud_icon(sys_theme.is_dark)
                     .unwrap_or_else(|| generate_cloud_sync_icon(sys_theme.is_dark));
 
@@ -1472,8 +2434,13 @@ pub fn run() {
                             }
                         }
                         "open_folder" => {
-                            tauri::async_runtime::spawn(async {
-                                let _ = commands::open_cloud_folder().await;
+                            let state: tauri::State<'_, Arc<GuiState>> = app.state();
+                            let state_clone = Arc::clone(&state);
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(e) = commands::open_cloud_folder_impl(&state_clone).await
+                                {
+                                    tracing::warn!("Failed to open cloud folder from tray: {e}");
+                                }
                             });
                         }
                         "trigger_sync" => {
@@ -1501,7 +2468,7 @@ pub fn run() {
                             });
                         }
                         "quit" => {
-                            std::process::exit(0);
+                            app.exit(0);
                         }
                         _ => {}
                     })
@@ -1543,6 +2510,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_sync_state,
             commands::check_setup_status,
+            commands::get_cloud_provider_status,
+            commands::configure_cloud_provider,
             commands::trigger_drive_auth,
             commands::initialize_vault,
             commands::unlock_vault,
@@ -1553,10 +2522,26 @@ pub fn run() {
             commands::get_system_theme_info,
             commands::get_sync_folders,
             commands::set_sync_folders,
+            commands::get_custom_sync_folders,
+            commands::add_custom_sync_folder,
+            commands::toggle_custom_sync_folder,
+            commands::remove_custom_sync_folder,
+            commands::pick_local_folder,
             commands::get_sync_hidden_files,
             commands::set_sync_hidden_files,
             commands::get_drive_api_credentials,
             commands::set_drive_api_credentials,
+            commands::get_storage_safety_settings,
+            commands::set_storage_safety_settings,
+            commands::get_network_settings,
+            commands::set_network_settings,
+            commands::get_about_info,
+            commands::check_for_updates,
+            commands::open_external_url,
+            commands::get_trash_stats,
+            commands::empty_trash,
+            commands::get_sync_activity,
+            commands::clear_sync_activity,
             commands::lock_vault,
             commands::change_passphrase,
             commands::recover_vault,
@@ -1582,21 +2567,89 @@ mod tests {
 
         // 32x32
         let rgba32 = render_breeze_cloudstatus_rgba(32, 32, true);
-        image::save_buffer_with_format(base.join("32x32.png"), &rgba32, 32, 32, image::ColorType::Rgba8, image::ImageFormat::Png).unwrap();
+        image::save_buffer_with_format(
+            base.join("32x32.png"),
+            &rgba32,
+            32,
+            32,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
 
         // 128x128
         let rgba128 = render_breeze_cloudstatus_rgba(128, 128, true);
-        image::save_buffer_with_format(base.join("128x128.png"), &rgba128, 128, 128, image::ColorType::Rgba8, image::ImageFormat::Png).unwrap();
+        image::save_buffer_with_format(
+            base.join("128x128.png"),
+            &rgba128,
+            128,
+            128,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
 
         // 128x128@2x (256x256)
         let rgba256 = render_breeze_cloudstatus_rgba(256, 256, true);
-        image::save_buffer_with_format(base.join("128x128@2x.png"), &rgba256, 256, 256, image::ColorType::Rgba8, image::ImageFormat::Png).unwrap();
+        image::save_buffer_with_format(
+            base.join("128x128@2x.png"),
+            &rgba256,
+            256,
+            256,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
 
         // icon.png (512x512)
         let rgba512 = render_breeze_cloudstatus_rgba(512, 512, true);
-        image::save_buffer_with_format(base.join("icon.png"), &rgba512, 512, 512, image::ColorType::Rgba8, image::ImageFormat::Png).unwrap();
+        image::save_buffer_with_format(
+            base.join("icon.png"),
+            &rgba512,
+            512,
+            512,
+            image::ColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
 
         println!("Successfully generated all cloudstatus icons in {:?}", base);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_unescape_mountinfo_path() {
+        assert_eq!(
+            commands::unescape_mountinfo_path("/home/user\\040name/my\\011vault\\012line\\134dir"),
+            std::path::PathBuf::from("/home/user name/my\tvault\nline\\dir")
+        );
+        assert_eq!(
+            commands::unescape_mountinfo_path("/home/user/.local/share/mycloud/vault"),
+            std::path::PathBuf::from("/home/user/.local/share/mycloud/vault")
+        );
+    }
+
+    #[test]
+    fn test_is_newer_version() {
+        assert!(commands::is_newer_version("0.1.0", "v0.2.0"));
+        assert!(commands::is_newer_version("0.1.0", "0.1.1"));
+        assert!(commands::is_newer_version("0.9.9", "v1.0.0"));
+        assert!(!commands::is_newer_version("0.1.0", "v0.1.0"));
+        assert!(!commands::is_newer_version("0.2.0", "0.1.9"));
+        assert!(!commands::is_newer_version("0.2.0", "invalid"));
+    }
+
+    #[test]
+    fn test_open_external_url_allowlist() {
+        assert!(commands::validate_external_url("https://github.com/Akcali/Aksync").is_ok());
+        assert!(commands::validate_external_url(
+            "https://github.com/Akcali/Aksync/releases/tag/v0.2.0"
+        )
+        .is_ok());
+        assert!(commands::validate_external_url("https://github.com/Akcali/AksyncEvil").is_err());
+        assert!(commands::validate_external_url("https://example.com/").is_err());
+        assert!(commands::validate_external_url("file:///etc/passwd").is_err());
+        assert!(commands::validate_external_url("javascript:alert(1)").is_err());
+        assert!(commands::open_external_url("https://evil.example.org".to_string()).is_err());
     }
 }

@@ -11,6 +11,6 @@ pub use engine::{
 pub use error::CryptoError;
 pub use filename::{
     decrypt_filename, encrypt_filename, hash_long_cipher_name, is_longname_file,
-    is_longname_sidecar, longname_sidecar_for, DIRIV_FILENAME, LONGNAME_PREFIX,
-    LONGNAME_SUFFIX, MAX_RAW_FILENAME_LEN,
+    is_longname_sidecar, longname_sidecar_for, DIRIV_FILENAME, LONGNAME_PREFIX, LONGNAME_SUFFIX,
+    MAX_RAW_FILENAME_LEN,
 };

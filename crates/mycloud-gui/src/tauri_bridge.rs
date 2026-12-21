@@ -29,6 +29,60 @@ pub struct SetupStatusPayload {
     pub rclone_configured: bool,
     pub vault_initialized: bool,
     pub remote_name: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_display_name: String,
+    #[serde(default)]
+    pub root_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloudProviderConfigRequest {
+    pub provider: String,
+    #[serde(default)]
+    pub remote_name: Option<String>,
+    #[serde(default)]
+    pub root_prefix: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub s3_provider: Option<String>,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    #[serde(default)]
+    pub s3_access_key_id: Option<String>,
+    #[serde(default)]
+    pub s3_secret_access_key: Option<String>,
+    #[serde(default)]
+    pub webdav_url: Option<String>,
+    #[serde(default)]
+    pub webdav_vendor: Option<String>,
+    #[serde(default)]
+    pub webdav_user: Option<String>,
+    #[serde(default)]
+    pub webdav_password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CloudProviderStatusPayload {
+    pub configured: bool,
+    pub provider: String,
+    pub provider_display_name: String,
+    pub remote_name: String,
+    #[serde(default)]
+    pub root_prefix: Option<String>,
+    #[serde(default)]
+    pub available_rclone_remotes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ConfigureCloudProviderArgs {
+    request: CloudProviderConfigRequest,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,19 +140,12 @@ fn js_error_to_string(e: JsValue) -> String {
     }
 }
 
-pub async fn get_sync_state() -> DaemonStatusPayload {
-    let dummy = DaemonStatusPayload {
-        state: SyncState::SetupRequired,
-        rclone_pid: None,
-        fuse_pid: None,
-        raw_mount_path: "~/.cache/mycloud/raw_mount".to_string(),
-        target_mount_path: "~/MyCloud".to_string(),
-    };
-
+pub async fn get_sync_state() -> Result<DaemonStatusPayload, String> {
     let empty_args = JsValue::from_str("{}");
     match tauri_invoke("get_sync_state", empty_args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val).unwrap_or(dummy),
-        Err(_) => dummy,
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse sync state: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
     }
 }
 
@@ -111,6 +158,28 @@ pub async fn check_setup_status() -> Result<SetupStatusPayload, String> {
     }
 }
 
+pub async fn get_cloud_provider_status() -> Result<CloudProviderStatusPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_cloud_provider_status", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse cloud provider status: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn configure_cloud_provider(
+    request: CloudProviderConfigRequest,
+) -> Result<String, String> {
+    let args = serde_wasm_bindgen::to_value(&ConfigureCloudProviderArgs { request })
+        .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    match tauri_invoke("configure_cloud_provider", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+#[allow(dead_code)]
 pub async fn trigger_drive_auth() -> Result<String, String> {
     let empty_args = JsValue::from_str("{}");
     match tauri_invoke("trigger_drive_auth", empty_args).await {
@@ -164,10 +233,7 @@ pub async fn change_passphrase(
     }
 }
 
-pub async fn recover_vault(
-    recovery_key: String,
-    new_password: String,
-) -> Result<String, String> {
+pub async fn recover_vault(recovery_key: String, new_password: String) -> Result<String, String> {
     let args = serde_wasm_bindgen::to_value(&RecoverVaultArgs {
         recovery_key,
         new_password,
@@ -196,19 +262,31 @@ pub async fn get_transfer_stats() -> TransferStats {
     }
 }
 
-pub async fn toggle_pause(paused: bool) {
-    let args = serde_wasm_bindgen::to_value(&TogglePauseArgs { paused }).unwrap_or(JsValue::NULL);
-    let _ = tauri_invoke("toggle_pause", args).await;
+pub async fn toggle_pause(paused: bool) -> Result<String, String> {
+    let args = serde_wasm_bindgen::to_value(&TogglePauseArgs { paused })
+        .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    match tauri_invoke("toggle_pause", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
 }
 
-pub async fn trigger_sync() {
+pub async fn trigger_sync() -> Result<String, String> {
     let empty_args = JsValue::from_str("{}");
-    let _ = tauri_invoke("trigger_sync", empty_args).await;
+    match tauri_invoke("trigger_sync", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
 }
 
-pub async fn open_cloud_folder() {
+pub async fn open_cloud_folder() -> Result<(), String> {
     let empty_args = JsValue::from_str("{}");
-    let _ = tauri_invoke("open_cloud_folder", empty_args).await;
+    match tauri_invoke("open_cloud_folder", empty_args).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(js_error_to_string(e)),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -271,10 +349,91 @@ pub async fn get_sync_folders() -> Vec<SyncFolderInfo> {
 }
 
 pub async fn set_sync_folders(folders: Vec<String>) -> Result<String, String> {
-    let args = serde_wasm_bindgen::to_value(&SetSyncFoldersArgs { folders }).unwrap_or(JsValue::NULL);
+    let args =
+        serde_wasm_bindgen::to_value(&SetSyncFoldersArgs { folders }).unwrap_or(JsValue::NULL);
     match tauri_invoke("set_sync_folders", args).await {
         Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
             .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSyncFolder {
+    pub alias: String,
+    pub local_path: String,
+    pub enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddCustomSyncFolderArgs {
+    alias: String,
+    local_path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToggleCustomSyncFolderArgs {
+    alias: String,
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveCustomSyncFolderArgs {
+    alias: String,
+}
+
+pub async fn get_custom_sync_folders() -> Vec<CustomSyncFolder> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_custom_sync_folders", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub async fn add_custom_sync_folder(
+    alias: String,
+    local_path: String,
+) -> Result<Vec<CustomSyncFolder>, String> {
+    let args = serde_wasm_bindgen::to_value(&AddCustomSyncFolderArgs { alias, local_path })
+        .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    match tauri_invoke("add_custom_sync_folder", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse custom folders: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn toggle_custom_sync_folder(
+    alias: String,
+    enabled: bool,
+) -> Result<Vec<CustomSyncFolder>, String> {
+    let args = serde_wasm_bindgen::to_value(&ToggleCustomSyncFolderArgs { alias, enabled })
+        .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    match tauri_invoke("toggle_custom_sync_folder", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse custom folders: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn remove_custom_sync_folder(alias: String) -> Result<Vec<CustomSyncFolder>, String> {
+    let args = serde_wasm_bindgen::to_value(&RemoveCustomSyncFolderArgs { alias })
+        .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    match tauri_invoke("remove_custom_sync_folder", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse custom folders: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn pick_local_folder() -> Result<Option<String>, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("pick_local_folder", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse folder picker response: {e}")),
         Err(e) => Err(js_error_to_string(e)),
     }
 }
@@ -293,7 +452,8 @@ pub async fn get_sync_hidden_files() -> bool {
 }
 
 pub async fn set_sync_hidden_files(enabled: bool) -> Result<String, String> {
-    let args = serde_wasm_bindgen::to_value(&SetSyncHiddenFilesArgs { enabled }).unwrap_or(JsValue::NULL);
+    let args =
+        serde_wasm_bindgen::to_value(&SetSyncHiddenFilesArgs { enabled }).unwrap_or(JsValue::NULL);
     match tauri_invoke("set_sync_hidden_files", args).await {
         Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
             .map_err(|e| format!("Failed to parse response: {e}")),
@@ -310,6 +470,7 @@ pub struct DriveApiCredentialsPayload {
     pub client_secret: String,
 }
 
+#[allow(dead_code)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SetDriveApiCredentialsArgs {
@@ -326,7 +487,11 @@ pub async fn get_drive_api_credentials() -> Result<DriveApiCredentialsPayload, S
     }
 }
 
-pub async fn set_drive_api_credentials(client_id: String, client_secret: String) -> Result<String, String> {
+#[allow(dead_code)]
+pub async fn set_drive_api_credentials(
+    client_id: String,
+    client_secret: String,
+) -> Result<String, String> {
     let args = serde_wasm_bindgen::to_value(&SetDriveApiCredentialsArgs {
         client_id,
         client_secret,
@@ -370,7 +535,10 @@ pub async fn list_remote_vaults() -> Result<Vec<String>, String> {
     }
 }
 
-pub async fn initialize_vault_named(vault_name: String, password: String) -> Result<String, String> {
+pub async fn initialize_vault_named(
+    vault_name: String,
+    password: String,
+) -> Result<String, String> {
     let args = serde_wasm_bindgen::to_value(&InitVaultNamedArgs {
         vault_name,
         password,
@@ -383,7 +551,10 @@ pub async fn initialize_vault_named(vault_name: String, password: String) -> Res
     }
 }
 
-pub async fn verify_cloud_vault_recovery_key(vault_name: String, recovery_key: String) -> Result<String, String> {
+pub async fn verify_cloud_vault_recovery_key(
+    vault_name: String,
+    recovery_key: String,
+) -> Result<String, String> {
     let args = serde_wasm_bindgen::to_value(&VerifyCloudVaultRecoveryKeyArgs {
         vault_name,
         recovery_key,
@@ -396,7 +567,11 @@ pub async fn verify_cloud_vault_recovery_key(vault_name: String, recovery_key: S
     }
 }
 
-pub async fn recover_cloud_vault(vault_name: String, recovery_key: String, new_password: String) -> Result<String, String> {
+pub async fn recover_cloud_vault(
+    vault_name: String,
+    recovery_key: String,
+    new_password: String,
+) -> Result<String, String> {
     let args = serde_wasm_bindgen::to_value(&RecoverCloudVaultArgs {
         vault_name,
         recovery_key,
@@ -404,6 +579,211 @@ pub async fn recover_cloud_vault(vault_name: String, recovery_key: String, new_p
     })
     .unwrap_or(JsValue::NULL);
     match tauri_invoke("recover_cloud_vault", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StorageSafetySettingsPayload {
+    pub trash_retention_days: u32,
+    pub trash_max_size_mb: u64,
+    pub max_delete_threshold: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TrashStatsPayload {
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetStorageSafetySettingsArgs {
+    trash_retention_days: u32,
+    trash_max_size_mb: u64,
+    max_delete_threshold: u32,
+}
+
+pub async fn get_storage_safety_settings() -> Result<StorageSafetySettingsPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_storage_safety_settings", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse safety settings: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn set_storage_safety_settings(
+    trash_retention_days: u32,
+    trash_max_size_mb: u64,
+    max_delete_threshold: u32,
+) -> Result<String, String> {
+    let args = serde_wasm_bindgen::to_value(&SetStorageSafetySettingsArgs {
+        trash_retention_days,
+        trash_max_size_mb,
+        max_delete_threshold,
+    })
+    .unwrap_or(JsValue::NULL);
+    match tauri_invoke("set_storage_safety_settings", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn get_trash_stats() -> Result<TrashStatsPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_trash_stats", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse trash stats: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn empty_trash() -> Result<TrashStatsPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("empty_trash", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse trash stats: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct NetworkSettingsPayload {
+    pub upload_limit_kbps: u64,
+    pub download_limit_kbps: u64,
+    pub pause_on_metered: bool,
+    pub is_currently_metered: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetNetworkSettingsArgs {
+    upload_limit_kbps: u64,
+    download_limit_kbps: u64,
+    pause_on_metered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AboutInfoPayload {
+    pub app_name: String,
+    pub version: String,
+    pub authors: String,
+    pub license: String,
+    pub repository_url: String,
+    pub rustc_version: String,
+    pub build_timestamp: String,
+    pub target_triple: String,
+    pub build_profile: String,
+    pub tech_stack: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckPayload {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub published_at: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenExternalUrlArgs {
+    url: String,
+}
+
+pub async fn get_network_settings() -> Result<NetworkSettingsPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_network_settings", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse network settings: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn set_network_settings(
+    upload_limit_kbps: u64,
+    download_limit_kbps: u64,
+    pause_on_metered: bool,
+) -> Result<String, String> {
+    let args = serde_wasm_bindgen::to_value(&SetNetworkSettingsArgs {
+        upload_limit_kbps,
+        download_limit_kbps,
+        pause_on_metered,
+    })
+    .unwrap_or(JsValue::NULL);
+    match tauri_invoke("set_network_settings", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn get_about_info() -> Result<AboutInfoPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_about_info", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse about info: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn check_for_updates() -> Result<UpdateCheckPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("check_for_updates", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse update check response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let args = serde_wasm_bindgen::to_value(&OpenExternalUrlArgs { url })
+        .map_err(|e| format!("Failed to serialize URL arguments: {e}"))?;
+    match tauri_invoke("open_external_url", args).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncActivityKind {
+    Uploaded,
+    Downloaded,
+    Trashed,
+    DeletedLocal,
+    Conflict,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncActivityEntry {
+    pub timestamp_secs: u64,
+    pub kind: SyncActivityKind,
+    pub scope: String,
+    pub folder: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub detail: Option<String>,
+}
+
+pub async fn get_sync_activity() -> Result<Vec<SyncActivityEntry>, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_sync_activity", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse sync activity: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
+pub async fn clear_sync_activity() -> Result<String, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("clear_sync_activity", empty_args).await {
         Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
             .map_err(|e| format!("Failed to parse response: {e}")),
         Err(e) => Err(js_error_to_string(e)),

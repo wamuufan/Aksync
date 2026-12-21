@@ -1,13 +1,29 @@
 use crate::i18n::Language;
-use crate::setup_wizard::SetupWizard;
-use crate::tauri_bridge::{self, DaemonStatusPayload, SyncFolderInfo, SyncState, SystemThemeInfo, TransferStats};
+use crate::setup_wizard::{
+    non_empty_opt, provider_button_label, provider_loading_label, ProviderConfigFields,
+    ProviderFormState, SetupWizard,
+};
+use crate::tauri_bridge::{
+    self, AboutInfoPayload, CustomSyncFolder, DaemonStatusPayload, SyncActivityEntry,
+    SyncActivityKind, SyncFolderInfo, SyncState, SystemThemeInfo, TransferStats, TrashStatsPayload,
+    UpdateCheckPayload,
+};
 use leptos::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     SyncFolders,
+    Activity,
     VaultSecurity,
     AppSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityFilter {
+    All,
+    Transfers,
+    Conflicts,
+    TrashDeleted,
 }
 
 fn render_folder_icon(icon: &str) -> impl IntoView {
@@ -70,6 +86,47 @@ fn format_speed(bytes_per_sec: u64) -> String {
     format!("{}/s", format_bytes(bytes_per_sec))
 }
 
+fn format_activity_timestamp(ts_secs: u64) -> String {
+    if ts_secs == 0 {
+        return "—".to_string();
+    }
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64((ts_secs as f64) * 1000.0));
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        date.get_full_year(),
+        date.get_month() + 1,
+        date.get_date(),
+        date.get_hours(),
+        date.get_minutes(),
+        date.get_seconds()
+    )
+}
+
+fn render_activity_icon(kind: SyncActivityKind) -> impl IntoView {
+    match kind {
+        SyncActivityKind::Uploaded => view! {
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent-color)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>
+            </svg>
+        }.into_view(),
+        SyncActivityKind::Downloaded => view! {
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--color-success)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>
+            </svg>
+        }.into_view(),
+        SyncActivityKind::Conflict | SyncActivityKind::Blocked => view! {
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--color-warning)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/>
+            </svg>
+        }.into_view(),
+        SyncActivityKind::Trashed | SyncActivityKind::DeletedLocal => view! {
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--color-error)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+            </svg>
+        }.into_view(),
+    }
+}
+
 fn to_valid_hex_7(s: &str, fallback: &str) -> String {
     let s = s.trim();
     if s.starts_with('#') && s.len() == 7 && s[1..].chars().all(|c| c.is_ascii_hexdigit()) {
@@ -96,19 +153,69 @@ fn is_color_dark(hex: &str) -> bool {
 
 fn get_storage_item(key: &str) -> Option<String> {
     let win = leptos::web_sys::window()?;
-    let storage = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("localStorage")).ok()?;
+    let storage =
+        js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("localStorage")).ok()?;
     let val = js_sys::Reflect::get(&storage, &wasm_bindgen::JsValue::from_str(key)).ok()?;
     val.as_string()
 }
 
 fn set_storage_item(key: &str, val: &str) {
     if let Some(win) = leptos::web_sys::window() {
-        if let Ok(storage) = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("localStorage")) {
+        if let Ok(storage) =
+            js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("localStorage"))
+        {
             let _ = js_sys::Reflect::set(
                 &storage,
                 &wasm_bindgen::JsValue::from_str(key),
                 &wasm_bindgen::JsValue::from_str(val),
             );
+        }
+    }
+}
+
+fn is_document_hidden() -> bool {
+    leptos::web_sys::window()
+        .and_then(|w| w.document())
+        .map(|d| d.hidden())
+        .unwrap_or(false)
+}
+
+async fn fetch_and_apply_theme(
+    sys_theme_info: ReadSignal<SystemThemeInfo>,
+    set_sys_theme_info: WriteSignal<SystemThemeInfo>,
+) {
+    let fresh = tauri_bridge::get_system_theme_info().await;
+    if sys_theme_info.get_untracked() != fresh {
+        set_sys_theme_info.set(fresh);
+    }
+}
+
+async fn fetch_and_apply_status(
+    is_paused: ReadSignal<bool>,
+    set_is_paused: WriteSignal<bool>,
+    set_is_setup_done: WriteSignal<bool>,
+    set_status: WriteSignal<DaemonStatusPayload>,
+    initial_fetch: bool,
+) {
+    match tauri_bridge::get_sync_state().await {
+        Ok(st) => {
+            let paused = matches!(st.state, SyncState::Paused);
+            if is_paused.get_untracked() != paused {
+                set_is_paused.set(paused);
+            }
+            if matches!(st.state, SyncState::SetupRequired) {
+                set_is_setup_done.set(false);
+            } else if initial_fetch || !matches!(st.state, SyncState::Offline) {
+                set_is_setup_done.set(true);
+            }
+            set_status.set(st);
+        }
+        Err(err) => {
+            leptos::logging::warn!("Failed to fetch sync state: {err}");
+            if initial_fetch {
+                set_is_setup_done.set(true);
+            }
+            set_status.update(|s| s.state = SyncState::Offline);
         }
     }
 }
@@ -122,7 +229,7 @@ pub fn App() -> impl IntoView {
 
     // Appearance & Settings signals
     let (theme_mode, set_theme_mode) = create_signal(
-        get_storage_item("aksync_theme_mode").unwrap_or_else(|| "system".to_string())
+        get_storage_item("aksync_theme_mode").unwrap_or_else(|| "system".to_string()),
     );
     let initial_scale = get_storage_item("aksync_ui_scale").unwrap_or_else(|| "100".to_string());
     let (ui_scale, set_ui_scale) = create_signal(initial_scale.clone());
@@ -139,20 +246,19 @@ pub fn App() -> impl IntoView {
         border_color: "rgba(255, 255, 255, 0.12)".to_string(),
         is_fallback: false,
     });
-    let (custom_theme_enabled, set_custom_theme_enabled) = create_signal(
-        get_storage_item("aksync_custom_theme_enabled").as_deref() == Some("true")
-    );
+    let (custom_theme_enabled, set_custom_theme_enabled) =
+        create_signal(get_storage_item("aksync_custom_theme_enabled").as_deref() == Some("true"));
     let (custom_window_bg, set_custom_window_bg) = create_signal(
-        get_storage_item("aksync_custom_window_bg").unwrap_or_else(|| "#232629".to_string())
+        get_storage_item("aksync_custom_window_bg").unwrap_or_else(|| "#232629".to_string()),
     );
     let (custom_card_bg, set_custom_card_bg) = create_signal(
-        get_storage_item("aksync_custom_card_bg").unwrap_or_else(|| "#31363b".to_string())
+        get_storage_item("aksync_custom_card_bg").unwrap_or_else(|| "#31363b".to_string()),
     );
     let (custom_accent_color, set_custom_accent_color) = create_signal(
-        get_storage_item("aksync_custom_accent_color").unwrap_or_else(|| "#3daee9".to_string())
+        get_storage_item("aksync_custom_accent_color").unwrap_or_else(|| "#3daee9".to_string()),
     );
     let (custom_text_color, set_custom_text_color) = create_signal(
-        get_storage_item("aksync_custom_text_color").unwrap_or_else(|| "#eff0f1".to_string())
+        get_storage_item("aksync_custom_text_color").unwrap_or_else(|| "#eff0f1".to_string()),
     );
 
     let apply_ui_scale_to_dom = |scale_str: &str| {
@@ -171,7 +277,9 @@ pub fn App() -> impl IntoView {
                         "style",
                         &format!("--ui-scale: {}; font-size: {};", factor, font_size_px),
                     );
-                    if let Some(html_el) = wasm_bindgen::JsCast::dyn_ref::<leptos::web_sys::HtmlElement>(&root_el) {
+                    if let Some(html_el) =
+                        wasm_bindgen::JsCast::dyn_ref::<leptos::web_sys::HtmlElement>(&root_el)
+                    {
                         let style = html_el.style();
                         let _ = style.set_property("--ui-scale", factor);
                         let _ = style.set_property("font-size", font_size_px);
@@ -198,10 +306,10 @@ pub fn App() -> impl IntoView {
         apply_ui_scale_to_dom(scale);
     };
 
-    // Keyboard shortcuts listener (Ctrl + / Ctrl - / Ctrl 0)
-    create_effect(move |_| {
-        if let Some(win) = leptos::web_sys::window() {
-            let cb = wasm_bindgen::closure::Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
+    // Keyboard shortcuts listener (Ctrl + / Ctrl - / Ctrl 0) with cleanup on unmount
+    if let Some(win) = leptos::web_sys::window() {
+        let cb = wasm_bindgen::closure::Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(
+            move |ev: web_sys::KeyboardEvent| {
                 if ev.ctrl_key() || ev.meta_key() {
                     let key = ev.key();
                     let steps = ["90", "100", "110", "125", "150"];
@@ -228,11 +336,20 @@ pub fn App() -> impl IntoView {
                         apply_ui_scale_to_dom("100");
                     }
                 }
-            });
-            let _ = win.add_event_listener_with_callback("keydown", wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()));
-            cb.forget();
-        }
-    });
+            },
+        );
+        let _ = win.add_event_listener_with_callback(
+            "keydown",
+            wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
+        );
+        on_cleanup(move || {
+            let _ = win.remove_event_listener_with_callback(
+                "keydown",
+                wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
+            );
+            drop(cb);
+        });
+    }
 
     // Setup wizard signals lifted here so re-renders never wipe inputs or focus
     let (step1_done, set_step1_done) = create_signal(false);
@@ -256,69 +373,139 @@ pub fn App() -> impl IntoView {
     let (is_paused, set_is_paused) = create_signal(false);
     let (is_syncing_anim, set_is_syncing_anim) = create_signal(false);
     let (sync_folders, set_sync_folders) = create_signal(Vec::<SyncFolderInfo>::new());
+    let (custom_folders, set_custom_folders) = create_signal(Vec::<CustomSyncFolder>::new());
+    let (custom_path_input, set_custom_path_input) = create_signal(String::new());
+    let (custom_alias_input, set_custom_alias_input) = create_signal(String::new());
+    let (custom_adding, set_custom_adding) = create_signal(false);
+    let (custom_picking, set_custom_picking) = create_signal(false);
+    let (custom_feedback_msg, set_custom_feedback_msg) =
+        create_signal(Option::<(bool, String)>::None);
     let (sync_hidden_files, set_sync_hidden_files) = create_signal(false);
     let password_input_ref = create_node_ref::<html::Input>();
 
-    // Custom Google Drive API credentials
-    let (custom_client_id, set_custom_client_id) = create_signal(String::new());
-    let (custom_client_secret, set_custom_client_secret) = create_signal(String::new());
-    let (api_authorizing, set_api_authorizing) = create_signal(false);
-    let (api_feedback_msg, set_api_feedback_msg) = create_signal(Option::<(bool, String)>::None);
+    // Cloud Storage Provider state & reconfiguration form
+    let provider_form = ProviderFormState::new();
+    let (active_provider_id, set_active_provider_id) = create_signal("drive".to_string());
+    let (active_provider_display, set_active_provider_display) =
+        create_signal("Google Drive".to_string());
+    let (active_remote_name, set_active_remote_name) = create_signal("mycloud_drive".to_string());
+    let (active_root_prefix, set_active_root_prefix) = create_signal(Option::<String>::None);
+    let provider_saving = create_rw_signal(false);
+    let (provider_feedback_msg, set_provider_feedback_msg) =
+        create_signal(Option::<(bool, String)>::None);
 
-    // Single unified initialization and polling sequence (prevents any visual view flickers)
+    // Trash lifecycle and mass-deletion protection settings
+    let (trash_retention_days_input, set_trash_retention_days_input) =
+        create_signal("30".to_string());
+    let (trash_max_size_mb_input, set_trash_max_size_mb_input) = create_signal("5120".to_string());
+    let (max_delete_threshold_input, set_max_delete_threshold_input) =
+        create_signal("100".to_string());
+    let (trash_stats, set_trash_stats) = create_signal(TrashStatsPayload::default());
+    let (trash_loading, set_trash_loading) = create_signal(false);
+    let (trash_emptying, set_trash_emptying) = create_signal(false);
+    let (safety_saving, set_safety_saving) = create_signal(false);
+    let (safety_feedback_msg, set_safety_feedback_msg) =
+        create_signal(Option::<(bool, String)>::None);
+
+    // Network bandwidth limits and metered-connection protection
+    let (upload_limit_input, set_upload_limit_input) = create_signal("0".to_string());
+    let (download_limit_input, set_download_limit_input) = create_signal("0".to_string());
+    let (pause_on_metered, set_pause_on_metered) = create_signal(false);
+    let (is_currently_metered, set_is_currently_metered) = create_signal(false);
+    let (network_saving, set_network_saving) = create_signal(false);
+    let (network_feedback_msg, set_network_feedback_msg) =
+        create_signal(Option::<(bool, String)>::None);
+
+    // About AkSync & manual GitHub update check signals
+    let (about_info, set_about_info) = create_signal(Option::<AboutInfoPayload>::None);
+    let (update_checking, set_update_checking) = create_signal(false);
+    let (update_result, set_update_result) =
+        create_signal(Option::<Result<UpdateCheckPayload, String>>::None);
+
+    // Sync Activity changelog signals (on-demand only, zero background polling)
+    let (activity_entries, set_activity_entries) = create_signal(Vec::<SyncActivityEntry>::new());
+    let (activity_filter, set_activity_filter) = create_signal(ActivityFilter::All);
+    let (activity_loading, set_activity_loading) = create_signal(false);
+    let (activity_clearing, set_activity_clearing) = create_signal(false);
+    let (activity_feedback_msg, set_activity_feedback_msg) =
+        create_signal(Option::<(bool, String)>::None);
+
+    // Single unified initialization and adaptive polling sequence
     create_effect(move |_| {
         leptos::spawn_local(async move {
             // Step 0: Query system theme & accent color from Linux desktop
-            let sys_info = tauri_bridge::get_system_theme_info().await;
-            set_sys_theme_info.set(sys_info);
+            fetch_and_apply_theme(sys_theme_info, set_sys_theme_info).await;
 
             // Step 1: Initial atomic fetch
-            let st = tauri_bridge::get_sync_state().await;
-            let paused = matches!(st.state, SyncState::Paused);
-            set_is_paused.set(paused);
-
-            if matches!(st.state, SyncState::SetupRequired) {
-                set_is_setup_done.set(false);
-            } else {
-                set_is_setup_done.set(true);
-            }
-
-            set_status.set(st);
+            fetch_and_apply_status(
+                is_paused,
+                set_is_paused,
+                set_is_setup_done,
+                set_status,
+                true,
+            )
+            .await;
 
             let tr = tauri_bridge::get_transfer_stats().await;
             set_stats.set(tr);
 
             let flds = tauri_bridge::get_sync_folders().await;
             set_sync_folders.set(flds);
+            let custom_flds = tauri_bridge::get_custom_sync_folders().await;
+            set_custom_folders.set(custom_flds);
 
             let hidden = tauri_bridge::get_sync_hidden_files().await;
             set_sync_hidden_files.set(hidden);
 
+            if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
+                set_active_provider_id.set(prov_st.provider.clone());
+                set_active_provider_display.set(prov_st.provider_display_name.clone());
+                set_active_remote_name.set(prov_st.remote_name.clone());
+                set_active_root_prefix.set(prov_st.root_prefix.clone());
+                provider_form.apply_status(&prov_st);
+            }
+
             if let Ok(creds) = tauri_bridge::get_drive_api_credentials().await {
-                set_custom_client_id.set(creds.client_id);
-                set_custom_client_secret.set(creds.client_secret);
+                provider_form.client_id.set(creds.client_id);
+                provider_form.client_secret.set(creds.client_secret);
+            }
+
+            if let Ok(safety) = tauri_bridge::get_storage_safety_settings().await {
+                set_trash_retention_days_input.set(safety.trash_retention_days.to_string());
+                set_trash_max_size_mb_input.set(safety.trash_max_size_mb.to_string());
+                set_max_delete_threshold_input.set(safety.max_delete_threshold.to_string());
+            }
+
+            if let Ok(net) = tauri_bridge::get_network_settings().await {
+                set_upload_limit_input.set(net.upload_limit_kbps.to_string());
+                set_download_limit_input.set(net.download_limit_kbps.to_string());
+                set_pause_on_metered.set(net.pause_on_metered);
+                set_is_currently_metered.set(net.is_currently_metered);
+            }
+
+            if let Ok(about) = tauri_bridge::get_about_info().await {
+                set_about_info.set(Some(about));
             }
 
             // Mark ready: exact single transition directly to the designated screen
             set_is_initialized.set(true);
 
-            // Step 2: Periodic fast background polling (600ms)
+            // Step 2: Adaptive background polling (skips IPC when hidden in tray)
             loop {
-                gloo_timers::future::TimeoutFuture::new(600).await;
-
-                // Dynamically sync system theme changes (KDE Plasma / GTK)
-                let fresh_theme = tauri_bridge::get_system_theme_info().await;
-                if sys_theme_info.get_untracked() != fresh_theme {
-                    set_sys_theme_info.set(fresh_theme);
+                let hidden = is_document_hidden();
+                gloo_timers::future::TimeoutFuture::new(if hidden { 2500 } else { 1000 }).await;
+                if is_document_hidden() {
+                    continue;
                 }
 
-                let st = tauri_bridge::get_sync_state().await;
-                let paused = matches!(st.state, SyncState::Paused);
-                if is_paused.get_untracked() != paused {
-                    set_is_paused.set(paused);
-                }
-
-                set_status.set(st);
+                fetch_and_apply_status(
+                    is_paused,
+                    set_is_paused,
+                    set_is_setup_done,
+                    set_status,
+                    false,
+                )
+                .await;
 
                 let tr = tauri_bridge::get_transfer_stats().await;
                 set_stats.set(tr);
@@ -326,21 +513,66 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    // Window focus listener to refresh system theme immediately when switching back to app
-    create_effect(move |_| {
-        if let Some(win) = leptos::web_sys::window() {
-            let cb = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || {
-                leptos::spawn_local(async move {
-                    let fresh = tauri_bridge::get_system_theme_info().await;
-                    if sys_theme_info.get_untracked() != fresh {
-                        set_sys_theme_info.set(fresh);
-                    }
-                });
+    // Window focus and visibility listeners to refresh theme and daemon status immediately
+    if let Some(win) = leptos::web_sys::window() {
+        let focus_cb = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || {
+            leptos::spawn_local(async move {
+                fetch_and_apply_theme(sys_theme_info, set_sys_theme_info).await;
+                fetch_and_apply_status(
+                    is_paused,
+                    set_is_paused,
+                    set_is_setup_done,
+                    set_status,
+                    false,
+                )
+                .await;
+                let tr = tauri_bridge::get_transfer_stats().await;
+                set_stats.set(tr);
             });
-            let _ = win.add_event_listener_with_callback("focus", wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()));
-            cb.forget();
-        }
-    });
+        });
+        let _ = win.add_event_listener_with_callback(
+            "focus",
+            wasm_bindgen::JsCast::unchecked_ref(focus_cb.as_ref()),
+        );
+        on_cleanup(move || {
+            let _ = win.remove_event_listener_with_callback(
+                "focus",
+                wasm_bindgen::JsCast::unchecked_ref(focus_cb.as_ref()),
+            );
+            drop(focus_cb);
+        });
+    }
+
+    if let Some(doc) = leptos::web_sys::window().and_then(|w| w.document()) {
+        let vis_cb = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || {
+            if !is_document_hidden() {
+                leptos::spawn_local(async move {
+                    fetch_and_apply_theme(sys_theme_info, set_sys_theme_info).await;
+                    fetch_and_apply_status(
+                        is_paused,
+                        set_is_paused,
+                        set_is_setup_done,
+                        set_status,
+                        false,
+                    )
+                    .await;
+                    let tr = tauri_bridge::get_transfer_stats().await;
+                    set_stats.set(tr);
+                });
+            }
+        });
+        let _ = doc.add_event_listener_with_callback(
+            "visibilitychange",
+            wasm_bindgen::JsCast::unchecked_ref(vis_cb.as_ref()),
+        );
+        on_cleanup(move || {
+            let _ = doc.remove_event_listener_with_callback(
+                "visibilitychange",
+                wasm_bindgen::JsCast::unchecked_ref(vis_cb.as_ref()),
+            );
+            drop(vis_cb);
+        });
+    }
 
     create_effect(move |_| {
         if is_initialized.get() && status.get().state == SyncState::Locked {
@@ -351,7 +583,7 @@ pub fn App() -> impl IntoView {
     });
 
     let on_toggle_pause = move |_| {
-        let next = !is_paused.get();
+        let next = !is_paused.get_untracked();
         set_is_paused.set(next);
         set_status.update(|s| {
             s.state = if next {
@@ -361,9 +593,53 @@ pub fn App() -> impl IntoView {
             };
         });
         leptos::spawn_local(async move {
-            tauri_bridge::toggle_pause(next).await;
-            let fresh = tauri_bridge::get_sync_state().await;
-            set_status.set(fresh);
+            if let Err(err) = tauri_bridge::toggle_pause(next).await {
+                leptos::logging::warn!("Failed to toggle pause: {err}");
+            }
+            fetch_and_apply_status(
+                is_paused,
+                set_is_paused,
+                set_is_setup_done,
+                set_status,
+                false,
+            )
+            .await;
+        });
+    };
+
+    let refresh_activity_on_demand = move || {
+        set_activity_loading.set(true);
+        set_activity_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::get_sync_activity().await {
+                Ok(entries) => set_activity_entries.set(entries),
+                Err(err) => {
+                    let translated = lang.get_untracked().translate_error(&err);
+                    set_activity_feedback_msg.set(Some((true, translated)));
+                }
+            }
+            set_activity_loading.set(false);
+        });
+    };
+
+    let on_clear_activity = move |_| {
+        set_activity_clearing.set(true);
+        set_activity_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::clear_sync_activity().await {
+                Ok(_) => {
+                    set_activity_entries.set(Vec::new());
+                    set_activity_feedback_msg.set(Some((
+                        false,
+                        lang.get_untracked().activity_cleared_msg().to_string(),
+                    )));
+                }
+                Err(err) => {
+                    let translated = lang.get_untracked().translate_error(&err);
+                    set_activity_feedback_msg.set(Some((true, translated)));
+                }
+            }
+            set_activity_clearing.set(false);
         });
     };
 
@@ -373,11 +649,22 @@ pub fn App() -> impl IntoView {
         });
         set_is_syncing_anim.set(true);
         leptos::spawn_local(async move {
-            tauri_bridge::trigger_sync().await;
-            let fresh_st = tauri_bridge::get_sync_state().await;
-            set_status.set(fresh_st);
+            if let Err(err) = tauri_bridge::trigger_sync().await {
+                leptos::logging::warn!("Failed to trigger sync: {err}");
+            }
+            fetch_and_apply_status(
+                is_paused,
+                set_is_paused,
+                set_is_setup_done,
+                set_status,
+                false,
+            )
+            .await;
             let fresh_stats = tauri_bridge::get_transfer_stats().await;
             set_stats.set(fresh_stats);
+            if active_tab.get_untracked() == ActiveTab::Activity {
+                refresh_activity_on_demand();
+            }
             gloo_timers::future::TimeoutFuture::new(1000).await;
             set_is_syncing_anim.set(false);
         });
@@ -385,7 +672,9 @@ pub fn App() -> impl IntoView {
 
     let on_open_folder = move |_| {
         leptos::spawn_local(async move {
-            tauri_bridge::open_cloud_folder().await;
+            if let Err(err) = tauri_bridge::open_cloud_folder().await {
+                leptos::logging::warn!("Failed to open cloud folder: {err}");
+            }
         });
     };
 
@@ -406,40 +695,324 @@ pub fn App() -> impl IntoView {
             .collect();
 
         leptos::spawn_local(async move {
-            let _ = tauri_bridge::set_sync_folders(selected).await;
+            if let Err(err) = tauri_bridge::set_sync_folders(selected).await {
+                leptos::logging::warn!("Failed to save sync folders: {err}");
+            }
+        });
+    };
+
+    let on_browse_custom_folder = move |_| {
+        set_custom_picking.set(true);
+        set_custom_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::pick_local_folder().await {
+                Ok(Some(path)) => {
+                    set_custom_path_input.set(path);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_custom_feedback_msg.set(Some((true, translated)));
+                }
+            }
+            set_custom_picking.set(false);
+        });
+    };
+
+    let on_add_custom_folder = move || {
+        let local_path = custom_path_input.get_untracked();
+        if local_path.trim().is_empty() {
+            return;
+        }
+        let alias = custom_alias_input.get_untracked();
+        set_custom_adding.set(true);
+        set_custom_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::add_custom_sync_folder(alias, local_path).await {
+                Ok(updated) => {
+                    set_custom_folders.set(updated);
+                    set_custom_path_input.set(String::new());
+                    set_custom_alias_input.set(String::new());
+                    set_custom_feedback_msg.set(Some((
+                        false,
+                        lang.get_untracked().custom_folders_added_msg().to_string(),
+                    )));
+                }
+                Err(e) => {
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_custom_feedback_msg.set(Some((true, translated)));
+                }
+            }
+            set_custom_adding.set(false);
+        });
+    };
+
+    let on_toggle_custom_folder = move |alias: String, next_enabled: bool| {
+        set_custom_folders.update(|list| {
+            for item in list.iter_mut() {
+                if item.alias == alias {
+                    item.enabled = next_enabled;
+                }
+            }
+        });
+        set_custom_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::toggle_custom_sync_folder(alias, next_enabled).await {
+                Ok(updated) => {
+                    set_custom_folders.set(updated);
+                }
+                Err(e) => {
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_custom_feedback_msg.set(Some((true, translated)));
+                    let fresh = tauri_bridge::get_custom_sync_folders().await;
+                    set_custom_folders.set(fresh);
+                }
+            }
+        });
+    };
+
+    let on_remove_custom_folder = move |alias: String| {
+        set_custom_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::remove_custom_sync_folder(alias).await {
+                Ok(updated) => {
+                    set_custom_folders.set(updated);
+                    set_custom_feedback_msg.set(Some((
+                        false,
+                        lang.get_untracked()
+                            .custom_folders_removed_msg()
+                            .to_string(),
+                    )));
+                }
+                Err(e) => {
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_custom_feedback_msg.set(Some((true, translated)));
+                }
+            }
         });
     };
 
     let on_toggle_sync_hidden_files = move || {
-        let next = !sync_hidden_files.get();
+        let next = !sync_hidden_files.get_untracked();
         set_sync_hidden_files.set(next);
         leptos::spawn_local(async move {
-            let _ = tauri_bridge::set_sync_hidden_files(next).await;
+            if let Err(err) = tauri_bridge::set_sync_hidden_files(next).await {
+                leptos::logging::warn!("Failed to save hidden files setting: {err}");
+            }
         });
     };
 
-    let on_auth_with_api_credentials = move |_| {
-        let cid = custom_client_id.get();
-        let cs = custom_client_secret.get();
-        set_api_authorizing.set(true);
-        set_api_feedback_msg.set(Some((false, lang.get().settings_api_authorizing_msg().to_string())));
+    let on_save_cloud_provider = move |_| {
+        let sel_prov = provider_form.selected_provider.get_untracked();
+        let cur_prov = active_provider_id.get_untracked();
+        let cur_remote = active_remote_name.get_untracked();
+        let cur_prefix = active_root_prefix.get_untracked();
+
+        let remote_override = if sel_prov == cur_prov {
+            Some(cur_remote.clone())
+        } else {
+            None
+        };
+        let req = provider_form.build_request(remote_override);
+        let is_switching_remote = sel_prov != cur_prov
+            || (sel_prov == "existing" && req.remote_name.as_deref() != Some(cur_remote.as_str()))
+            || non_empty_opt(&provider_form.root_prefix.get_untracked()) != cur_prefix;
+
+        provider_saving.set(true);
+        set_provider_feedback_msg.set(None);
         leptos::spawn_local(async move {
-            if let Err(e) = tauri_bridge::set_drive_api_credentials(cid, cs).await {
-                set_api_authorizing.set(false);
-                set_api_feedback_msg.set(Some((true, e)));
-                return;
-            }
-            match tauri_bridge::trigger_drive_auth().await {
+            match tauri_bridge::configure_cloud_provider(req).await {
                 Ok(_) => {
-                    set_api_authorizing.set(false);
-                    set_api_feedback_msg.set(Some((false, lang.get().settings_api_auth_success_msg().to_string())));
-                    let fresh_st = tauri_bridge::get_sync_state().await;
-                    set_status.set(fresh_st);
+                    provider_form.scrub_secrets();
+                    if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
+                        set_active_provider_id.set(prov_st.provider.clone());
+                        set_active_provider_display.set(prov_st.provider_display_name.clone());
+                        set_active_remote_name.set(prov_st.remote_name.clone());
+                        set_active_root_prefix.set(prov_st.root_prefix.clone());
+                        provider_form.apply_status(&prov_st);
+                    }
+                    provider_saving.set(false);
+                    let ok_msg = if is_switching_remote {
+                        lang.get_untracked()
+                            .settings_provider_switched_locked_msg()
+                            .to_string()
+                    } else {
+                        lang.get_untracked()
+                            .settings_provider_saved_msg()
+                            .to_string()
+                    };
+                    set_provider_feedback_msg.set(Some((false, ok_msg)));
+                    fetch_and_apply_status(
+                        is_paused,
+                        set_is_paused,
+                        set_is_setup_done,
+                        set_status,
+                        false,
+                    )
+                    .await;
                 }
                 Err(e) => {
-                    set_api_authorizing.set(false);
-                    set_api_feedback_msg.set(Some((true, e)));
+                    provider_saving.set(false);
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_provider_feedback_msg.set(Some((true, translated)));
                 }
+            }
+        });
+    };
+
+    let refresh_trash_stats_on_demand = move || {
+        set_trash_loading.set(true);
+        leptos::spawn_local(async move {
+            match tauri_bridge::get_trash_stats().await {
+                Ok(stats_val) => set_trash_stats.set(stats_val),
+                Err(err) => {
+                    leptos::logging::warn!("Failed to fetch trash stats: {err}");
+                }
+            }
+            set_trash_loading.set(false);
+        });
+    };
+
+    let on_empty_trash = move |_| {
+        set_trash_emptying.set(true);
+        set_safety_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::empty_trash().await {
+                Ok(stats_val) => {
+                    set_trash_stats.set(stats_val);
+                    set_safety_feedback_msg.set(Some((
+                        false,
+                        lang.get_untracked()
+                            .settings_trash_emptied_msg()
+                            .to_string(),
+                    )));
+                }
+                Err(e) => {
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_safety_feedback_msg.set(Some((true, translated)));
+                }
+            }
+            set_trash_emptying.set(false);
+        });
+    };
+
+    let on_save_safety_settings = move |_| {
+        let retention_parsed = trash_retention_days_input
+            .get_untracked()
+            .trim()
+            .parse::<u32>();
+        let max_size_parsed = trash_max_size_mb_input
+            .get_untracked()
+            .trim()
+            .parse::<u64>();
+        let max_delete_parsed = max_delete_threshold_input
+            .get_untracked()
+            .trim()
+            .parse::<u32>();
+
+        let (retention_days, max_size_mb, max_delete_threshold) =
+            match (retention_parsed, max_size_parsed, max_delete_parsed) {
+                (Ok(r), Ok(s), Ok(m)) if r <= 3650 && s <= 1_048_576 && m <= 1_000_000 => (r, s, m),
+                _ => {
+                    set_safety_feedback_msg.set(Some((
+                        true,
+                        lang.get_untracked()
+                            .settings_invalid_number_msg()
+                            .to_string(),
+                    )));
+                    return;
+                }
+            };
+
+        set_safety_saving.set(true);
+        set_safety_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::set_storage_safety_settings(
+                retention_days,
+                max_size_mb,
+                max_delete_threshold,
+            )
+            .await
+            {
+                Ok(_) => {
+                    set_safety_feedback_msg.set(Some((
+                        false,
+                        lang.get_untracked().settings_safety_saved_msg().to_string(),
+                    )));
+                    fetch_and_apply_status(
+                        is_paused,
+                        set_is_paused,
+                        set_is_setup_done,
+                        set_status,
+                        false,
+                    )
+                    .await;
+                    if let Ok(stats_val) = tauri_bridge::get_trash_stats().await {
+                        set_trash_stats.set(stats_val);
+                    }
+                }
+                Err(e) => {
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_safety_feedback_msg.set(Some((true, translated)));
+                }
+            }
+            set_safety_saving.set(false);
+        });
+    };
+
+    let on_save_network_settings = move |_| {
+        let up_parsed = upload_limit_input.get_untracked().trim().parse::<u64>();
+        let down_parsed = download_limit_input.get_untracked().trim().parse::<u64>();
+        let (upload_kbps, download_kbps) = match (up_parsed, down_parsed) {
+            (Ok(u), Ok(d)) if u <= 10_485_760 && d <= 10_485_760 => (u, d),
+            _ => {
+                set_network_feedback_msg.set(Some((
+                    true,
+                    lang.get_untracked()
+                        .settings_invalid_number_msg()
+                        .to_string(),
+                )));
+                return;
+            }
+        };
+        let metered_toggle = pause_on_metered.get_untracked();
+        set_network_saving.set(true);
+        set_network_feedback_msg.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::set_network_settings(upload_kbps, download_kbps, metered_toggle)
+                .await
+            {
+                Ok(_) => {
+                    set_network_feedback_msg.set(Some((
+                        false,
+                        lang.get_untracked()
+                            .settings_network_saved_msg()
+                            .to_string(),
+                    )));
+                }
+                Err(e) => {
+                    let translated = lang.get_untracked().translate_error(&e);
+                    set_network_feedback_msg.set(Some((true, translated)));
+                }
+            }
+            set_network_saving.set(false);
+        });
+    };
+
+    let on_check_updates = move |_| {
+        set_update_checking.set(true);
+        set_update_result.set(None);
+        leptos::spawn_local(async move {
+            let res = tauri_bridge::check_for_updates().await;
+            set_update_result.set(Some(res));
+            set_update_checking.set(false);
+        });
+    };
+
+    let on_open_external = move |url: String| {
+        leptos::spawn_local(async move {
+            if let Err(err) = tauri_bridge::open_external_url(url).await {
+                leptos::logging::warn!("Failed to open external URL: {err}");
             }
         });
     };
@@ -447,14 +1020,30 @@ pub fn App() -> impl IntoView {
     let on_setup_finished = move || {
         set_is_setup_done.set(true);
         leptos::spawn_local(async move {
-            let fresh_st = tauri_bridge::get_sync_state().await;
-            set_status.set(fresh_st);
+            fetch_and_apply_status(
+                is_paused,
+                set_is_paused,
+                set_is_setup_done,
+                set_status,
+                false,
+            )
+            .await;
+            if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
+                set_active_provider_id.set(prov_st.provider.clone());
+                set_active_provider_display.set(prov_st.provider_display_name.clone());
+                set_active_remote_name.set(prov_st.remote_name.clone());
+                set_active_root_prefix.set(prov_st.root_prefix.clone());
+                provider_form.apply_status(&prov_st);
+            }
+
             if let Ok(creds) = tauri_bridge::get_drive_api_credentials().await {
-                set_custom_client_id.set(creds.client_id);
-                set_custom_client_secret.set(creds.client_secret);
+                provider_form.client_id.set(creds.client_id);
+                provider_form.client_secret.set(creds.client_secret);
             }
             let flds = tauri_bridge::get_sync_folders().await;
             set_sync_folders.set(flds);
+            let custom_flds = tauri_bridge::get_custom_sync_folders().await;
+            set_custom_folders.set(custom_flds);
         });
     };
 
@@ -463,7 +1052,7 @@ pub fn App() -> impl IntoView {
     let (unlock_error, set_unlock_error) = create_signal(Option::<String>::None);
 
     let on_unlock_vault = move || {
-        let pw = unlock_password.get();
+        let pw = unlock_password.get_untracked();
         if pw.is_empty() {
             return;
         }
@@ -475,8 +1064,14 @@ pub fn App() -> impl IntoView {
                     set_unlock_loading.set(false);
                     set_unlock_password.set(String::new());
                     set_status.update(|s| s.state = SyncState::Idle);
-                    let fresh_st = tauri_bridge::get_sync_state().await;
-                    set_status.set(fresh_st);
+                    fetch_and_apply_status(
+                        is_paused,
+                        set_is_paused,
+                        set_is_setup_done,
+                        set_status,
+                        false,
+                    )
+                    .await;
                 }
                 Err(err) => {
                     set_unlock_loading.set(false);
@@ -493,13 +1088,13 @@ pub fn App() -> impl IntoView {
     let (recovery_error, set_recovery_error) = create_signal(Option::<String>::None);
 
     let on_recover_vault = move || {
-        let rk = recovery_key_input.get();
-        let np = recovery_new_pw.get();
+        let rk = recovery_key_input.get_untracked();
+        let np = recovery_new_pw.get_untracked();
         if rk.is_empty() || np.is_empty() {
             return;
         }
         if np.len() < 8 {
-            set_recovery_error.set(Some(lang.get().wizard_pw_short().to_string()));
+            set_recovery_error.set(Some(lang.get_untracked().wizard_pw_short().to_string()));
             return;
         }
         set_recovery_loading.set(true);
@@ -512,8 +1107,14 @@ pub fn App() -> impl IntoView {
                     set_recovery_new_pw.set(String::new());
                     set_recovery_mode.set(false);
                     set_status.update(|s| s.state = SyncState::Idle);
-                    let fresh_st = tauri_bridge::get_sync_state().await;
-                    set_status.set(fresh_st);
+                    fetch_and_apply_status(
+                        is_paused,
+                        set_is_paused,
+                        set_is_setup_done,
+                        set_status,
+                        false,
+                    )
+                    .await;
                 }
                 Err(err) => {
                     set_recovery_loading.set(false);
@@ -526,9 +1127,17 @@ pub fn App() -> impl IntoView {
     let on_lock_vault = move |_| {
         set_status.update(|s| s.state = SyncState::Locked);
         leptos::spawn_local(async move {
-            let _ = tauri_bridge::lock_vault().await;
-            let fresh = tauri_bridge::get_sync_state().await;
-            set_status.set(fresh);
+            if let Err(err) = tauri_bridge::lock_vault().await {
+                leptos::logging::warn!("Failed to lock vault: {err}");
+            }
+            fetch_and_apply_status(
+                is_paused,
+                set_is_paused,
+                set_is_setup_done,
+                set_status,
+                false,
+            )
+            .await;
         });
     };
 
@@ -536,21 +1145,28 @@ pub fn App() -> impl IntoView {
     let (change_new_pw, set_change_new_pw) = create_signal(String::new());
     let (change_confirm_pw, set_change_confirm_pw) = create_signal(String::new());
     let (change_pw_saving, set_change_pw_saving) = create_signal(false);
-    let (change_pw_feedback_msg, set_change_pw_feedback_msg) = create_signal(Option::<(bool, String)>::None);
+    let (change_pw_feedback_msg, set_change_pw_feedback_msg) =
+        create_signal(Option::<(bool, String)>::None);
 
     let on_change_passphrase = move || {
-        let cur_pw = change_current_pw.get();
-        let new_pw = change_new_pw.get();
-        let confirm_pw = change_confirm_pw.get();
+        let cur_pw = change_current_pw.get_untracked();
+        let new_pw = change_new_pw.get_untracked();
+        let confirm_pw = change_confirm_pw.get_untracked();
         if cur_pw.is_empty() || new_pw.is_empty() || confirm_pw.is_empty() {
             return;
         }
         if new_pw.len() < 8 {
-            set_change_pw_feedback_msg.set(Some((true, lang.get().wizard_pw_short().to_string())));
+            set_change_pw_feedback_msg.set(Some((
+                true,
+                lang.get_untracked().wizard_pw_short().to_string(),
+            )));
             return;
         }
         if new_pw != confirm_pw {
-            set_change_pw_feedback_msg.set(Some((true, lang.get().wizard_pw_mismatch().to_string())));
+            set_change_pw_feedback_msg.set(Some((
+                true,
+                lang.get_untracked().wizard_pw_mismatch().to_string(),
+            )));
             return;
         }
         set_change_pw_saving.set(true);
@@ -562,11 +1178,14 @@ pub fn App() -> impl IntoView {
                     set_change_current_pw.set(String::new());
                     set_change_new_pw.set(String::new());
                     set_change_confirm_pw.set(String::new());
-                    set_change_pw_feedback_msg.set(Some((false, lang.get().settings_pw_changed_msg().to_string())));
+                    set_change_pw_feedback_msg.set(Some((
+                        false,
+                        lang.get_untracked().settings_pw_changed_msg().to_string(),
+                    )));
                 }
                 Err(e) => {
                     set_change_pw_saving.set(false);
-                    let translated = lang.get().translate_error(&e);
+                    let translated = lang.get_untracked().translate_error(&e);
                     set_change_pw_feedback_msg.set(Some((true, translated)));
                 }
             }
@@ -580,7 +1199,10 @@ pub fn App() -> impl IntoView {
 
     let toggle_custom_theme = move |enabled: bool| {
         set_custom_theme_enabled.set(enabled);
-        set_storage_item("aksync_custom_theme_enabled", if enabled { "true" } else { "false" });
+        set_storage_item(
+            "aksync_custom_theme_enabled",
+            if enabled { "true" } else { "false" },
+        );
         if enabled && get_storage_item("aksync_custom_window_bg").is_none() {
             let info = sys_theme_info.get_untracked();
             set_custom_window_bg.set(info.window_bg.clone());
@@ -672,7 +1294,7 @@ pub fn App() -> impl IntoView {
                 )
             }
         >
-            // Durum A: SetupRequired / İlk Kurulum (Tam pencere ortalanmış kurulum görünümü)
+            // State A: SetupRequired / First-Time Setup (centered full-window setup view)
             <div
                 class="centered-view-wrapper"
                 style=move || if is_initialized.get() && !is_setup_done.get() {
@@ -693,7 +1315,7 @@ pub fn App() -> impl IntoView {
                 />
             </div>
 
-            // Durum B: SyncState::Locked / Kasa Kilitli (Tam pencere ortalanmış kasa kilidi açma)
+            // State B: SyncState::Locked / Vault Locked (centered full-window unlock view)
             <div
                 class="centered-view-wrapper"
                 style=move || if is_initialized.get() && is_setup_done.get() && matches!(status.get().state, SyncState::Locked) {
@@ -763,6 +1385,9 @@ pub fn App() -> impl IntoView {
                                     } else {
                                         view! {
                                             <>
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                    <path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/>
+                                                </svg>
                                                 <span>{lang.get().recover_vault_btn()}</span>
                                             </>
                                         }.into_view()
@@ -825,6 +1450,9 @@ pub fn App() -> impl IntoView {
                                     } else {
                                         view! {
                                             <>
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                    <rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>
+                                                </svg>
                                                 <span>{lang.get().unlock_btn()}</span>
                                             </>
                                         }.into_view()
@@ -849,7 +1477,7 @@ pub fn App() -> impl IntoView {
                 </div>
             </div>
 
-            // Durum C: Kasa Açık (Edge-to-Edge Split-View Düzeni)
+            // State C: Vault Unlocked (Edge-to-Edge Split-View layout)
             <div
                 class="desktop-split-layout"
                 style=move || if is_initialized.get() && is_setup_done.get() && !matches!(status.get().state, SyncState::Locked | SyncState::SetupRequired) {
@@ -858,7 +1486,7 @@ pub fn App() -> impl IntoView {
                     "display: none;"
                 }
             >
-                // Sol Kenar Çubuğu (.sidebar)
+                // Left Sidebar (.sidebar)
                 <aside class="sidebar">
                     <div class="sidebar-nav">
                         <button
@@ -871,6 +1499,20 @@ pub fn App() -> impl IntoView {
                                 </svg>
                             </span>
                             <span>{move || lang.get().nav_sync_folders()}</span>
+                        </button>
+                        <button
+                            class=move || if active_tab.get() == ActiveTab::Activity { "nav-item active" } else { "nav-item" }
+                            on:click=move |_| {
+                                set_active_tab.set(ActiveTab::Activity);
+                                refresh_activity_on_demand();
+                            }
+                        >
+                            <span class="nav-icon">
+                                <svg width="17" height="17" style="width: 1.15rem; height: 1.15rem;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                                </svg>
+                            </span>
+                            <span>{move || lang.get().nav_activity()}</span>
                         </button>
                         <button
                             class=move || if active_tab.get() == ActiveTab::VaultSecurity { "nav-item active" } else { "nav-item" }
@@ -887,10 +1529,31 @@ pub fn App() -> impl IntoView {
                             class=move || if active_tab.get() == ActiveTab::AppSettings { "nav-item active" } else { "nav-item" }
                             on:click=move |_| {
                                 set_active_tab.set(ActiveTab::AppSettings);
+                                refresh_trash_stats_on_demand();
                                 leptos::spawn_local(async move {
+                                    if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
+                                        set_active_provider_id.set(prov_st.provider.clone());
+                                        set_active_provider_display.set(prov_st.provider_display_name.clone());
+                                        set_active_remote_name.set(prov_st.remote_name.clone());
+                                        set_active_root_prefix.set(prov_st.root_prefix.clone());
+                                        if !provider_saving.get_untracked() {
+                                            provider_form.apply_status(&prov_st);
+                                        }
+                                    }
                                     if let Ok(creds) = tauri_bridge::get_drive_api_credentials().await {
-                                        set_custom_client_id.set(creds.client_id);
-                                        set_custom_client_secret.set(creds.client_secret);
+                                        provider_form.client_id.set(creds.client_id);
+                                        provider_form.client_secret.set(creds.client_secret);
+                                    }
+                                    if let Ok(safety) = tauri_bridge::get_storage_safety_settings().await {
+                                        set_trash_retention_days_input.set(safety.trash_retention_days.to_string());
+                                        set_trash_max_size_mb_input.set(safety.trash_max_size_mb.to_string());
+                                        set_max_delete_threshold_input.set(safety.max_delete_threshold.to_string());
+                                    }
+                                    if let Ok(net) = tauri_bridge::get_network_settings().await {
+                                        set_upload_limit_input.set(net.upload_limit_kbps.to_string());
+                                        set_download_limit_input.set(net.download_limit_kbps.to_string());
+                                        set_pause_on_metered.set(net.pause_on_metered);
+                                        set_is_currently_metered.set(net.is_currently_metered);
                                     }
                                 });
                             }
@@ -905,11 +1568,20 @@ pub fn App() -> impl IntoView {
                         </button>
                     </div>
 
-                    // Sol Alt Depolama ve Kilit Kutusu (.sidebar-footer)
+                    // Bottom-left storage quota and lock box (.sidebar-footer)
                     <div class="sidebar-footer">
                         {move || {
-                            let is_loading = matches!(status.get().state, SyncState::Connecting) || stats.get().storage_total == 0;
-                            if is_loading {
+                            let s = stats.get();
+                            let is_connecting = matches!(status.get().state, SyncState::Connecting);
+                            let quota_unavailable = !is_connecting && s.storage_total == 0 && active_provider_id.get() == "s3";
+                            if quota_unavailable {
+                                view! {
+                                    <div class="storage-status-row">
+                                        <span>{lang.get().storage_short_label()}: "—"</span>
+                                        <span class="storage-pct-badge">{active_provider_display.get()}</span>
+                                    </div>
+                                }.into_view()
+                            } else if is_connecting || s.storage_total == 0 {
                                 view! {
                                     <div class="storage-status-row">
                                         <span>{lang.get().storage_short_label()}: "..."</span>
@@ -917,7 +1589,6 @@ pub fn App() -> impl IntoView {
                                     </div>
                                 }.into_view()
                             } else {
-                                let s = stats.get();
                                 let used_str = format_bytes(s.storage_used);
                                 let total_str = format_bytes(s.storage_total);
                                 let pct = (s.storage_used as f64 / s.storage_total as f64) * 100.0;
@@ -931,11 +1602,14 @@ pub fn App() -> impl IntoView {
                         }}
                         <div class="progress-bar-container">
                             {move || {
-                                let is_loading = matches!(status.get().state, SyncState::Connecting) || stats.get().storage_total == 0;
-                                if is_loading {
+                                let s = stats.get();
+                                let is_connecting = matches!(status.get().state, SyncState::Connecting);
+                                let quota_unavailable = !is_connecting && s.storage_total == 0 && active_provider_id.get() == "s3";
+                                if quota_unavailable {
+                                    view! { <div class="progress-bar" style="width: 0%;"></div> }.into_view()
+                                } else if is_connecting || s.storage_total == 0 {
                                     view! { <div class="progress-bar skeleton" style="width: 100%;"></div> }.into_view()
                                 } else {
-                                    let s = stats.get();
                                     let pct = (s.storage_used as f64 / s.storage_total as f64) * 100.0;
                                     view! {
                                         <div
@@ -959,11 +1633,11 @@ pub fn App() -> impl IntoView {
                     </div>
                 </aside>
 
-                // Sağ İçerik Bölmesi (.content-pane)
+                // Right Content Pane (.content-pane)
                 <main class="content-pane">
-                    // Sekme 1: Eşitleme ve Klasörler
+                    // Tab 1: Sync & Folders
                     <div style=move || if active_tab.get() == ActiveTab::SyncFolders { "display: flex; flex-direction: column; gap: 1.1rem;" } else { "display: none;" }>
-                        // Üst Durum ve Aksiyon Şeridi (.status-toolbar)
+                        // Top Status & Action Toolbar (.status-toolbar)
                         <div class="status-toolbar">
                             <div class="status-left">
                                 {move || {
@@ -991,7 +1665,7 @@ pub fn App() -> impl IntoView {
                                             SyncState::Syncing => lang.get().state_syncing().to_string(),
                                             SyncState::Paused => lang.get().state_paused().to_string(),
                                             SyncState::Offline => lang.get().state_offline().to_string(),
-                                            SyncState::Error(err) => err,
+                                            SyncState::Error(err) => lang.get().translate_error(&err),
                                         }
                                     }}
                                 </span>
@@ -1045,7 +1719,7 @@ pub fn App() -> impl IntoView {
                             </div>
                         </div>
 
-                        // Eşitlenen Ev Klasörleri Bölümü
+                        // Synced Home Folders section
                         <div class="content-section">
                             <div class="section-header-block">
                                 <h3 class="section-title">{move || lang.get().synced_home_folders_title()}</h3>
@@ -1114,9 +1788,377 @@ pub fn App() -> impl IntoView {
                                 <span>{move || lang.get().sync_hidden_checkbox_label()}</span>
                             </label>
                         </div>
+
+                        // Custom Synced Folders section
+                        <div class="content-section">
+                            <div class="section-header-block">
+                                <h3 class="section-title">{move || lang.get().custom_folders_title()}</h3>
+                                <p class="section-subtitle">{move || lang.get().custom_folders_subtitle()}</p>
+                            </div>
+
+                            <div class="inset-list-box">
+                                {move || {
+                                    let list = custom_folders.get();
+                                    if list.is_empty() {
+                                        view! {
+                                            <div style="padding: 1rem; text-align: center; color: var(--text-muted); font-size: 0.8rem;">
+                                                {lang.get().custom_folders_empty()}
+                                            </div>
+                                        }.into_view()
+                                    } else {
+                                        view! {
+                                            <For
+                                                each=move || custom_folders.get()
+                                                key=|folder| (folder.alias.clone(), folder.enabled)
+                                                children=move |folder| {
+                                                    let alias_toggle = folder.alias.clone();
+                                                    let alias_check = folder.alias.clone();
+                                                    let alias_remove = folder.alias.clone();
+                                                    let alias_display = folder.alias.clone();
+                                                    let alias_badge = folder.alias.clone();
+                                                    let local_path = folder.local_path.clone();
+                                                    let is_enabled = folder.enabled;
+
+                                                    view! {
+                                                        <div
+                                                            class="folder-row"
+                                                            on:click=move |_| on_toggle_custom_folder(alias_toggle.clone(), !is_enabled)
+                                                        >
+                                                            <div class="folder-meta-left">
+                                                                <span class="folder-icon-wrap">
+                                                                    {render_folder_icon("folder")}
+                                                                </span>
+                                                                <div class="folder-name-col">
+                                                                    <div style="display: flex; align-items: center; gap: 0.45rem; min-width: 0;">
+                                                                        <span class="folder-name">{alias_display}</span>
+                                                                        <span class="system-badge" style="font-family: ui-monospace, monospace; font-size: 0.72rem; color: var(--text-secondary);">
+                                                                            {format!("custom/{}", alias_badge)}
+                                                                        </span>
+                                                                    </div>
+                                                                    <span class="folder-path">{local_path}</span>
+                                                                </div>
+                                                            </div>
+                                                            <div style="display: flex; align-items: center; gap: 0.65rem; flex-shrink: 0;">
+                                                                <input
+                                                                    type="checkbox"
+                                                                    class="native-checkbox"
+                                                                    prop:checked=is_enabled
+                                                                    on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                                                    on:change=move |_| on_toggle_custom_folder(alias_check.clone(), !is_enabled)
+                                                                />
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn"
+                                                                    style="padding: 0.28rem 0.45rem;"
+                                                                    title=move || lang.get().custom_folders_remove_tooltip()
+                                                                    on:click=move |ev: web_sys::MouseEvent| {
+                                                                        ev.stop_propagation();
+                                                                        on_remove_custom_folder(alias_remove.clone());
+                                                                    }
+                                                                >
+                                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                                        <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+                                                                    </svg>
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    }
+                                                }
+                                            />
+                                        }.into_view()
+                                    }
+                                }}
+                            </div>
+
+                            <div class="pref-box" style="padding: 0.75rem 0.85rem; gap: 0.55rem;">
+                                <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        disabled=move || custom_picking.get() || custom_adding.get()
+                                        on:click=on_browse_custom_folder
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
+                                        </svg>
+                                        <span>{move || lang.get().custom_folders_browse_btn()}</span>
+                                    </button>
+                                    <input
+                                        type="text"
+                                        class="pref-input"
+                                        style="flex: 2; min-width: 12rem;"
+                                        placeholder=move || lang.get().custom_folders_path_placeholder()
+                                        prop:value=custom_path_input
+                                        on:input=move |ev| set_custom_path_input.set(event_target_value(&ev))
+                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                            if ev.key() == "Enter" {
+                                                on_add_custom_folder();
+                                            }
+                                        }
+                                    />
+                                    <input
+                                        type="text"
+                                        class="pref-input"
+                                        style="flex: 1; min-width: 9rem;"
+                                        placeholder=move || lang.get().custom_folders_alias_placeholder()
+                                        prop:value=custom_alias_input
+                                        on:input=move |ev| set_custom_alias_input.set(event_target_value(&ev))
+                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                            if ev.key() == "Enter" {
+                                                on_add_custom_folder();
+                                            }
+                                        }
+                                    />
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        disabled=move || custom_adding.get() || custom_path_input.get().trim().is_empty()
+                                        on:click=move |_| on_add_custom_folder()
+                                    >
+                                        {move || if custom_adding.get() {
+                                            view! { <span class="spinner"></span> <span>{lang.get().custom_folders_adding_btn()}</span> }.into_view()
+                                        } else {
+                                            view! {
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                    <path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
+                                                </svg>
+                                                <span>{lang.get().custom_folders_add_btn()}</span>
+                                            }.into_view()
+                                        }}
+                                    </button>
+                                </div>
+
+                                {move || custom_feedback_msg.get().map(|(is_err, msg)| {
+                                    let msg_class = if is_err { "wizard-status-msg wizard-msg-error" } else { "wizard-status-msg wizard-msg-success" };
+                                    view! {
+                                        <div class=msg_class style="margin-top: 0.25rem;">
+                                            {msg}
+                                        </div>
+                                    }
+                                })}
+                            </div>
+                        </div>
                     </div>
 
-                    // Sekme 2: Kasa Güvenliği
+                    // Tab 2: Sync Activity
+                    <div style=move || if active_tab.get() == ActiveTab::Activity { "display: flex; flex-direction: column; gap: 1.1rem;" } else { "display: none;" }>
+                        <div class="content-section">
+                            <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+                                <div class="section-header-block">
+                                    <h3 class="section-title">{move || lang.get().activity_title()}</h3>
+                                    <p class="section-subtitle">{move || lang.get().activity_subtitle()}</p>
+                                </div>
+                                <div style="display: flex; align-items: center; gap: 0.45rem; flex-shrink: 0;">
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        disabled=move || activity_loading.get() || activity_clearing.get()
+                                        on:click=move |_| refresh_activity_on_demand()
+                                    >
+                                        <svg class=move || if activity_loading.get() { "spin-anim" } else { "" } width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/>
+                                        </svg>
+                                        <span>{move || lang.get().activity_refresh_btn()}</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        disabled=move || activity_loading.get() || activity_clearing.get() || activity_entries.get().is_empty()
+                                        on:click=on_clear_activity
+                                    >
+                                        {move || if activity_clearing.get() {
+                                            view! { <span class="spinner"></span> <span>{lang.get().activity_clearing_btn()}</span> }.into_view()
+                                        } else {
+                                            view! {
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                    <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
+                                                </svg>
+                                                <span>{lang.get().activity_clear_btn()}</span>
+                                            }.into_view()
+                                        }}
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+                                <div class="segmented-control">
+                                    <button
+                                        type="button"
+                                        class=move || if activity_filter.get() == ActivityFilter::All { "segmented-btn active" } else { "segmented-btn" }
+                                        on:click=move |_| set_activity_filter.set(ActivityFilter::All)
+                                    >
+                                        {move || lang.get().activity_filter_all()}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if activity_filter.get() == ActivityFilter::Transfers { "segmented-btn active" } else { "segmented-btn" }
+                                        on:click=move |_| set_activity_filter.set(ActivityFilter::Transfers)
+                                    >
+                                        {move || lang.get().activity_filter_transfers()}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if activity_filter.get() == ActivityFilter::Conflicts { "segmented-btn active" } else { "segmented-btn" }
+                                        on:click=move |_| set_activity_filter.set(ActivityFilter::Conflicts)
+                                    >
+                                        {move || lang.get().activity_filter_conflicts()}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if activity_filter.get() == ActivityFilter::TrashDeleted { "segmented-btn active" } else { "segmented-btn" }
+                                        on:click=move |_| set_activity_filter.set(ActivityFilter::TrashDeleted)
+                                    >
+                                        {move || lang.get().activity_filter_trash()}
+                                    </button>
+                                </div>
+                            </div>
+
+                            {move || activity_feedback_msg.get().map(|(is_err, msg)| {
+                                let msg_class = if is_err { "wizard-status-msg wizard-msg-error" } else { "wizard-status-msg wizard-msg-success" };
+                                view! {
+                                    <div class=msg_class style="margin-top: 0;">
+                                        {msg}
+                                    </div>
+                                }
+                            })}
+
+                            <div class="inset-list-box">
+                                {move || {
+                                    let all_entries = activity_entries.get();
+                                    let filter = activity_filter.get();
+                                    let filtered: Vec<SyncActivityEntry> = all_entries
+                                        .iter()
+                                        .filter(|entry| match filter {
+                                            ActivityFilter::All => true,
+                                            ActivityFilter::Transfers => matches!(
+                                                entry.kind,
+                                                SyncActivityKind::Uploaded | SyncActivityKind::Downloaded
+                                            ),
+                                            ActivityFilter::Conflicts => matches!(
+                                                entry.kind,
+                                                SyncActivityKind::Conflict | SyncActivityKind::Blocked
+                                            ),
+                                            ActivityFilter::TrashDeleted => matches!(
+                                                entry.kind,
+                                                SyncActivityKind::Trashed | SyncActivityKind::DeletedLocal
+                                            ),
+                                        })
+                                        .cloned()
+                                        .collect();
+
+                                    if activity_loading.get() && all_entries.is_empty() {
+                                        view! {
+                                            <div style="padding: 1.25rem; text-align: center; color: var(--text-muted); font-size: 0.84rem; display: flex; align-items: center; justify-content: center; gap: 0.5rem;">
+                                                <span class="spinner"></span>
+                                                <span>"..."</span>
+                                            </div>
+                                        }.into_view()
+                                    } else if all_entries.is_empty() {
+                                        view! {
+                                            <div style="padding: 1.5rem 1rem; text-align: center; color: var(--text-muted); font-size: 0.84rem;">
+                                                {lang.get().activity_empty()}
+                                            </div>
+                                        }.into_view()
+                                    } else if filtered.is_empty() {
+                                        view! {
+                                            <div style="padding: 1.5rem 1rem; text-align: center; color: var(--text-muted); font-size: 0.84rem;">
+                                                {lang.get().activity_empty_filtered()}
+                                            </div>
+                                        }.into_view()
+                                    } else {
+                                        view! {
+                                            <For
+                                                each=move || filtered.clone()
+                                                key=|entry| (
+                                                    entry.timestamp_secs,
+                                                    entry.folder.clone(),
+                                                    entry.rel_path.clone(),
+                                                    format!("{:?}", entry.kind),
+                                                    entry.size_bytes,
+                                                    entry.detail.clone().unwrap_or_default(),
+                                                )
+                                                children=move |entry| {
+                                                    let kind = entry.kind;
+                                                    let display_path = format!("{}/{}", entry.folder, entry.rel_path);
+                                                    let is_custom = entry.scope == "custom";
+                                                    let size_str = if entry.size_bytes > 0 {
+                                                        format_bytes(entry.size_bytes)
+                                                    } else {
+                                                        "—".to_string()
+                                                    };
+                                                    let ts_str = format_activity_timestamp(entry.timestamp_secs);
+                                                    let detail_opt = entry.detail.clone();
+                                                    let badge_color = match kind {
+                                                        SyncActivityKind::Uploaded => "var(--accent-color)",
+                                                        SyncActivityKind::Downloaded => "var(--color-success)",
+                                                        SyncActivityKind::Conflict | SyncActivityKind::Blocked => "var(--color-warning)",
+                                                        SyncActivityKind::Trashed | SyncActivityKind::DeletedLocal => "var(--color-error)",
+                                                    };
+
+                                                    view! {
+                                                        <div class="folder-row" style="cursor: default; gap: 0.75rem;">
+                                                            <div class="folder-meta-left">
+                                                                <span class="folder-icon-wrap">
+                                                                    {render_activity_icon(kind)}
+                                                                </span>
+                                                                <div class="folder-name-col">
+                                                                    <div style="display: flex; align-items: center; gap: 0.45rem; min-width: 0;">
+                                                                        <span class="folder-name selectable-text" style="font-size: 0.88rem;">{display_path}</span>
+                                                                        {if is_custom {
+                                                                            view! {
+                                                                                <span class="system-badge" style="font-size: 0.68rem; color: var(--text-secondary);">
+                                                                                    {move || lang.get().activity_scope_custom()}
+                                                                                </span>
+                                                                            }.into_view()
+                                                                        } else {
+                                                                            ().into_view()
+                                                                        }}
+                                                                    </div>
+                                                                    {detail_opt.map(|d| {
+                                                                        let text = if kind == SyncActivityKind::Conflict {
+                                                                            lang.get().activity_conflict_detail(&d)
+                                                                        } else {
+                                                                            d
+                                                                        };
+                                                                        view! {
+                                                                            <span class="folder-path selectable-text">{text}</span>
+                                                                        }
+                                                                    })}
+                                                                </div>
+                                                            </div>
+                                                            <div style="display: flex; align-items: center; gap: 0.6rem; flex-shrink: 0;">
+                                                                <span
+                                                                    class="system-badge"
+                                                                    style=format!("color: {badge_color}; border-color: {badge_color};")
+                                                                >
+                                                                    {move || match kind {
+                                                                        SyncActivityKind::Uploaded => lang.get().activity_badge_uploaded(),
+                                                                        SyncActivityKind::Downloaded => lang.get().activity_badge_downloaded(),
+                                                                        SyncActivityKind::Trashed => lang.get().activity_badge_trashed(),
+                                                                        SyncActivityKind::DeletedLocal => lang.get().activity_badge_deleted_local(),
+                                                                        SyncActivityKind::Conflict => lang.get().activity_badge_conflict(),
+                                                                        SyncActivityKind::Blocked => lang.get().activity_badge_blocked(),
+                                                                    }}
+                                                                </span>
+                                                                <span style="font-family: ui-monospace, monospace; font-size: 0.76rem; color: var(--text-secondary); min-width: 4.2rem; text-align: right;">
+                                                                    {size_str}
+                                                                </span>
+                                                                <span style="font-family: ui-monospace, monospace; font-size: 0.74rem; color: var(--text-muted); white-space: nowrap;">
+                                                                    {ts_str}
+                                                                </span>
+                                                            </div>
+                                                        </div>
+                                                    }
+                                                }
+                                            />
+                                        }.into_view()
+                                    }
+                                }}
+                            </div>
+                        </div>
+                    </div>
+
+                    // Tab 3: Vault Security
                     <div style=move || if active_tab.get() == ActiveTab::VaultSecurity { "display: flex; flex-direction: column; gap: 1.1rem;" } else { "display: none;" }>
                         <div class="content-section">
                             <div class="section-header-block">
@@ -1196,21 +2238,21 @@ pub fn App() -> impl IntoView {
                         </div>
                     </div>
 
-                    // Sekme 3: Uygulama Ayarları
+                    // Tab 3: Application Settings
                     <div style=move || if active_tab.get() == ActiveTab::AppSettings { "display: flex; flex-direction: column; gap: 1.1rem;" } else { "display: none;" }>
-                        // Görünüm ve Dil
+                        // Appearance & Language
                         <div class="content-section">
                             <div class="section-header-block">
                                 <h3 class="section-title">{move || lang.get().settings_appearance_section()}</h3>
-                                <p class="section-subtitle">"Arayüz dili, masaüstü ortamı teması ve renk tercihleri"</p>
+                                <p class="section-subtitle">{move || lang.get().settings_appearance_desc()}</p>
                             </div>
 
                             <div class="pref-box">
-                                // Dil Seçimi
+                                // Language Selection
                                 <div class="pref-row">
                                     <div class="pref-row-meta">
                                         <span class="pref-row-label">{move || lang.get().settings_language()}</span>
-                                        <span class="pref-row-desc">"Uygulama arayüz dili (Türkçe / English)"</span>
+                                        <span class="pref-row-desc">{move || lang.get().settings_language_desc()}</span>
                                     </div>
                                     <div class="segmented-control">
                                         <button
@@ -1230,11 +2272,11 @@ pub fn App() -> impl IntoView {
                                     </div>
                                 </div>
 
-                                // Tema Modu
+                                // Theme Mode
                                 <div class="pref-row">
                                     <div class="pref-row-meta">
                                         <span class="pref-row-label">{move || lang.get().settings_theme_mode()}</span>
-                                        <span class="pref-row-desc">"Sistem temasıyla senkronize veya zorunlu açık/koyu mod"</span>
+                                        <span class="pref-row-desc">{move || lang.get().settings_theme_mode_desc()}</span>
                                     </div>
                                     <div class="segmented-control">
                                         <button
@@ -1261,7 +2303,7 @@ pub fn App() -> impl IntoView {
                                     </div>
                                 </div>
 
-                                // Arayüz Ölçeği (UI Scale)
+                                // UI Scale
                                 <div class="pref-row">
                                     <div class="pref-row-meta">
                                         <span class="pref-row-label">{move || lang.get().settings_ui_scale()}</span>
@@ -1306,7 +2348,7 @@ pub fn App() -> impl IntoView {
                                     </div>
                                 </div>
 
-                                // Özel Renkler Onay Kutusu
+                                // Custom Colors Checkbox
                                 <div class="pref-row">
                                     <div class="pref-row-meta">
                                         <span class="pref-row-label">{move || lang.get().settings_custom_enable()}</span>
@@ -1457,70 +2499,439 @@ pub fn App() -> impl IntoView {
                             </div>
                         </div>
 
-                        // Özel Google Drive API
+                        // Trash & Deletion Protection
                         <div class="content-section">
                             <div class="section-header-block">
-                                <h3 class="section-title">{move || lang.get().settings_custom_api_title()}</h3>
-                                <p class="section-subtitle">{move || lang.get().settings_custom_api_desc()}</p>
+                                <h3 class="section-title">{move || lang.get().settings_trash_protection_section()}</h3>
+                                <p class="section-subtitle">{move || lang.get().settings_trash_protection_desc()}</p>
                             </div>
 
                             <div class="pref-box">
-                                <div class="pref-form">
-                                    <div class="pref-input-row">
-                                        <label class="pref-input-label">{move || lang.get().settings_client_id_label()}</label>
-                                        <input
-                                            type="text"
-                                            class="pref-input"
-                                            placeholder="xxxx.apps.googleusercontent.com"
-                                            prop:value=custom_client_id
-                                            on:input=move |ev| set_custom_client_id.set(event_target_value(&ev))
-                                        />
+                                <div class="pref-row">
+                                    <div class="pref-row-meta">
+                                        <span class="pref-row-label">{move || lang.get().settings_trash_retention_label()}</span>
+                                        <span class="pref-row-desc">{move || lang.get().settings_trash_retention_desc()}</span>
                                     </div>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="3650"
+                                        class="pref-input"
+                                        style="max-width: 110px; text-align: right;"
+                                        prop:value=trash_retention_days_input
+                                        on:input=move |ev| set_trash_retention_days_input.set(event_target_value(&ev))
+                                    />
+                                </div>
 
-                                    <div class="pref-input-row">
-                                        <label class="pref-input-label">{move || lang.get().settings_client_secret_label()}</label>
-                                        <input
-                                            type="password"
-                                            class="pref-input"
-                                            placeholder="GOCSPX-xxxxxxxxxxxxxxxx"
-                                            prop:value=custom_client_secret
-                                            on:input=move |ev| set_custom_client_secret.set(event_target_value(&ev))
-                                        />
+                                <div class="pref-row">
+                                    <div class="pref-row-meta">
+                                        <span class="pref-row-label">{move || lang.get().settings_trash_max_size_label()}</span>
+                                        <span class="pref-row-desc">{move || lang.get().settings_trash_max_size_desc()}</span>
                                     </div>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="1048576"
+                                        class="pref-input"
+                                        style="max-width: 110px; text-align: right;"
+                                        prop:value=trash_max_size_mb_input
+                                        on:input=move |ev| set_trash_max_size_mb_input.set(event_target_value(&ev))
+                                    />
+                                </div>
 
-                                    <p style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.4; margin-top: 0.25rem;">
-                                        {move || lang.get().settings_api_reauth_hint()}
-                                    </p>
+                                <div class="pref-row">
+                                    <div class="pref-row-meta">
+                                        <span class="pref-row-label">{move || lang.get().settings_max_delete_label()}</span>
+                                        <span class="pref-row-desc">{move || lang.get().settings_max_delete_desc()}</span>
+                                    </div>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="1000000"
+                                        class="pref-input"
+                                        style="max-width: 110px; text-align: right;"
+                                        prop:value=max_delete_threshold_input
+                                        on:input=move |ev| set_max_delete_threshold_input.set(event_target_value(&ev))
+                                    />
+                                </div>
 
-                                    <div style="display: flex; align-items: center; justify-content: flex-end; margin-top: 0.45rem;">
+                                <div class="pref-row">
+                                    <div class="pref-row-meta">
+                                        <span class="pref-row-label">{move || lang.get().settings_trash_usage_label()}</span>
+                                        <span class="pref-row-desc">
+                                            {move || {
+                                                if trash_loading.get() {
+                                                    "...".to_string()
+                                                } else {
+                                                    let st = trash_stats.get();
+                                                    let size_str = format_bytes(st.total_bytes);
+                                                    lang.get().settings_trash_usage_summary(st.file_count, &size_str)
+                                                }
+                                            }}
+                                        </span>
+                                    </div>
+                                    <div style="display: flex; align-items: center; gap: 0.45rem;">
                                         <button
-                                            class="btn btn-primary"
-                                            style="display: flex; align-items: center; gap: 0.45rem;"
-                                            disabled=move || api_authorizing.get()
-                                            on:click=on_auth_with_api_credentials
+                                            type="button"
+                                            class="btn"
+                                            disabled=move || trash_loading.get() || trash_emptying.get()
+                                            on:click=move |_| refresh_trash_stats_on_demand()
                                         >
-                                            {move || if api_authorizing.get() {
-                                                view! { <span class="spinner"></span> <span>{lang.get().wizard_connecting()}</span> }.into_view()
+                                            <svg class=move || if trash_loading.get() { "spin-anim" } else { "" } width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/>
+                                            </svg>
+                                            <span>{move || lang.get().settings_trash_refresh_btn()}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="btn"
+                                            disabled=move || {
+                                                trash_loading.get()
+                                                    || trash_emptying.get()
+                                                    || trash_stats.get().file_count == 0
+                                                    || matches!(
+                                                        status.get().state,
+                                                        SyncState::Locked | SyncState::SetupRequired | SyncState::Offline
+                                                    )
+                                            }
+                                            on:click=on_empty_trash
+                                        >
+                                            {move || if trash_emptying.get() {
+                                                view! { <span class="spinner"></span> <span>{lang.get().settings_emptying_trash_btn()}</span> }.into_view()
                                             } else {
                                                 view! {
-                                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                                        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                        <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
                                                     </svg>
-                                                    <span>{lang.get().settings_api_save_and_auth_btn()}</span>
+                                                    <span>{lang.get().settings_empty_trash_btn()}</span>
                                                 }.into_view()
                                             }}
                                         </button>
                                     </div>
+                                </div>
 
-                                    {move || api_feedback_msg.get().map(|(is_err, msg)| {
+                                <div class="pref-row" style="justify-content: flex-end;">
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        disabled=move || safety_saving.get()
+                                        on:click=on_save_safety_settings
+                                    >
+                                        {move || if safety_saving.get() {
+                                            view! { <span class="spinner"></span> <span>{lang.get().settings_save_rules_btn()}</span> }.into_view()
+                                        } else {
+                                            view! {
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                    <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
+                                                </svg>
+                                                <span>{lang.get().settings_save_rules_btn()}</span>
+                                            }.into_view()
+                                        }}
+                                    </button>
+                                </div>
+
+                                {move || safety_feedback_msg.get().map(|(is_err, msg)| {
+                                    let msg_class = if is_err { "wizard-status-msg wizard-msg-error" } else { "wizard-status-msg wizard-msg-success" };
+                                    view! {
+                                        <div class=msg_class style="margin: 0.4rem 0.75rem 0.65rem 0.75rem;">
+                                            {msg}
+                                        </div>
+                                    }
+                                })}
+                            </div>
+                        </div>
+
+                        // Network & Bandwidth
+                        <div class="content-section">
+                            <div class="section-header-block">
+                                <h3 class="section-title">{move || lang.get().settings_network_section()}</h3>
+                                <p class="section-subtitle">{move || lang.get().settings_network_desc()}</p>
+                            </div>
+
+                            <div class="pref-box">
+                                <div class="pref-row">
+                                    <div class="pref-row-meta">
+                                        <span class="pref-row-label">{move || lang.get().settings_upload_limit_label()}</span>
+                                        <span class="pref-row-desc">{move || lang.get().settings_upload_limit_desc()}</span>
+                                    </div>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="10485760"
+                                        class="pref-input"
+                                        style="max-width: 120px; text-align: right;"
+                                        prop:value=upload_limit_input
+                                        on:input=move |ev| set_upload_limit_input.set(event_target_value(&ev))
+                                    />
+                                </div>
+
+                                <div class="pref-row">
+                                    <div class="pref-row-meta">
+                                        <span class="pref-row-label">{move || lang.get().settings_download_limit_label()}</span>
+                                        <span class="pref-row-desc">{move || lang.get().settings_download_limit_desc()}</span>
+                                    </div>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        max="10485760"
+                                        class="pref-input"
+                                        style="max-width: 120px; text-align: right;"
+                                        prop:value=download_limit_input
+                                        on:input=move |ev| set_download_limit_input.set(event_target_value(&ev))
+                                    />
+                                </div>
+
+                                <div class="pref-row">
+                                    <div class="pref-row-meta">
+                                        <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                                            <span class="pref-row-label">{move || lang.get().settings_pause_on_metered_label()}</span>
+                                            {move || if is_currently_metered.get() {
+                                                view! {
+                                                    <span class="system-badge" style="font-size: 0.72rem; color: var(--accent-color); border-color: var(--accent-color);">
+                                                        {lang.get().settings_metered_badge()}
+                                                    </span>
+                                                }.into_view()
+                                            } else {
+                                                ().into_view()
+                                            }}
+                                        </div>
+                                        <span class="pref-row-desc">{move || lang.get().settings_pause_on_metered_desc()}</span>
+                                    </div>
+                                    <input
+                                        type="checkbox"
+                                        class="native-checkbox"
+                                        prop:checked=move || pause_on_metered.get()
+                                        on:change=move |ev| set_pause_on_metered.set(event_target_checked(&ev))
+                                    />
+                                </div>
+
+                                <div class="pref-row" style="justify-content: flex-end;">
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        disabled=move || network_saving.get()
+                                        on:click=on_save_network_settings
+                                    >
+                                        {move || if network_saving.get() {
+                                            view! { <span class="spinner"></span> <span>{lang.get().settings_save_network_btn()}</span> }.into_view()
+                                        } else {
+                                            view! {
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                    <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
+                                                </svg>
+                                                <span>{lang.get().settings_save_network_btn()}</span>
+                                            }.into_view()
+                                        }}
+                                    </button>
+                                </div>
+
+                                {move || network_feedback_msg.get().map(|(is_err, msg)| {
+                                    let msg_class = if is_err { "wizard-status-msg wizard-msg-error" } else { "wizard-status-msg wizard-msg-success" };
+                                    view! {
+                                        <div class=msg_class style="margin: 0.4rem 0.75rem 0.65rem 0.75rem;">
+                                            {msg}
+                                        </div>
+                                    }
+                                })}
+                            </div>
+                        </div>
+
+                        // Cloud Storage Provider
+                        <div class="content-section">
+                            <div class="section-header-block">
+                                <h3 class="section-title">{move || lang.get().settings_cloud_provider_title()}</h3>
+                                <p class="section-subtitle">{move || lang.get().settings_cloud_provider_desc()}</p>
+                            </div>
+
+                            <div class="pref-box">
+                                <div class="pref-row">
+                                    <span class="pref-row-label">{move || lang.get().settings_active_provider_label()}</span>
+                                    <span class="system-badge" style="color: var(--color-success); border-color: var(--color-success);">
+                                        {move || active_provider_display.get()}
+                                    </span>
+                                </div>
+                                <div class="pref-row">
+                                    <span class="pref-row-label">{move || lang.get().settings_active_remote_label()}</span>
+                                    <span class="system-badge" style="font-family: ui-monospace, monospace;">
+                                        {move || {
+                                            let r = active_remote_name.get();
+                                            match active_root_prefix.get() {
+                                                Some(p) if !p.is_empty() => format!("{r}:{p}"),
+                                                _ => format!("{r}:"),
+                                            }
+                                        }}
+                                    </span>
+                                </div>
+
+                                <div class="pref-form" style="border-top: 1px solid var(--separator);">
+                                    <ProviderConfigFields
+                                        lang=lang
+                                        form=provider_form
+                                        is_busy=provider_saving
+                                        is_settings=true
+                                    />
+
+                                    <div class="wizard-status-msg" style="background: rgba(229, 165, 10, 0.14); color: var(--color-warning); border: 1px solid rgba(229, 165, 10, 0.35); margin-top: 0;">
+                                        {move || lang.get().settings_switch_provider_warning()}
+                                    </div>
+
+                                    <div style="display: flex; align-items: center; justify-content: flex-end; margin-top: 0.25rem;">
+                                        <button
+                                            class="btn btn-primary"
+                                            style="display: flex; align-items: center; gap: 0.45rem;"
+                                            disabled=move || provider_saving.get()
+                                            on:click=on_save_cloud_provider
+                                        >
+                                            {move || {
+                                                let prov = provider_form.selected_provider.get();
+                                                if provider_saving.get() {
+                                                    view! { <span class="spinner"></span> <span>{provider_loading_label(lang.get(), &prov)}</span> }.into_view()
+                                                } else {
+                                                    let label = if prov == active_provider_id.get() && matches!(prov.as_str(), "drive" | "onedrive" | "dropbox" | "pcloud" | "box") {
+                                                        provider_button_label(lang.get(), &prov)
+                                                    } else {
+                                                        lang.get().settings_provider_save_btn()
+                                                    };
+                                                    view! {
+                                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                            <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
+                                                        </svg>
+                                                        <span>{label}</span>
+                                                    }.into_view()
+                                                }
+                                            }}
+                                        </button>
+                                    </div>
+
+                                    {move || provider_feedback_msg.get().map(|(is_err, msg)| {
                                         let msg_class = if is_err { "wizard-status-msg wizard-msg-error" } else { "wizard-status-msg wizard-msg-success" };
                                         view! {
-                                            <div class=msg_class style="margin-top: 0.4rem;">
+                                            <div class=msg_class style="margin-top: 0.25rem;">
                                                 {msg}
                                             </div>
                                         }
                                     })}
                                 </div>
+                            </div>
+                        </div>
+
+                        // About AkSync
+                        <div class="content-section">
+                            <div class="section-header-block">
+                                <h3 class="section-title">{move || lang.get().settings_about_section()}</h3>
+                                <p class="section-subtitle">{move || lang.get().settings_about_desc()}</p>
+                            </div>
+
+                            <div class="pref-box">
+                                {move || {
+                                    let info_opt = about_info.get();
+                                    let version_str = info_opt.as_ref().map(|i| format!("v{}", i.version)).unwrap_or_else(|| "...".to_string());
+                                    let authors_str = info_opt.as_ref().map(|i| i.authors.clone()).unwrap_or_else(|| "Akcali & AkSync Contributors".to_string());
+                                    let rustc_str = info_opt.as_ref().map(|i| i.rustc_version.clone()).unwrap_or_else(|| "...".to_string());
+                                    let build_ts_str = info_opt.as_ref().map(|i| i.build_timestamp.clone()).unwrap_or_else(|| "...".to_string());
+                                    let target_profile_str = info_opt.as_ref().map(|i| format!("{} ({})", i.target_triple, i.build_profile)).unwrap_or_else(|| "...".to_string());
+                                    let stack_str = info_opt.as_ref().map(|i| i.tech_stack.clone()).unwrap_or_else(|| "...".to_string());
+                                    let license_str = info_opt.as_ref().map(|i| i.license.clone()).unwrap_or_else(|| "BSD-2-Clause".to_string());
+                                    let repo_url = info_opt.as_ref().map(|i| i.repository_url.clone()).unwrap_or_else(|| "https://github.com/Akcali/Aksync".to_string());
+
+                                    view! {
+                                        <>
+                                            <div class="pref-row">
+                                                <span class="pref-row-label">{lang.get().settings_about_version_label()}</span>
+                                                <span class="system-badge" style="font-family: ui-monospace, monospace;">{version_str}</span>
+                                            </div>
+                                            <div class="pref-row">
+                                                <span class="pref-row-label">{lang.get().settings_about_author_label()}</span>
+                                                <span class="pref-row-desc" style="font-size: 0.82rem; color: var(--text-primary);">{authors_str}</span>
+                                            </div>
+                                            <div class="pref-row">
+                                                <span class="pref-row-label">{lang.get().settings_about_compiler_label()}</span>
+                                                <span class="pref-row-desc" style="font-family: ui-monospace, monospace; font-size: 0.78rem;">{rustc_str}</span>
+                                            </div>
+                                            <div class="pref-row">
+                                                <span class="pref-row-label">{lang.get().settings_about_build_time_label()}</span>
+                                                <span class="pref-row-desc" style="font-family: ui-monospace, monospace; font-size: 0.78rem;">{build_ts_str}</span>
+                                            </div>
+                                            <div class="pref-row">
+                                                <span class="pref-row-label">{lang.get().settings_about_target_label()}</span>
+                                                <span class="pref-row-desc" style="font-family: ui-monospace, monospace; font-size: 0.78rem;">{target_profile_str}</span>
+                                            </div>
+                                            <div class="pref-row">
+                                                <span class="pref-row-label">{lang.get().settings_about_stack_label()}</span>
+                                                <span class="pref-row-desc" style="font-size: 0.78rem; text-align: right; max-width: 65%;">{stack_str}</span>
+                                            </div>
+                                            <div class="pref-row">
+                                                <span class="pref-row-label">{lang.get().settings_about_license_label()}</span>
+                                                <span class="system-badge" style="font-family: ui-monospace, monospace;">{license_str}</span>
+                                            </div>
+                                            <div class="pref-row" style="justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;">
+                                                <button
+                                                    type="button"
+                                                    class="btn"
+                                                    on:click=move |_| on_open_external(repo_url.clone())
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                        <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/>
+                                                    </svg>
+                                                    <span>{lang.get().settings_about_repo_btn()}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-primary"
+                                                    disabled=move || update_checking.get()
+                                                    on:click=on_check_updates
+                                                >
+                                                    {move || if update_checking.get() {
+                                                        view! { <span class="spinner"></span> <span>{lang.get().settings_about_checking_updates_btn()}</span> }.into_view()
+                                                    } else {
+                                                        view! {
+                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/>
+                                                            </svg>
+                                                            <span>{lang.get().settings_about_check_updates_btn()}</span>
+                                                        }.into_view()
+                                                    }}
+                                                </button>
+                                            </div>
+                                        </>
+                                    }
+                                }}
+
+                                {move || update_result.get().map(|res| match res {
+                                    Ok(info) if info.update_available => {
+                                        let release_url = info.release_url.clone();
+                                        view! {
+                                            <div class="wizard-status-msg wizard-msg-success" style="margin: 0.4rem 0.75rem 0.65rem 0.75rem; display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap;">
+                                                <span>{lang.get().settings_about_update_available(&info.latest_version)}</span>
+                                                <button
+                                                    type="button"
+                                                    class="btn"
+                                                    on:click=move |_| on_open_external(release_url.clone())
+                                                >
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                        <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/>
+                                                    </svg>
+                                                    <span>{lang.get().settings_about_view_release_btn()}</span>
+                                                </button>
+                                            </div>
+                                        }.into_view()
+                                    }
+                                    Ok(info) => {
+                                        view! {
+                                            <div class="wizard-status-msg wizard-msg-success" style="margin: 0.4rem 0.75rem 0.65rem 0.75rem;">
+                                                {lang.get().settings_about_up_to_date(&info.current_version)}
+                                            </div>
+                                        }.into_view()
+                                    }
+                                    Err(err) => {
+                                        let translated = lang.get().translate_error(&err);
+                                        view! {
+                                            <div class="wizard-status-msg wizard-msg-error" style="margin: 0.4rem 0.75rem 0.65rem 0.75rem;">
+                                                {translated}
+                                            </div>
+                                        }.into_view()
+                                    }
+                                })}
                             </div>
                         </div>
                     </div>
