@@ -179,26 +179,6 @@ pub async fn configure_cloud_provider(
     }
 }
 
-#[allow(dead_code)]
-pub async fn trigger_drive_auth() -> Result<String, String> {
-    let empty_args = JsValue::from_str("{}");
-    match tauri_invoke("trigger_drive_auth", empty_args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
-            .map_err(|e| format!("Failed to parse response: {e}")),
-        Err(e) => Err(js_error_to_string(e)),
-    }
-}
-
-#[allow(dead_code)]
-pub async fn initialize_vault(password: String) -> Result<String, String> {
-    let args = serde_wasm_bindgen::to_value(&InitVaultArgs { password }).unwrap_or(JsValue::NULL);
-    match tauri_invoke("initialize_vault", args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
-            .map_err(|e| format!("Failed to parse response: {e}")),
-        Err(e) => Err(js_error_to_string(e)),
-    }
-}
-
 pub async fn unlock_vault(password: String) -> Result<String, String> {
     let args = serde_wasm_bindgen::to_value(&InitVaultArgs { password }).unwrap_or(JsValue::NULL);
     match tauri_invoke("unlock_vault", args).await {
@@ -470,36 +450,11 @@ pub struct DriveApiCredentialsPayload {
     pub client_secret: String,
 }
 
-#[allow(dead_code)]
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SetDriveApiCredentialsArgs {
-    client_id: String,
-    client_secret: String,
-}
-
 pub async fn get_drive_api_credentials() -> Result<DriveApiCredentialsPayload, String> {
     let empty_args = JsValue::from_str("{}");
     match tauri_invoke("get_drive_api_credentials", empty_args).await {
         Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
             .map_err(|e| format!("Failed to parse credentials: {e}")),
-        Err(e) => Err(js_error_to_string(e)),
-    }
-}
-
-#[allow(dead_code)]
-pub async fn set_drive_api_credentials(
-    client_id: String,
-    client_secret: String,
-) -> Result<String, String> {
-    let args = serde_wasm_bindgen::to_value(&SetDriveApiCredentialsArgs {
-        client_id,
-        client_secret,
-    })
-    .unwrap_or(JsValue::NULL);
-    match tauri_invoke("set_drive_api_credentials", args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
-            .map_err(|e| format!("Failed to parse response: {e}")),
         Err(e) => Err(js_error_to_string(e)),
     }
 }

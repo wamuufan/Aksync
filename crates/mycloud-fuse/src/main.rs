@@ -11,8 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use clap::Parser;
 use fuser::{
-    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, FUSE_ROOT_ID,
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    LockOwner, Mode, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    SecurityContext, SessionACL, SetAttr, TimeOrNow, WriteFlags,
 };
 use parking_lot::RwLock;
 use tracing::{error, info, warn};
@@ -20,11 +22,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use mycloud_crypto::{
     decrypt_filename, encrypt_filename, hash_long_cipher_name, is_longname_file,
-    is_longname_sidecar, longname_sidecar_for, CryptoEngine, CHUNK_CIPHER_SIZE_V2,
-    CHUNK_DISK_SIZE_V3, CHUNK_OVERHEAD_V3, CHUNK_PLAIN_SIZE, DIRIV_FILENAME, HEADER_SIZE_V2,
-    HEADER_SIZE_V3, LONGNAME_SUFFIX, MAC_SIZE, MAGIC_V3, MAX_RAW_FILENAME_LEN,
+    is_longname_sidecar, longname_sidecar_for, CryptoEngine, CHUNK_DISK_SIZE_V3, CHUNK_OVERHEAD_V3,
+    CHUNK_PLAIN_SIZE, DIRIV_FILENAME, HEADER_SIZE_V3, LONGNAME_SUFFIX, MAX_RAW_FILENAME_LEN,
 };
 
+const FUSE_ROOT_ID: u64 = INodeNo::ROOT.0;
 const VAULT_META_FILENAME: &str = ".aksync_vault.json";
 const TRASH_DIR_NAME: &str = "Trash";
 const TTL: Duration = Duration::from_secs(1);
@@ -70,10 +72,6 @@ pub struct Args {
     /// Timeout in seconds for any single FUSE filesystem operation before returning EIO
     #[arg(long, default_value_t = 60)]
     pub op_timeout_secs: u64,
-
-    /// Migrate all v2 encrypted files to Format v3 under raw_path and exit
-    #[arg(long)]
-    pub migrate_v3: bool,
 }
 
 /// Expand tilde (~) prefix to user HOME directory
@@ -271,6 +269,26 @@ fn open_raw_create(path: &Path, excl: bool, mode: Option<u32>) -> std::io::Resul
     opts.open(path)
 }
 
+/// Returns true if a raw name has the shape of an encrypted file name (long-name hash or Base32 ciphertext).
+fn looks_encrypted(raw_name: &str) -> bool {
+    // Shortest ciphertext name: 24-byte nonce + 16-byte tag + 1 byte = 66 Base32 characters
+    is_longname_file(raw_name)
+        || (raw_name.len() >= 66
+            && raw_name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)))
+}
+
+/// Returns true if a raw directory holds at least one encrypted entry.
+fn has_encrypted_entries(raw_dir: &Path) -> std::io::Result<bool> {
+    for entry in fs::read_dir(raw_dir)? {
+        if entry?.file_name().to_str().is_some_and(looks_encrypted) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Translate I/O error to appropriate errno, preserving ENOENT and ELOOP cleanly.
 fn io_err_to_errno(err: &std::io::Error) -> i32 {
     match err.kind() {
@@ -300,54 +318,30 @@ fn io_err_to_errno(err: &std::io::Error) -> i32 {
 
 /// Common trait for fuser reply structures allowing unified error completion
 pub trait ReplyError: Send + 'static {
-    fn error(self, err: i32);
+    fn fail(self, err: i32);
 }
 
-impl ReplyError for ReplyEntry {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
+macro_rules! impl_reply_error {
+    ($($reply:ty),+ $(,)?) => {
+        $(impl ReplyError for $reply {
+            fn fail(self, err: i32) {
+                self.error(Errno::from_i32(err));
+            }
+        })+
+    };
 }
-impl ReplyError for ReplyAttr {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
-impl ReplyError for ReplyData {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
-impl ReplyError for ReplyWrite {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
-impl ReplyError for ReplyOpen {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
-impl ReplyError for ReplyCreate {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
-impl ReplyError for ReplyEmpty {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
-impl ReplyError for ReplyDirectory {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
-impl ReplyError for ReplyStatfs {
-    fn error(self, err: i32) {
-        self.error(err);
-    }
-}
+
+impl_reply_error!(
+    ReplyEntry,
+    ReplyAttr,
+    ReplyData,
+    ReplyWrite,
+    ReplyOpen,
+    ReplyCreate,
+    ReplyEmpty,
+    ReplyDirectory,
+    ReplyStatfs,
+);
 
 /// Converts an optional TimeOrNow value into a libc::timespec for utimensat
 fn time_or_now_to_timespec(t: Option<TimeOrNow>) -> libc::timespec {
@@ -414,7 +408,7 @@ impl<R: ReplyError> Drop for ReplyGuard<R> {
     fn drop(&mut self) {
         self.completed.store(true, Ordering::Release);
         if let Some(r) = self.cell.lock().take() {
-            r.error(libc::EIO);
+            r.fail(libc::EIO);
         }
     }
 }
@@ -536,7 +530,6 @@ impl Drop for TimeoutScheduler {
 pub struct RawMountHealth {
     healthy: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    cooldown_until: Arc<parking_lot::Mutex<Option<Instant>>>,
 }
 
 impl RawMountHealth {
@@ -545,7 +538,6 @@ impl RawMountHealth {
         let initial_healthy = Self::probe(&raw_root, check_fstype, &in_flight);
         let healthy = Arc::new(AtomicBool::new(initial_healthy));
         let stop = Arc::new(AtomicBool::new(false));
-        let cooldown_until = Arc::new(parking_lot::Mutex::new(None));
 
         let h_clone = healthy.clone();
         let s_clone = stop.clone();
@@ -565,29 +557,11 @@ impl RawMountHealth {
             })
             .expect("failed to spawn raw mount health monitor");
 
-        Self {
-            healthy,
-            stop,
-            cooldown_until,
-        }
+        Self { healthy, stop }
     }
 
     pub fn is_healthy(&self) -> bool {
-        if let Some(until) = *self.cooldown_until.lock() {
-            if Instant::now() < until {
-                return false;
-            }
-        }
         self.healthy.load(Ordering::SeqCst)
-    }
-
-    pub fn mark_unhealthy(&self) {
-        self.healthy.store(false, Ordering::SeqCst);
-        *self.cooldown_until.lock() = Some(Instant::now() + Duration::from_secs(15));
-    }
-
-    pub fn clear_cooldown(&self) {
-        *self.cooldown_until.lock() = None;
     }
 
     fn probe(path: &Path, check_fstype: bool, in_flight: &Arc<AtomicBool>) -> bool {
@@ -829,7 +803,7 @@ impl FsInner {
         F: FnOnce(ReplyGuard<R>, Arc<FsInner>) + Send + 'static,
     {
         if !self.health.is_healthy() {
-            reply.error(libc::EIO);
+            reply.fail(libc::EIO);
             return;
         }
 
@@ -848,7 +822,7 @@ impl FsInner {
                         "FUSE operation timed out after {}s, returning EIO",
                         timeout_secs
                     );
-                    r.error(libc::EIO);
+                    r.fail(libc::EIO);
                 }
             });
 
@@ -862,7 +836,7 @@ impl FsInner {
         {
             completed.store(true, Ordering::Release);
             if let Some(r) = cell.lock().take() {
-                r.error(libc::EIO);
+                r.fail(libc::EIO);
             }
         }
     }
@@ -923,6 +897,20 @@ impl FsInner {
                         DIRIV_FILENAME, raw_dir_path, open_err
                     );
                     return Err(io_err_to_errno(&open_err));
+                }
+
+                // Names are bound to the directory identity. If encrypted entries exist, the identity is
+                // lost or not downloaded yet, and generating a new one would hide all of them for good.
+                match has_encrypted_entries(raw_dir_path) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        error!(
+                            "{} is missing in non-empty directory {:?}; refusing to replace it",
+                            DIRIV_FILENAME, raw_dir_path
+                        );
+                        return Err(libc::EIO);
+                    }
+                    Err(e) => return Err(io_err_to_errno(&e)),
                 }
 
                 let can_create = create_if_missing
@@ -1351,7 +1339,7 @@ impl FsInner {
     }
 
     /// Builds a FileAttr structure for a given inode and physical file metadata
-    pub fn build_file_attr(&self, ino: u64, raw_path: &Path, meta: &fs::Metadata) -> FileAttr {
+    pub fn build_file_attr(&self, ino: u64, meta: &fs::Metadata) -> FileAttr {
         let is_dir = meta.is_dir();
         let is_symlink = meta.file_type().is_symlink();
         let kind = if is_dir {
@@ -1367,27 +1355,13 @@ impl FsInner {
             4096
         } else if is_symlink {
             raw_size
-        } else if raw_size >= (HEADER_SIZE_V3 as u64) {
-            let mut magic = [0u8; 4];
-            let read_magic = (|| -> Result<[u8; 4], std::io::Error> {
-                let mut f = open_raw_readonly(raw_path)?;
-                f.read_exact(&mut magic)?;
-                Ok(magic)
-            })();
-
-            match read_magic {
-                Ok(magic_bytes) => {
-                    if &magic_bytes == MAGIC_V3 {
-                        CryptoEngine::calculate_plain_size_v3_checked(raw_size).unwrap_or(0)
-                    } else {
-                        CryptoEngine::calculate_plain_size(raw_size)
-                    }
-                }
-                Err(_) => CryptoEngine::calculate_plain_size_v3_checked(raw_size)
-                    .unwrap_or_else(|_| CryptoEngine::calculate_plain_size(raw_size)),
-            }
-        } else {
+        } else if raw_size == 0 {
             0
+        } else {
+            // Derived from the raw size alone: opening the file would cost one cloud request per `stat`.
+            // An impossible size means a damaged or foreign file. It must not look empty, or sync would copy
+            // zero bytes over the good local file; with a non-zero size, reading it fails with EIO instead.
+            CryptoEngine::calculate_plain_size_v3_checked(raw_size).unwrap_or(raw_size)
         };
 
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
@@ -1411,7 +1385,7 @@ impl FsInner {
         let mode_perm = if is_dir { 0o755 } else { 0o644 };
 
         FileAttr {
-            ino,
+            ino: INodeNo(ino),
             size: plain_size,
             blocks: plain_size.div_ceil(512),
             atime,
@@ -1431,7 +1405,7 @@ impl FsInner {
         }
     }
 
-    /// Decrypts a chunked file range from an open File handle (Format v3 with v2 fallback)
+    /// Decrypts a chunked file range from an open File handle (Format v3)
     fn read_payload_from_file(
         &self,
         file: &mut File,
@@ -1443,95 +1417,6 @@ impl FsInner {
             return Ok(Vec::new());
         }
 
-        // Check for Format v3 magic bytes
-        let is_v3 = if raw_len >= 4 {
-            let mut magic = [0u8; 4];
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| io_err_to_errno(&e))?;
-            file.read_exact(&mut magic)
-                .map_err(|e| io_err_to_errno(&e))?;
-            &magic == MAGIC_V3
-        } else {
-            false
-        };
-
-        if !is_v3 {
-            // ==========================================
-            // Legacy Format v2 Reading
-            // ==========================================
-            if raw_len <= HEADER_SIZE_V2 as u64 {
-                return Ok(Vec::new());
-            }
-
-            let payload_len = raw_len - HEADER_SIZE_V2 as u64;
-            let rem = payload_len % (CHUNK_CIPHER_SIZE_V2 as u64);
-            if rem >= 1 && rem <= MAC_SIZE as u64 {
-                return Err(libc::EIO);
-            }
-
-            let plain_total = CryptoEngine::calculate_plain_size(raw_len);
-            if offset >= plain_total {
-                return Ok(Vec::new());
-            }
-
-            let mut base_nonce = [0u8; HEADER_SIZE_V2];
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| io_err_to_errno(&e))?;
-            file.read_exact(&mut base_nonce)
-                .map_err(|e| io_err_to_errno(&e))?;
-
-            let bytes_to_read = std::cmp::min(size as u64, plain_total - offset) as usize;
-            let plain_end = offset + bytes_to_read as u64;
-
-            let start_chunk = CryptoEngine::plain_offset_to_chunk_index(offset);
-            let end_chunk = CryptoEngine::plain_offset_to_chunk_index(plain_end - 1);
-
-            let mut output = Zeroizing::new(Vec::with_capacity(bytes_to_read));
-
-            for chunk_idx in start_chunk..=end_chunk {
-                let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset(chunk_idx);
-                if cipher_offset >= raw_len {
-                    break;
-                }
-
-                let available_cipher = (raw_len - cipher_offset) as usize;
-                let cipher_len = std::cmp::min(available_cipher, CHUNK_CIPHER_SIZE_V2);
-                if cipher_len < MAC_SIZE {
-                    return Err(libc::EIO);
-                }
-
-                let mut cipher_buf = vec![0u8; cipher_len];
-                file.seek(SeekFrom::Start(cipher_offset))
-                    .map_err(|e| io_err_to_errno(&e))?;
-                file.read_exact(&mut cipher_buf)
-                    .map_err(|e| io_err_to_errno(&e))?;
-
-                let chunk_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, chunk_idx);
-                let mut plain_chunk = Zeroizing::new(
-                    self.engine
-                        .decrypt_chunk(&chunk_nonce, &cipher_buf)
-                        .map_err(|_| libc::EIO)?,
-                );
-
-                let chunk_plain_start = chunk_idx * (CHUNK_PLAIN_SIZE as u64);
-                let slice_start = std::cmp::max(offset, chunk_plain_start) - chunk_plain_start;
-                let slice_end =
-                    std::cmp::min(plain_end, chunk_plain_start + plain_chunk.len() as u64)
-                        - chunk_plain_start;
-
-                if slice_start < slice_end && (slice_end as usize) <= plain_chunk.len() {
-                    output
-                        .extend_from_slice(&plain_chunk[slice_start as usize..slice_end as usize]);
-                }
-                plain_chunk.zeroize();
-            }
-
-            return Ok(std::mem::take(&mut *output));
-        }
-
-        // ==========================================
-        // Format v3 Reading
-        // ==========================================
         if raw_len < HEADER_SIZE_V3 as u64 {
             return Err(libc::EIO);
         }
@@ -1603,16 +1488,22 @@ impl FsInner {
         self.read_payload_from_file(&mut file, offset, size)
     }
 
-    /// Ensures the file is in Format v3, upgrading from v2 if necessary.
-    fn ensure_v3_file(&self, file: &mut File, raw_path: &Path) -> Result<(), i32> {
-        ensure_v3_file_direct(&self.engine, file, raw_path)
+    /// Writes a fresh header into a zero-length raw file; other files are left untouched.
+    fn init_header_if_empty(&self, file: &mut File) -> Result<(), i32> {
+        if file.metadata().map_err(|e| io_err_to_errno(&e))?.len() != 0 {
+            return Ok(());
+        }
+        let (hdr, _) = self.engine.create_v3_header();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&hdr))
+            .and_then(|()| file.sync_data())
+            .map_err(|e| io_err_to_errno(&e))
     }
 
     /// Encrypts and writes chunked data to an open File handle in Format v3
     fn write_payload_to_file(
         &self,
         file: &mut File,
-        raw_path: &Path,
         offset: u64,
         data: &[u8],
     ) -> Result<usize, i32> {
@@ -1620,8 +1511,8 @@ impl FsInner {
             return Ok(0);
         }
 
-        // 1. Upgrade from v2 or initialize v3 header if needed
-        self.ensure_v3_file(file, raw_path)?;
+        // 1. Initialize the header of a new file
+        self.init_header_if_empty(file)?;
 
         let mut raw_len = file.metadata().map_err(|e| io_err_to_errno(&e))?.len();
         if raw_len < HEADER_SIZE_V3 as u64 {
@@ -1808,17 +1699,12 @@ impl FsInner {
     /// Encrypts and writes chunked data to RAW_MOUNT_PATH in Format v3
     pub fn write_payload(&self, raw_path: &Path, offset: u64, data: &[u8]) -> Result<usize, i32> {
         let mut file = open_raw_readwrite(raw_path, true).map_err(|e| io_err_to_errno(&e))?;
-        self.write_payload_to_file(&mut file, raw_path, offset, data)
+        self.write_payload_to_file(&mut file, offset, data)
     }
 
     /// Truncates an open file to the desired plaintext length in Format v3
-    fn truncate_file_inner(
-        &self,
-        file: &mut File,
-        raw_path: &Path,
-        new_plain_size: u64,
-    ) -> Result<(), i32> {
-        self.ensure_v3_file(file, raw_path)?;
+    fn truncate_file_inner(&self, file: &mut File, new_plain_size: u64) -> Result<(), i32> {
+        self.init_header_if_empty(file)?;
 
         if new_plain_size == 0 {
             let (fresh_header, _) = self.engine.create_v3_header();
@@ -2015,13 +1901,13 @@ impl FsInner {
     /// Truncates a file to the desired plaintext length in Format v3
     pub fn truncate_file(&self, raw_path: &Path, new_plain_size: u64) -> Result<(), i32> {
         let mut file = open_raw_readwrite(raw_path, true).map_err(|e| io_err_to_errno(&e))?;
-        self.truncate_file_inner(&mut file, raw_path, new_plain_size)
+        self.truncate_file_inner(&mut file, new_plain_size)
     }
 
     fn do_lookup(&self, parent: u64, name: &str, guard: ReplyGuard<ReplyEntry>) {
         if let Err(e) = validate_entry_name(name) {
             if let Some(r) = guard.take() {
-                r.error(e);
+                r.fail(e);
             }
             return;
         }
@@ -2030,7 +1916,7 @@ impl FsInner {
             Some(p) => p,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -2041,7 +1927,7 @@ impl FsInner {
             Ok(p) => p,
             Err(e) => {
                 if let Some(r) = guard.take() {
-                    r.error(e);
+                    r.fail(e);
                 }
                 return;
             }
@@ -2050,15 +1936,15 @@ impl FsInner {
         match fs::symlink_metadata(&raw_child) {
             Ok(meta) => {
                 let ino = self.inodes.write().get_or_insert_ino(child_path);
-                let attr = self.build_file_attr(ino, &raw_child, &meta);
+                let attr = self.build_file_attr(ino, &meta);
                 if let Some(r) = guard.take() {
-                    r.entry(&TTL, &attr, 0);
+                    r.entry(&TTL, &attr, Generation(0));
                 }
             }
             Err(err) => {
                 let errno = io_err_to_errno(&err);
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
@@ -2069,7 +1955,7 @@ impl FsInner {
             Some(p) => p,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -2079,7 +1965,7 @@ impl FsInner {
             Ok(p) => p,
             Err(e) => {
                 if let Some(r) = guard.take() {
-                    r.error(e);
+                    r.fail(e);
                 }
                 return;
             }
@@ -2087,7 +1973,7 @@ impl FsInner {
 
         match fs::symlink_metadata(&raw_path) {
             Ok(meta) => {
-                let attr = self.build_file_attr(ino, &raw_path, &meta);
+                let attr = self.build_file_attr(ino, &meta);
                 if let Some(r) = guard.take() {
                     r.attr(&TTL, &attr);
                 }
@@ -2095,7 +1981,7 @@ impl FsInner {
             Err(err) => {
                 let errno = io_err_to_errno(&err);
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
@@ -2164,7 +2050,7 @@ impl FsInner {
                 if let Some(fh_val) = fh.filter(|&v| v != 0) {
                     if let Some(handle) = self.handles.get(fh_val) {
                         let mut file = handle.lock();
-                        self.truncate_file_inner(&mut file, &raw_path, target_size)?;
+                        self.truncate_file_inner(&mut file, target_size)?;
                     } else {
                         self.truncate_file(&raw_path, target_size)?;
                     }
@@ -2174,7 +2060,7 @@ impl FsInner {
             }
 
             let meta = fs::symlink_metadata(&raw_path).map_err(|e| io_err_to_errno(&e))?;
-            Ok(self.build_file_attr(ino, &raw_path, &meta))
+            Ok(self.build_file_attr(ino, &meta))
         })
     }
 
@@ -2197,18 +2083,34 @@ impl FsInner {
             }
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
     }
 
-    fn do_readdir(&self, ino: u64, offset: i64, guard: ReplyGuard<ReplyDirectory>) {
+    /// Decrypts a raw directory entry name, resolving long names through their sidecar file.
+    fn decrypt_raw_name(&self, raw_dir: &Path, raw_name: &str, dir_id: &str) -> Option<String> {
+        if !is_longname_file(raw_name) {
+            return decrypt_filename(&self.engine, raw_name, Some(dir_id)).ok();
+        }
+        let mut sidecar = String::new();
+        open_raw_readonly(&raw_dir.join(longname_sidecar_for(raw_name)))
+            .and_then(|mut f| f.read_to_string(&mut sidecar))
+            .ok()?;
+        let enc_name = sidecar.trim();
+        if hash_long_cipher_name(enc_name) != raw_name {
+            return None;
+        }
+        decrypt_filename(&self.engine, enc_name, Some(dir_id)).ok()
+    }
+
+    fn do_readdir(&self, ino: u64, offset: u64, guard: ReplyGuard<ReplyDirectory>) {
         let dir_path = match self.inodes.read().get_path(ino) {
             Some(p) => p,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -2218,17 +2120,20 @@ impl FsInner {
             Ok(p) => p,
             Err(e) => {
                 if let Some(r) = guard.take() {
-                    r.error(e);
+                    r.fail(e);
                 }
                 return;
             }
         };
 
-        let dir_id = match self.get_or_create_dir_id(&raw_dir, &dir_path, true) {
+        // Listing never creates an identity: another device may still be uploading it
+        let dir_id = match self.get_or_create_dir_id(&raw_dir, &dir_path, false) {
             Ok(id) => id,
+            // No identity and no encrypted entries: an empty directory
+            Err(libc::ENOENT) if raw_dir.is_dir() => String::new(),
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
                 return;
             }
@@ -2239,20 +2144,22 @@ impl FsInner {
             Err(err) => {
                 let errno = io_err_to_errno(&err);
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
                 return;
             }
         };
 
         let mut collected: Vec<(u64, FileType, String)> = Vec::new();
+        let mut undecryptable = 0usize;
+        let mut decrypted = 0usize;
         for entry_res in entries {
             let entry = match entry_res {
                 Ok(e) => e,
                 Err(err) => {
                     let errno = io_err_to_errno(&err);
                     if let Some(r) = guard.take() {
-                        r.error(errno);
+                        r.fail(errno);
                     }
                     return;
                 }
@@ -2270,27 +2177,13 @@ impl FsInner {
                 continue;
             }
 
-            let plain_file_name = if is_longname_file(&raw_file_name) {
-                let sidecar_path = raw_dir.join(longname_sidecar_for(&raw_file_name));
-                let mut sidecar_content = String::new();
-                let read_ok = open_raw_readonly(&sidecar_path)
-                    .and_then(|mut f| f.read_to_string(&mut sidecar_content))
-                    .is_ok();
-                if !read_ok {
+            let plain_file_name = match self.decrypt_raw_name(&raw_dir, &raw_file_name, &dir_id) {
+                Some(name) => name,
+                None => {
+                    if looks_encrypted(&raw_file_name) {
+                        undecryptable += 1;
+                    }
                     continue;
-                }
-                let enc_name = sidecar_content.trim();
-                if hash_long_cipher_name(enc_name) != raw_file_name {
-                    continue;
-                }
-                match decrypt_filename(&self.engine, enc_name, Some(&dir_id)) {
-                    Ok(name) => name,
-                    Err(_) => continue,
-                }
-            } else {
-                match decrypt_filename(&self.engine, &raw_file_name, Some(&dir_id)) {
-                    Ok(name) => name,
-                    Err(_) => continue,
                 }
             };
 
@@ -2307,7 +2200,25 @@ impl FsInner {
                 _ => FileType::RegularFile,
             };
 
+            if looks_encrypted(&raw_file_name) {
+                decrypted += 1;
+            }
             collected.push((child_ino, ft, plain_file_name));
+        }
+
+        if undecryptable > 0 {
+            error!(
+                "{} entries in {:?} cannot be decrypted with its {}",
+                undecryptable, raw_dir, DIRIV_FILENAME
+            );
+            // Nothing decrypts: the directory identity is wrong. Report an error instead of an empty listing,
+            // which sync would take for a mass deletion.
+            if decrypted == 0 {
+                if let Some(r) = guard.take() {
+                    r.fail(libc::EIO);
+                }
+                return;
+            }
         }
 
         let mut reply = match guard.take() {
@@ -2315,9 +2226,9 @@ impl FsInner {
             None => return,
         };
 
-        let mut index: i64 = 1;
+        let mut index: u64 = 1;
 
-        if offset < index && reply.add(ino, index, FileType::Directory, ".") {
+        if offset < index && reply.add(INodeNo(ino), index, FileType::Directory, ".") {
             reply.ok();
             return;
         }
@@ -2330,7 +2241,7 @@ impl FsInner {
                 let p = dir_path.parent().unwrap_or_else(|| Path::new(""));
                 self.inodes.write().get_or_insert_ino(p.to_path_buf())
             };
-            if reply.add(parent_ino, index, FileType::Directory, "..") {
+            if reply.add(INodeNo(parent_ino), index, FileType::Directory, "..") {
                 reply.ok();
                 return;
             }
@@ -2338,7 +2249,7 @@ impl FsInner {
         index += 1;
 
         for (child_ino, ft, plain_file_name) in collected {
-            if offset < index && reply.add(child_ino, index, ft, &plain_file_name) {
+            if offset < index && reply.add(INodeNo(child_ino), index, ft, &plain_file_name) {
                 break;
             }
             index += 1;
@@ -2362,7 +2273,7 @@ impl FsInner {
 
         if want_write && (flags & libc::O_TRUNC) != 0 {
             self.inode_locks
-                .with_locks(&[ino], || self.truncate_file_inner(&mut file, &raw_path, 0))?;
+                .with_locks(&[ino], || self.truncate_file_inner(&mut file, 0))?;
         }
 
         Ok(self.handles.insert(file))
@@ -2372,14 +2283,14 @@ impl FsInner {
         match self.open_inner(ino, flags) {
             Ok(fh) => {
                 if let Some(r) = guard.take() {
-                    r.opened(fh, 0);
+                    r.opened(FileHandle(fh), FopenFlags::empty());
                 } else {
                     self.handles.remove(fh);
                 }
             }
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
@@ -2390,7 +2301,7 @@ impl FsInner {
             Some(p) => p,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -2400,7 +2311,7 @@ impl FsInner {
             Ok(p) => p,
             Err(e) => {
                 if let Some(r) = guard.take() {
-                    r.error(e);
+                    r.fail(e);
                 }
                 return;
             }
@@ -2427,7 +2338,7 @@ impl FsInner {
                 }
                 Err(e) => {
                     if let Some(r) = guard.take() {
-                        r.error(e);
+                        r.fail(e);
                     }
                 }
             }
@@ -2447,7 +2358,7 @@ impl FsInner {
             None => {
                 data.zeroize();
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -2458,7 +2369,7 @@ impl FsInner {
             Err(e) => {
                 data.zeroize();
                 if let Some(r) = guard.take() {
-                    r.error(e);
+                    r.fail(e);
                 }
                 return;
             }
@@ -2468,7 +2379,7 @@ impl FsInner {
             let result = if fh != 0 {
                 if let Some(handle) = self.handles.get(fh) {
                     let mut file = handle.lock();
-                    self.write_payload_to_file(&mut file, &raw_path, offset, &data)
+                    self.write_payload_to_file(&mut file, offset, &data)
                 } else {
                     self.write_payload(&raw_path, offset, &data)
                 }
@@ -2485,7 +2396,7 @@ impl FsInner {
                 }
                 Err(e) => {
                     if let Some(r) = guard.take() {
-                        r.error(e);
+                        r.fail(e);
                     }
                 }
             }
@@ -2540,14 +2451,12 @@ impl FsInner {
                     if (flags & libc::O_TRUNC) != 0 {
                         let mut f = open_raw_readwrite(&raw_child, false)
                             .map_err(|e| io_err_to_errno(&e))?;
-                        self.truncate_file_inner(&mut f, &raw_child, 0)?;
+                        self.truncate_file_inner(&mut f, 0)?;
                         f
                     } else if want_write {
                         let mut f = open_raw_readwrite(&raw_child, false)
                             .map_err(|e| io_err_to_errno(&e))?;
-                        if f.metadata().map_err(|e| io_err_to_errno(&e))?.len() == 0 {
-                            self.ensure_v3_file(&mut f, &raw_child)?;
-                        }
+                        self.init_header_if_empty(&mut f)?;
                         f
                     } else {
                         open_raw_readonly(&raw_child).map_err(|e| io_err_to_errno(&e))?
@@ -2558,7 +2467,7 @@ impl FsInner {
 
             let meta = fs::symlink_metadata(&raw_child).map_err(|e| io_err_to_errno(&e))?;
             let ino = self.inodes.write().get_or_insert_ino(child_path);
-            let attr = self.build_file_attr(ino, &raw_child, &meta);
+            let attr = self.build_file_attr(ino, &meta);
             let fh = self.handles.insert(file);
             Ok((attr, fh))
         })
@@ -2576,14 +2485,20 @@ impl FsInner {
         match self.create_inner(parent, name, mode, umask, flags) {
             Ok((attr, fh)) => {
                 if let Some(r) = guard.take() {
-                    r.created(&TTL, &attr, 0, fh, 0);
+                    r.created(
+                        &TTL,
+                        &attr,
+                        Generation(0),
+                        FileHandle(fh),
+                        FopenFlags::empty(),
+                    );
                 } else {
                     self.handles.remove(fh);
                 }
             }
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
@@ -2634,7 +2549,7 @@ impl FsInner {
 
             let meta = fs::symlink_metadata(&raw_child).map_err(|e| io_err_to_errno(&e))?;
             let ino = self.inodes.write().get_or_insert_ino(child_path);
-            Ok(self.build_file_attr(ino, &raw_child, &meta))
+            Ok(self.build_file_attr(ino, &meta))
         })
     }
 
@@ -2649,12 +2564,12 @@ impl FsInner {
         match self.mkdir_inner(parent, name, mode, umask) {
             Ok(attr) => {
                 if let Some(r) = guard.take() {
-                    r.entry(&TTL, &attr, 0);
+                    r.entry(&TTL, &attr, Generation(0));
                 }
             }
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
@@ -2717,7 +2632,7 @@ impl FsInner {
             }
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
@@ -2726,7 +2641,7 @@ impl FsInner {
     fn do_rmdir(&self, parent: u64, name: &str, guard: ReplyGuard<ReplyEmpty>) {
         if let Err(e) = validate_entry_name(name) {
             if let Some(r) = guard.take() {
-                r.error(e);
+                r.fail(e);
             }
             return;
         }
@@ -2735,7 +2650,7 @@ impl FsInner {
             Some(p) => p,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -2748,7 +2663,7 @@ impl FsInner {
                 Ok(p) => p,
                 Err(e) => {
                     if let Some(r) = guard.take() {
-                        r.error(e);
+                        r.fail(e);
                     }
                     return;
                 }
@@ -2759,7 +2674,7 @@ impl FsInner {
                 Err(err) => {
                     let errno = io_err_to_errno(&err);
                     if let Some(r) = guard.take() {
-                        r.error(errno);
+                        r.fail(errno);
                     }
                     return;
                 }
@@ -2774,7 +2689,7 @@ impl FsInner {
                     Err(err) => {
                         let errno = io_err_to_errno(&err);
                         if let Some(r) = guard.take() {
-                            r.error(errno);
+                            r.fail(errno);
                         }
                         return;
                     }
@@ -2807,7 +2722,7 @@ impl FsInner {
 
             if has_user_files {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOTEMPTY);
+                    r.fail(libc::ENOTEMPTY);
                 }
                 return;
             }
@@ -2835,7 +2750,7 @@ impl FsInner {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     let errno = io_err_to_errno(&err);
                     if let Some(r) = guard.take() {
-                        r.error(errno);
+                        r.fail(errno);
                     }
                     return;
                 }
@@ -2982,7 +2897,7 @@ impl FsInner {
             }
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
             }
         }
@@ -2993,7 +2908,7 @@ impl FsInner {
             Ok(c) => c,
             Err(_) => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::EIO);
+                    r.fail(libc::EIO);
                 }
                 return;
             }
@@ -3015,7 +2930,7 @@ impl FsInner {
                 );
             }
         } else if let Some(r) = guard.take() {
-            r.error(libc::EIO);
+            r.fail(libc::EIO);
         }
     }
 
@@ -3028,7 +2943,7 @@ impl FsInner {
     ) {
         if let Err(e) = validate_entry_name(link_name) {
             if let Some(r) = guard.take() {
-                r.error(e);
+                r.fail(e);
             }
             return;
         }
@@ -3037,7 +2952,7 @@ impl FsInner {
             Some(p) => p,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -3047,7 +2962,7 @@ impl FsInner {
             Some(s) => s,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::EINVAL);
+                    r.fail(libc::EINVAL);
                 }
                 return;
             }
@@ -3060,7 +2975,7 @@ impl FsInner {
                 Ok(p) => p,
                 Err(e) => {
                     if let Some(r) = guard.take() {
-                        r.error(e);
+                        r.fail(e);
                     }
                     return;
                 }
@@ -3075,7 +2990,7 @@ impl FsInner {
                 Ok(id) => id,
                 Err(e) => {
                     if let Some(r) = guard.take() {
-                        r.error(e);
+                        r.fail(e);
                     }
                     return;
                 }
@@ -3086,7 +3001,7 @@ impl FsInner {
                 Ok(t) => t,
                 Err(_) => {
                     if let Some(r) = guard.take() {
-                        r.error(libc::EIO);
+                        r.fail(libc::EIO);
                     }
                     return;
                 }
@@ -3097,7 +3012,7 @@ impl FsInner {
                 if let Err(err) = std::os::unix::fs::symlink(&enc_target, &raw_child) {
                     let errno = io_err_to_errno(&err);
                     if let Some(r) = guard.take() {
-                        r.error(errno);
+                        r.fail(errno);
                     }
                     return;
                 }
@@ -3105,7 +3020,7 @@ impl FsInner {
             #[cfg(not(unix))]
             {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOSYS);
+                    r.fail(libc::ENOSYS);
                 }
                 return;
             }
@@ -3115,7 +3030,7 @@ impl FsInner {
             {
                 let _ = fs::remove_file(&raw_child);
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
                 return;
             }
@@ -3125,16 +3040,16 @@ impl FsInner {
                 Err(err) => {
                     let errno = io_err_to_errno(&err);
                     if let Some(r) = guard.take() {
-                        r.error(errno);
+                        r.fail(errno);
                     }
                     return;
                 }
             };
 
             let ino = self.inodes.write().get_or_insert_ino(child_path);
-            let attr = self.build_file_attr(ino, &raw_child, &meta);
+            let attr = self.build_file_attr(ino, &meta);
             if let Some(r) = guard.take() {
-                r.entry(&TTL, &attr, 0);
+                r.entry(&TTL, &attr, Generation(0));
             }
         });
     }
@@ -3144,7 +3059,7 @@ impl FsInner {
             Some(p) => p,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::ENOENT);
+                    r.fail(libc::ENOENT);
                 }
                 return;
             }
@@ -3156,7 +3071,7 @@ impl FsInner {
             Ok(p) => p,
             Err(e) => {
                 if let Some(r) = guard.take() {
-                    r.error(e);
+                    r.fail(e);
                 }
                 return;
             }
@@ -3172,7 +3087,7 @@ impl FsInner {
             Err(err) => {
                 let errno = io_err_to_errno(&err);
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
                 return;
             }
@@ -3182,7 +3097,7 @@ impl FsInner {
             Some(s) => s,
             None => {
                 if let Some(r) = guard.take() {
-                    r.error(libc::EIO);
+                    r.fail(libc::EIO);
                 }
                 return;
             }
@@ -3192,7 +3107,7 @@ impl FsInner {
             Ok(id) => id,
             Err(errno) => {
                 if let Some(r) = guard.take() {
-                    r.error(errno);
+                    r.fail(errno);
                 }
                 return;
             }
@@ -3203,7 +3118,7 @@ impl FsInner {
                 Ok(s) => s,
                 Err(_) => {
                     if let Some(r) = guard.take() {
-                        r.error(libc::EIO);
+                        r.fail(libc::EIO);
                     }
                     return;
                 }
@@ -3214,177 +3129,6 @@ impl FsInner {
         }
         plain_target.zeroize();
     }
-}
-
-/// Upgrades a Format v2 file to Format v3 atomically, verifying all existing v2 chunks before modifying anything.
-pub fn ensure_v3_file_direct(
-    engine: &CryptoEngine,
-    file: &mut File,
-    raw_path: &Path,
-) -> Result<(), i32> {
-    let raw_len = file.metadata().map_err(|e| io_err_to_errno(&e))?.len();
-    if raw_len == 0 {
-        let (hdr, _) = engine.create_v3_header();
-        file.seek(SeekFrom::Start(0))
-            .map_err(|e| io_err_to_errno(&e))?;
-        file.write_all(&hdr).map_err(|e| io_err_to_errno(&e))?;
-        file.set_len(HEADER_SIZE_V3 as u64)
-            .map_err(|e| io_err_to_errno(&e))?;
-        file.sync_data().map_err(|e| io_err_to_errno(&e))?;
-        return Ok(());
-    }
-
-    if raw_len >= 4 {
-        let mut magic = [0u8; 4];
-        file.seek(SeekFrom::Start(0))
-            .map_err(|e| io_err_to_errno(&e))?;
-        if file.read_exact(&mut magic).is_ok() && &magic == MAGIC_V3 {
-            return Ok(());
-        }
-    }
-
-    if raw_len < HEADER_SIZE_V2 as u64 {
-        return Err(libc::EIO);
-    }
-
-    let payload_len = raw_len - HEADER_SIZE_V2 as u64;
-    let rem = payload_len % (CHUNK_CIPHER_SIZE_V2 as u64);
-    if rem >= 1 && rem <= MAC_SIZE as u64 {
-        return Err(libc::EIO);
-    }
-
-    let mut base_nonce = [0u8; HEADER_SIZE_V2];
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| io_err_to_errno(&e))?;
-    file.read_exact(&mut base_nonce)
-        .map_err(|e| io_err_to_errno(&e))?;
-
-    let plain_total = CryptoEngine::calculate_plain_size(raw_len);
-    let total_chunks = if plain_total == 0 {
-        0
-    } else {
-        (plain_total - 1) / (CHUNK_PLAIN_SIZE as u64) + 1
-    };
-
-    // Pass 1 — Verification: verify every v2 chunk MAC and zeroize plaintext immediately.
-    for chunk_idx in 0..total_chunks {
-        let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset(chunk_idx);
-        let avail = (raw_len - cipher_offset) as usize;
-        let cipher_len = std::cmp::min(avail, CHUNK_CIPHER_SIZE_V2);
-        if cipher_len < MAC_SIZE {
-            return Err(libc::EIO);
-        }
-        let mut cipher_buf = vec![0u8; cipher_len];
-        file.seek(SeekFrom::Start(cipher_offset))
-            .map_err(|e| io_err_to_errno(&e))?;
-        file.read_exact(&mut cipher_buf)
-            .map_err(|e| io_err_to_errno(&e))?;
-
-        let chunk_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, chunk_idx);
-        let mut plain_chunk = Zeroizing::new(
-            engine
-                .decrypt_chunk(&chunk_nonce, &cipher_buf)
-                .map_err(|_| libc::EIO)?,
-        );
-        plain_chunk.zeroize();
-    }
-
-    // Pass 2 — Streaming Write: write 64-byte v3 header and stream each chunk directly to disk.
-    let (v3_header, file_id) = engine.create_v3_header();
-
-    let rand_val = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = raw_path.with_extension(format!("aks3.tmp.{}.{}", std::process::id(), rand_val));
-    let write_res = (|| -> Result<(), i32> {
-        let mut tmp = open_raw_create(&tmp_path, true, None).map_err(|e| io_err_to_errno(&e))?;
-
-        tmp.write_all(&v3_header).map_err(|e| io_err_to_errno(&e))?;
-
-        for chunk_idx in 0..total_chunks {
-            let cipher_offset = CryptoEngine::chunk_offset_to_cipher_offset(chunk_idx);
-            let avail = (raw_len - cipher_offset) as usize;
-            let cipher_len = std::cmp::min(avail, CHUNK_CIPHER_SIZE_V2);
-            let mut cipher_buf = vec![0u8; cipher_len];
-            file.seek(SeekFrom::Start(cipher_offset))
-                .map_err(|e| io_err_to_errno(&e))?;
-            file.read_exact(&mut cipher_buf)
-                .map_err(|e| io_err_to_errno(&e))?;
-
-            let chunk_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, chunk_idx);
-            let mut plain_chunk = Zeroizing::new(
-                engine
-                    .decrypt_chunk(&chunk_nonce, &cipher_buf)
-                    .map_err(|_| libc::EIO)?,
-            );
-
-            let is_last = (chunk_idx + 1) == total_chunks;
-            let cipher_chunk = engine
-                .encrypt_chunk_v3(&file_id, chunk_idx, is_last, &plain_chunk)
-                .map_err(|_| libc::EIO)?;
-            plain_chunk.zeroize();
-
-            tmp.write_all(&cipher_chunk)
-                .map_err(|e| io_err_to_errno(&e))?;
-        }
-
-        tmp.sync_all().map_err(|e| io_err_to_errno(&e))?;
-        fs::rename(&tmp_path, raw_path).map_err(|e| io_err_to_errno(&e))?;
-        let reopened = open_raw_readwrite(raw_path, false).map_err(|e| io_err_to_errno(&e))?;
-        *file = reopened;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return write_res;
-    }
-
-    Ok(())
-}
-
-/// Recursively traverses directory and migrates all Format v2 files to Format v3
-pub fn migrate_directory_v2_to_v3(
-    engine: &CryptoEngine,
-    dir: &Path,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    let mut count = 0;
-    let dir_meta = fs::symlink_metadata(dir)?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Ok(0);
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            count += migrate_directory_v2_to_v3(engine, &path)?;
-        } else if meta.is_file() {
-            let mut file = match open_raw_readwrite(&path, false) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            let raw_len = file.metadata()?.len();
-            if raw_len >= 4 {
-                let mut magic = [0u8; 4];
-                if file.read_exact(&mut magic).is_ok() && &magic == MAGIC_V3 {
-                    continue; // Already v3
-                }
-            }
-            if ensure_v3_file_direct(engine, &mut file, &path).is_ok() {
-                count += 1;
-                info!("Migrated {:?} to Format v3", path);
-            }
-        }
-    }
-    Ok(count)
 }
 
 /// Filesystem implementation translating decrypted FUSE requests to RAW_MOUNT_PATH
@@ -3419,7 +3163,11 @@ impl EncryptedFs {
 
         Self { inner }
     }
+}
 
+/// Shortcuts to the inner implementation used by the tests
+#[cfg(test)]
+impl EncryptedFs {
     pub fn new_for_test(engine: CryptoEngine, raw_root: PathBuf) -> Self {
         Self::new(engine, raw_root, false, 15)
     }
@@ -3460,277 +3208,250 @@ impl EncryptedFs {
     }
 }
 
+// Runs on the session thread: every handler only converts its arguments and hands over to the worker pool
 impl Filesystem for EncryptedFs {
-    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
-        self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_statfs(guard);
-        });
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        self.inner
+            .dispatch(reply, move |guard, inner| inner.do_statfs(guard));
     }
 
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let name_str = match name.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let Some(name) = name.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_lookup(parent, &name_str, guard);
+            inner.do_lookup(parent.0, &name, guard);
         });
     }
 
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyAttr) {
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_getattr(ino, guard);
+            inner.do_getattr(ino.0, guard);
         });
     }
 
     fn setattr(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<TimeOrNow>,
-        mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
-        fh: Option<u64>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<u32>,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        changes: SetAttr,
+        fh: Option<FileHandle>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_setattr(ino, fh, mode, size, atime, mtime, guard);
+            inner.do_setattr(
+                ino.0,
+                fh.map(|h| h.0),
+                changes.mode.map(|m| u32::from(m.bits())),
+                changes.size,
+                changes.atime,
+                changes.mtime,
+                guard,
+            );
         });
     }
 
     fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         reply: ReplyDirectory,
     ) {
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_readdir(ino, offset, guard);
+            inner.do_readdir(ino.0, offset, guard);
         });
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_open(ino, flags, guard);
+            inner.do_open(ino.0, flags.0, guard);
         });
     }
 
     fn read(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
         size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        if offset < 0 {
-            reply.error(libc::EINVAL);
-            return;
-        }
-
-        let offset_u64 = offset as u64;
-        let size_usize = size as usize;
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_read(ino, fh, offset_u64, size_usize, guard);
+            inner.do_read(ino.0, fh.0, offset, size as usize, guard);
         });
     }
 
     fn write(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
         data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        if offset < 0 {
-            reply.error(libc::EINVAL);
-            return;
-        }
-
-        let offset_u64 = offset as u64;
-        let data_vec = data.to_vec();
+        let data = data.to_vec();
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_write(ino, fh, offset_u64, data_vec, guard);
+            inner.do_write(ino.0, fh.0, offset, data, guard);
         });
     }
 
     fn create(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
-        flags: i32,
+        mode: Mode,
+        umask: Mode,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        let name_str = match name.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+        let Some(name) = name.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-
+        let (mode, umask) = (u32::from(mode.bits()), u32::from(umask.bits()));
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_create(parent, &name_str, mode, umask, flags, guard);
+            inner.do_create(parent.0, &name, mode, umask, flags.0, guard);
         });
     }
 
     fn mkdir(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        mode: Mode,
+        umask: Mode,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let name_str = match name.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+        let Some(name) = name.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-
+        let (mode, umask) = (u32::from(mode.bits()), u32::from(umask.bits()));
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_mkdir(parent, &name_str, mode, umask, guard);
+            inner.do_mkdir(parent.0, &name, mode, umask, guard);
         });
     }
 
-    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let name_str = match name.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let Some(name) = name.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_unlink(parent, &name_str, guard);
+            inner.do_unlink(parent.0, &name, guard);
         });
     }
 
-    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        let name_str = match name.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let Some(name) = name.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_rmdir(parent, &name_str, guard);
+            inner.do_rmdir(parent.0, &name, guard);
         });
     }
 
     fn rename(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        parent: INodeNo,
         name: &OsStr,
-        newparent: u64,
+        newparent: INodeNo,
         newname: &OsStr,
-        flags: u32,
+        flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        let name_str = match name.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+        let Some(name) = name.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-        let newname_str = match newname.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+        let Some(newname) = newname.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_rename(parent, &name_str, newparent, &newname_str, flags, guard);
+            inner.do_rename(parent.0, &name, newparent.0, &newname, flags.bits(), guard);
         });
     }
 
     fn symlink(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        parent: INodeNo,
         link_name: &OsStr,
         target: &Path,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let link_name_str = match link_name.to_str() {
-            Some(s) => s.to_string(),
-            None => {
-                reply.error(libc::EINVAL);
-                return;
-            }
+        let Some(link_name) = link_name.to_str().map(str::to_string) else {
+            reply.fail(libc::EINVAL);
+            return;
         };
-        let target_path = target.to_path_buf();
+        let target = target.to_path_buf();
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_symlink(parent, &link_name_str, &target_path, guard);
+            inner.do_symlink(parent.0, &link_name, &target, guard);
         });
     }
 
-    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_readlink(ino, guard);
+            inner.do_readlink(ino.0, guard);
         });
     }
 
     fn flush(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        _fh: u64,
-        _lock_owner: u64,
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
         reply.ok();
     }
 
     fn fsync(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        fh: u64,
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
         self.inner.dispatch(reply, move |guard, inner| {
-            if let Some(file_arc) = inner.handles.get(fh) {
+            if let Some(file_arc) = inner.handles.get(fh.0) {
                 let file = file_arc.lock();
                 if file.sync_data().is_err() {
                     if let Some(r) = guard.take() {
-                        r.error(libc::EIO);
+                        r.fail(libc::EIO);
                     }
                     return;
                 }
@@ -3742,18 +3463,57 @@ impl Filesystem for EncryptedFs {
     }
 
     fn release(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        fh: u64,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.inner.handles.remove(fh);
+        self.inner.handles.remove(fh.0);
         reply.ok();
     }
+}
+
+/// Mounts the filesystem for the current user only and serves it until it is unmounted.
+///
+/// `AutoUnmount` without `allow_other` needs fusermount3 3.15 or later. Older helpers fall back to
+/// `allow_other`, which requires `user_allow_other` in /etc/fuse.conf; fuser then still refuses every
+/// user except the owner and root.
+fn mount_vault(vault: EncryptedFs, mount_path: &Path) -> std::io::Result<()> {
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName("mycloud".to_string()),
+        MountOption::AutoUnmount,
+        MountOption::DefaultPermissions,
+    ];
+    config.acl = SessionACL::Owner;
+
+    let retry = EncryptedFs {
+        inner: vault.inner.clone(),
+    };
+    let session = match fuser::Session::new(vault, mount_path, &config) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            warn!("Mounting without allow_other is not supported here ({e}); using allow_other");
+            config.acl = SessionACL::RootAndOwner;
+            fuser::Session::new(retry, mount_path, &config).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}. This system's fusermount3 is older than 3.15, so \
+                         'user_allow_other' must be enabled in /etc/fuse.conf"
+                    ),
+                )
+            })?
+        }
+        other => {
+            drop(retry);
+            other?
+        }
+    };
+    session.run()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -3812,19 +3572,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("No encryption key provided. mycloud-fuse requires a key via --key-stdin (or --key-hex in debug mode).".into());
     };
 
-    if args.migrate_v3 {
-        info!(
-            "Running offline Format v2 -> v3 migration on {:?}",
-            raw_path
-        );
-        let count = migrate_directory_v2_to_v3(&engine, &raw_path)?;
-        info!(
-            "Migration completed successfully. {} files upgraded to Format v3.",
-            count
-        );
-        return Ok(());
-    }
-
     let fs = EncryptedFs::new(
         engine,
         raw_path,
@@ -3849,14 +3596,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let options = vec![
-        MountOption::FSName("mycloud".to_string()),
-        MountOption::AutoUnmount,
-        MountOption::DefaultPermissions,
-    ];
-
     info!("Mounting FUSE filesystem at {:?}", mount_path);
-    fuser::mount2(fs, &mount_path, &options)?;
+    mount_vault(fs, &mount_path)?;
 
     Ok(())
 }
@@ -3865,6 +3606,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use mycloud_crypto::CHUNK_NONCE_SIZE_V3;
+    use mycloud_crypto::MAGIC_V3;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -3984,7 +3726,7 @@ mod tests {
         }
 
         impl ReplyError for MockReply {
-            fn error(self, err: i32) {
+            fn fail(self, err: i32) {
                 self.call_count.fetch_add(1, Ordering::SeqCst);
                 *self.last_err.lock() = Some(err);
             }
@@ -4002,7 +3744,7 @@ mod tests {
 
             let first_take = guard.take();
             assert!(first_take.is_some());
-            first_take.unwrap().error(libc::EIO);
+            first_take.unwrap().fail(libc::EIO);
 
             // Second take is None
             let second_take = guard.take();
@@ -4030,7 +3772,7 @@ mod tests {
 
             // Timeout fires
             if let Some(r) = cell.lock().take() {
-                r.error(libc::ETIMEDOUT);
+                r.fail(libc::ETIMEDOUT);
             }
 
             // Worker tries to take
@@ -4309,78 +4051,6 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_to_v3_auto_migration_and_cli() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("mycloud_test_v2_migration_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        let engine = CryptoEngine::from_key([0x99; 32]);
-        let fs_inst =
-            EncryptedFs::new_for_test(CryptoEngine::from_key([0x99; 32]), temp_dir.clone());
-        let raw_file = temp_dir.join("v2_file.bin");
-
-        // Construct 70,000 bytes v2 file manually
-        let base_nonce = CryptoEngine::generate_base_nonce();
-        let chunk0_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, 0);
-        let chunk1_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, 1);
-
-        let mut orig_data = vec![0u8; 70000];
-        for (i, b) in orig_data.iter_mut().enumerate() {
-            *b = (i % 251) as u8;
-        }
-
-        let c0 = engine
-            .encrypt_chunk(&chunk0_nonce, &orig_data[..65536])
-            .unwrap();
-        let c1 = engine
-            .encrypt_chunk(&chunk1_nonce, &orig_data[65536..])
-            .unwrap();
-
-        let mut v2_raw = Vec::new();
-        v2_raw.extend_from_slice(&base_nonce);
-        v2_raw.extend_from_slice(&c0);
-        v2_raw.extend_from_slice(&c1);
-        fs::write(&raw_file, &v2_raw).unwrap();
-
-        // 1. Verify v2 backward compatible read
-        let read_v2 = fs_inst.read_payload(&raw_file, 0, 70000).unwrap();
-        assert_eq!(read_v2, orig_data);
-
-        // 2. Partial write automatically upgrades to Format v3
-        let patch = b"v3-migration-patch";
-        fs_inst.write_payload(&raw_file, 100, patch).unwrap();
-
-        let raw_v3 = fs::read(&raw_file).unwrap();
-        assert_eq!(
-            &raw_v3[0..4],
-            MAGIC_V3,
-            "File must be upgraded to Format v3"
-        );
-
-        let read_v3 = fs_inst.read_payload(&raw_file, 0, 70000).unwrap();
-        let mut expected = orig_data.clone();
-        expected[100..100 + patch.len()].copy_from_slice(patch);
-        assert_eq!(read_v3, expected);
-
-        // 3. Test migrate_directory_v2_to_v3 on another v2 file
-        let sub_dir = temp_dir.join("subdir");
-        fs::create_dir_all(&sub_dir).unwrap();
-        let sub_file = sub_dir.join("another_v2.bin");
-        fs::write(&sub_file, &v2_raw).unwrap();
-
-        let migrated_count = migrate_directory_v2_to_v3(&engine, &temp_dir).unwrap();
-        assert_eq!(migrated_count, 1, "Should have migrated 1 v2 file");
-
-        let sub_raw = fs::read(&sub_file).unwrap();
-        assert_eq!(&sub_raw[0..4], MAGIC_V3);
-        let sub_read = fs_inst.read_payload(&sub_file, 0, 70000).unwrap();
-        assert_eq!(sub_read, orig_data);
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
     fn test_v3_randomized_reference_model() {
         struct XorShift64(u64);
         impl XorShift64 {
@@ -4582,29 +4252,6 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
-    #[test]
-    fn test_circuit_breaker_cooldown() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "mycloud_test_circuit_breaker_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        let health = RawMountHealth::new(temp_dir.clone(), false);
-        assert!(health.is_healthy());
-
-        health.mark_unhealthy();
-        // Immediately after mark_unhealthy, must be false
-        assert!(!health.is_healthy());
-
-        // Even after 100ms, cooldown keeps it false
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!health.is_healthy());
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
     // ==========================================
     // Stage 5 Mandatory Tests (ADIM 3)
     // ==========================================
@@ -4741,7 +4388,7 @@ mod tests {
 
         // Symlink metadata check
         let meta = fs::symlink_metadata(&raw_link).unwrap();
-        let attr = fs_inst.inner.build_file_attr(200, &raw_link, &meta);
+        let attr = fs_inst.inner.build_file_attr(200, &meta);
         assert_eq!(attr.kind, FileType::Symlink);
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -4797,7 +4444,7 @@ mod tests {
 
         // Verify build_file_attr reflects 0o750 and timestamp
         let meta = fs::symlink_metadata(&raw_file).unwrap();
-        let attr = fs_inst.inner.build_file_attr(300, &raw_file, &meta);
+        let attr = fs_inst.inner.build_file_attr(300, &meta);
 
         #[cfg(unix)]
         assert_eq!(attr.perm, 0o750, "File permissions must match 0o750");
@@ -5373,7 +5020,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(attr.perm & 0o777, 0o640 & !0o027);
-        let ino = attr.ino;
+        let ino = attr.ino.0;
         fs_inst.inner.handles.remove(fh1);
 
         // Write content to posix.txt
@@ -5449,7 +5096,7 @@ mod tests {
         let (src_attr, fh_s) = fs_inst
             .inner
             .create_inner(
-                dir_attr.ino,
+                dir_attr.ino.0,
                 "src.txt",
                 0o644,
                 0o022,
@@ -5460,7 +5107,7 @@ mod tests {
         let (dst_attr, fh_d) = fs_inst
             .inner
             .create_inner(
-                dir_attr.ino,
+                dir_attr.ino.0,
                 "dst.txt",
                 0o644,
                 0o022,
@@ -5479,9 +5126,9 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert_eq!(
             fs_inst.inner.rename_inner(
-                dir_attr.ino,
+                dir_attr.ino.0,
                 "src.txt",
-                dir_attr.ino,
+                dir_attr.ino.0,
                 "dst.txt",
                 libc::RENAME_NOREPLACE,
             ),
@@ -5490,11 +5137,16 @@ mod tests {
 
         fs_inst
             .inner
-            .rename_inner(dir_attr.ino, "src.txt", dir_attr.ino, "dst.txt", 0)
+            .rename_inner(dir_attr.ino.0, "src.txt", dir_attr.ino.0, "dst.txt", 0)
             .unwrap();
-        assert!(fs_inst.inner.inodes.read().get_path(dst_attr.ino).is_none());
+        assert!(fs_inst
+            .inner
+            .inodes
+            .read()
+            .get_path(dst_attr.ino.0)
+            .is_none());
         assert_eq!(
-            fs_inst.inner.inodes.read().get_path(src_attr.ino),
+            fs_inst.inner.inodes.read().get_path(src_attr.ino.0),
             Some(PathBuf::from("work/dst.txt"))
         );
 
@@ -5513,10 +5165,82 @@ mod tests {
             .unwrap();
         let dst_attr_after = fs_inst
             .inner
-            .setattr_inner(src_attr.ino, None, None, None, None, None)
+            .setattr_inner(src_attr.ino.0, None, None, None, None, None)
             .unwrap();
         assert_eq!(dst_attr_after.perm & 0o777, 0o644);
 
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_missing_diriv_in_nonempty_dir_is_never_regenerated() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_lost_diriv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let key = [0xC7; 32];
+        let first = EncryptedFs::new_for_test(CryptoEngine::from_key(key), temp_dir.clone());
+        let raw_file = first
+            .inner
+            .to_raw_path_for_write(Path::new("docs/a.txt"))
+            .err();
+        assert_eq!(raw_file, Some(libc::ENOENT)); // parent must exist first
+        first
+            .inner
+            .mkdir_inner(FUSE_ROOT_ID, "docs", 0o755, 0)
+            .unwrap();
+        let raw_file = first
+            .inner
+            .to_raw_path_for_write(Path::new("docs/a.txt"))
+            .unwrap();
+        first.write_payload(&raw_file, 0, b"secret").unwrap();
+
+        let raw_docs = raw_file.parent().unwrap().to_path_buf();
+        let diriv = raw_docs.join(DIRIV_FILENAME);
+        let saved = fs::read(&diriv).unwrap();
+        fs::remove_file(&diriv).unwrap();
+
+        // A fresh process has no cached identity
+        let second = EncryptedFs::new_for_test(CryptoEngine::from_key(key), temp_dir.clone());
+        for create in [false, true] {
+            assert_eq!(
+                second
+                    .inner
+                    .get_or_create_dir_id(&raw_docs, Path::new("docs"), create),
+                Err(libc::EIO)
+            );
+        }
+        assert!(!diriv.exists());
+
+        // Once the identity file arrives, everything is readable again
+        fs::write(&diriv, saved).unwrap();
+        let found = second.inner.to_raw_path(Path::new("docs/a.txt")).unwrap();
+        assert_eq!(second.read_payload(&found, 0, 16).unwrap(), b"secret");
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_damaged_or_foreign_file_never_looks_empty() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("mycloud_test_damaged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let fs_inst =
+            EncryptedFs::new_for_test(CryptoEngine::from_key([0x5C; 32]), temp_dir.clone());
+        let raw = temp_dir.join("f");
+
+        // Too short for a header, header with a torn chunk, and a plausible size without the AKS3 header
+        for len in [1usize, 40, HEADER_SIZE_V3 + 10, HEADER_SIZE_V3 + 500] {
+            fs::write(&raw, vec![0xEE; len]).unwrap();
+            let meta = fs::symlink_metadata(&raw).unwrap();
+            assert!(fs_inst.inner.build_file_attr(7, &meta).size > 0, "{len}");
+            assert_eq!(fs_inst.read_payload(&raw, 0, 64), Err(libc::EIO), "{len}");
+            assert_eq!(
+                fs_inst.write_payload(&raw, 0, b"x"),
+                Err(libc::EIO),
+                "{len}"
+            );
+        }
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -328,12 +328,11 @@ impl GuiState {
             return Err("Daemon socket does not exist (offline)".to_string());
         }
 
-        let timeout_dur =
-            if cmd.contains("TriggerDriveAuth") || cmd.contains("ConfigureCloudProvider") {
-                std::time::Duration::from_secs(180)
-            } else {
-                std::time::Duration::from_secs(30)
-            };
+        let timeout_dur = if cmd.contains("ConfigureCloudProvider") {
+            std::time::Duration::from_secs(180)
+        } else {
+            std::time::Duration::from_secs(30)
+        };
 
         tokio::time::timeout(timeout_dur, async {
             let mut stream = UnixStream::connect(&self.socket_path)
@@ -503,54 +502,6 @@ pub mod commands {
                     .map_err(|e| format!("JSON parse error: {e}"))?;
                 match parsed {
                     DaemonIpcResponse::Ok(msg) => Ok(msg),
-                    DaemonIpcResponse::Err(e) => Err(e),
-                    _ => Err("Unexpected response type from daemon".to_string()),
-                }
-            }
-            Err(e) => Err(format!("Failed to contact daemon: {e}")),
-        }
-    }
-
-    /// Triggers Google Drive OAuth authorization via rclone
-    #[tauri::command]
-    pub async fn trigger_drive_auth(
-        state: tauri::State<'_, Arc<GuiState>>,
-    ) -> Result<String, String> {
-        match state.query_daemon("{\"cmd\":\"TriggerDriveAuth\"}").await {
-            Ok(raw_json) => {
-                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
-                    .map_err(|e| format!("JSON parse error: {e}"))?;
-                match parsed {
-                    DaemonIpcResponse::Ok(msg) => Ok(msg),
-                    DaemonIpcResponse::Err(e) => Err(e),
-                    _ => Err("Unexpected response type from daemon".to_string()),
-                }
-            }
-            Err(e) => Err(format!("Failed to contact daemon: {e}")),
-        }
-    }
-
-    /// Initializes cryptographic vault with master password
-    #[tauri::command]
-    pub async fn initialize_vault(
-        password: String,
-        state: tauri::State<'_, Arc<GuiState>>,
-    ) -> Result<String, String> {
-        let cmd = serde_json::to_string(&serde_json::json!({
-            "cmd": "InitializeVault",
-            "data": password
-        }))
-        .map_err(|e| e.to_string())?;
-
-        match state.query_daemon(&cmd).await {
-            Ok(raw_json) => {
-                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
-                    .map_err(|e| format!("JSON parse error: {e}"))?;
-                match parsed {
-                    DaemonIpcResponse::Ok(msg) => {
-                        state.update_tray_state(&SyncState::Locked);
-                        Ok(msg)
-                    }
                     DaemonIpcResponse::Err(e) => Err(e),
                     _ => Err("Unexpected response type from daemon".to_string()),
                 }
@@ -1219,36 +1170,6 @@ pub mod commands {
         }
     }
 
-    /// Sets custom Google Drive API credentials
-    #[tauri::command]
-    pub async fn set_drive_api_credentials(
-        client_id: String,
-        client_secret: String,
-        state: tauri::State<'_, Arc<GuiState>>,
-    ) -> Result<String, String> {
-        let cmd = serde_json::to_string(&serde_json::json!({
-            "cmd": "SetDriveApiCredentials",
-            "data": {
-                "client_id": client_id,
-                "client_secret": client_secret
-            }
-        }))
-        .map_err(|e| e.to_string())?;
-
-        match state.query_daemon(&cmd).await {
-            Ok(raw_json) => {
-                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
-                    .map_err(|e| format!("JSON parse error: {e}"))?;
-                match parsed {
-                    DaemonIpcResponse::Ok(msg) => Ok(msg),
-                    DaemonIpcResponse::Err(e) => Err(e),
-                    _ => Err("Unexpected response type from daemon".to_string()),
-                }
-            }
-            Err(e) => Err(format!("Failed to contact daemon: {e}")),
-        }
-    }
-
     /// Retrieves Trash lifecycle and mass-deletion threshold settings
     #[tauri::command]
     pub async fn get_storage_safety_settings(
@@ -1414,8 +1335,8 @@ pub mod commands {
         if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err("Invalid URL".to_string());
         }
-        if trimmed == "https://github.com/Akcali/Aksync"
-            || trimmed.starts_with("https://github.com/Akcali/Aksync/")
+        if trimmed == "https://github.com/wamuufan/Aksync"
+            || trimmed.starts_with("https://github.com/wamuufan/Aksync/")
         {
             Ok(trimmed.to_string())
         } else {
@@ -1483,10 +1404,10 @@ pub mod commands {
     pub fn get_about_info() -> AboutInfoPayload {
         AboutInfoPayload {
             app_name: "AkSync".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: env!("CARGO_PKG_VERSION_MAJOR").to_string(),
             authors: "Akcali & AkSync Contributors".to_string(),
             license: "BSD-2-Clause".to_string(),
-            repository_url: "https://github.com/Akcali/Aksync".to_string(),
+            repository_url: "https://github.com/wamuufan/Aksync".to_string(),
             rustc_version: env!("AKSYNC_RUSTC_VERSION").to_string(),
             build_timestamp: env!("AKSYNC_BUILD_TIMESTAMP").to_string(),
             target_triple: env!("AKSYNC_TARGET_TRIPLE").to_string(),
@@ -1498,8 +1419,9 @@ pub mod commands {
     /// Queries GitHub Releases on explicit user request to check for a newer AkSync release
     #[tauri::command]
     pub async fn check_for_updates() -> Result<UpdateCheckPayload, String> {
-        let current_version = env!("CARGO_PKG_VERSION").to_string();
-        let fallback_releases_url = "https://github.com/Akcali/Aksync/releases".to_string();
+        // Releases are tagged with the major version only: v5, v6, ...
+        let current_version = env!("CARGO_PKG_VERSION_MAJOR").to_string();
+        let fallback_releases_url = "https://github.com/wamuufan/Aksync/releases".to_string();
 
         let output = tokio::process::Command::new("curl")
             .args([
@@ -1512,7 +1434,7 @@ pub mod commands {
                 "Accept: application/vnd.github+json",
                 "-H",
                 "User-Agent: AkSync-UpdateChecker",
-                "https://api.github.com/repos/Akcali/Aksync/releases/latest",
+                "https://api.github.com/repos/wamuufan/Aksync/releases/latest",
             ])
             .kill_on_drop(true)
             .output()
@@ -2512,8 +2434,6 @@ pub fn run() {
             commands::check_setup_status,
             commands::get_cloud_provider_status,
             commands::configure_cloud_provider,
-            commands::trigger_drive_auth,
-            commands::initialize_vault,
             commands::unlock_vault,
             commands::get_transfer_stats,
             commands::toggle_pause,
@@ -2530,7 +2450,6 @@ pub fn run() {
             commands::get_sync_hidden_files,
             commands::set_sync_hidden_files,
             commands::get_drive_api_credentials,
-            commands::set_drive_api_credentials,
             commands::get_storage_safety_settings,
             commands::set_storage_safety_settings,
             commands::get_network_settings,
@@ -2631,22 +2550,21 @@ mod tests {
 
     #[test]
     fn test_is_newer_version() {
-        assert!(commands::is_newer_version("0.1.0", "v0.2.0"));
-        assert!(commands::is_newer_version("0.1.0", "0.1.1"));
-        assert!(commands::is_newer_version("0.9.9", "v1.0.0"));
-        assert!(!commands::is_newer_version("0.1.0", "v0.1.0"));
-        assert!(!commands::is_newer_version("0.2.0", "0.1.9"));
-        assert!(!commands::is_newer_version("0.2.0", "invalid"));
+        assert!(commands::is_newer_version("5", "v6"));
+        assert!(commands::is_newer_version("9", "v10"));
+        assert!(!commands::is_newer_version("5", "v5"));
+        assert!(!commands::is_newer_version("5", "v4"));
+        assert!(!commands::is_newer_version("5", "invalid"));
     }
 
     #[test]
     fn test_open_external_url_allowlist() {
-        assert!(commands::validate_external_url("https://github.com/Akcali/Aksync").is_ok());
+        assert!(commands::validate_external_url("https://github.com/wamuufan/Aksync").is_ok());
         assert!(commands::validate_external_url(
-            "https://github.com/Akcali/Aksync/releases/tag/v0.2.0"
+            "https://github.com/wamuufan/Aksync/releases/tag/v0.2.0"
         )
         .is_ok());
-        assert!(commands::validate_external_url("https://github.com/Akcali/AksyncEvil").is_err());
+        assert!(commands::validate_external_url("https://github.com/wamuufan/AksyncEvil").is_err());
         assert!(commands::validate_external_url("https://example.com/").is_err());
         assert!(commands::validate_external_url("file:///etc/passwd").is_err());
         assert!(commands::validate_external_url("javascript:alert(1)").is_err());

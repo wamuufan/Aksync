@@ -4,40 +4,7 @@ pub enum Language {
     Turkish,
 }
 
-#[allow(dead_code)]
 impl Language {
-    pub fn toggle(&self) -> Self {
-        match self {
-            Self::English => Self::Turkish,
-            Self::Turkish => Self::English,
-        }
-    }
-
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::English => "EN",
-            Self::Turkish => "TR",
-        }
-    }
-
-    pub fn brand_subtitle(&self) -> &'static str {
-        match self {
-            Self::English => "Files On-Demand",
-            Self::Turkish => "İsteğe Bağlı Dosyalar",
-        }
-    }
-
-    pub fn e2ee_badge(&self) -> &'static str {
-        "E2EE Active"
-    }
-
-    pub fn sync_status_title(&self) -> &'static str {
-        match self {
-            Self::English => "Synchronization Status",
-            Self::Turkish => "Eşitleme Durumu",
-        }
-    }
-
     pub fn state_setup_required(&self) -> &'static str {
         match self {
             Self::English => "Setup Required",
@@ -87,13 +54,6 @@ impl Language {
         }
     }
 
-    pub fn state_error(&self) -> &'static str {
-        match self {
-            Self::English => "Error",
-            Self::Turkish => "Hata",
-        }
-    }
-
     pub fn vault_locked_title(&self) -> &'static str {
         match self {
             Self::English => "Unlock Encrypted Vault",
@@ -131,48 +91,6 @@ impl Language {
         }
     }
 
-    pub fn upload_speed(&self) -> &'static str {
-        match self {
-            Self::English => "Upload Speed",
-            Self::Turkish => "Yükleme Hızı",
-        }
-    }
-
-    pub fn download_speed(&self) -> &'static str {
-        match self {
-            Self::English => "Download Speed",
-            Self::Turkish => "İndirme Hızı",
-        }
-    }
-
-    pub fn storage_usage(&self) -> &'static str {
-        match self {
-            Self::English => "Cloud Storage",
-            Self::Turkish => "Bulut Depolama",
-        }
-    }
-
-    pub fn files_synced(&self) -> &'static str {
-        match self {
-            Self::English => "Monitored Files",
-            Self::Turkish => "İzlenen Dosyalar",
-        }
-    }
-
-    pub fn pause_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Pause Sync",
-            Self::Turkish => "Eşitlemeyi Duraklat",
-        }
-    }
-
-    pub fn resume_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Resume Sync",
-            Self::Turkish => "Eşitlemeyi Sürdür",
-        }
-    }
-
     pub fn sync_now_btn(&self) -> &'static str {
         match self {
             Self::English => "Sync Now",
@@ -184,62 +102,6 @@ impl Language {
         match self {
             Self::English => "Open Folder",
             Self::Turkish => "Klasörü Aç",
-        }
-    }
-
-    pub fn system_details(&self) -> &'static str {
-        match self {
-            Self::English => "Mount & Security Parameters",
-            Self::Turkish => "Bağlantı ve Güvenlik Parametreleri",
-        }
-    }
-
-    pub fn cipher(&self) -> &'static str {
-        match self {
-            Self::English => "Cipher Suite",
-            Self::Turkish => "Şifreleme Algoritması",
-        }
-    }
-
-    pub fn kdf(&self) -> &'static str {
-        match self {
-            Self::English => "Key Derivation",
-            Self::Turkish => "Anahtar Türetme",
-        }
-    }
-
-    pub fn mount_point(&self) -> &'static str {
-        match self {
-            Self::English => "Target FUSE Mount",
-            Self::Turkish => "Hedef FUSE Bağlantı Noktası",
-        }
-    }
-
-    pub fn cache_path(&self) -> &'static str {
-        match self {
-            Self::English => "Encrypted Cache",
-            Self::Turkish => "Şifreli Önbellek",
-        }
-    }
-
-    pub fn sync_folder(&self) -> &'static str {
-        match self {
-            Self::English => "Local Sync Folder",
-            Self::Turkish => "Yerel Eşitleme Klasörü",
-        }
-    }
-
-    pub fn connected_account(&self) -> &'static str {
-        match self {
-            Self::English => "Cloud Storage (Encrypted)",
-            Self::Turkish => "Bulut Depolama (Şifrelenmiş)",
-        }
-    }
-
-    pub fn open_btn_short(&self) -> &'static str {
-        match self {
-            Self::English => "Open",
-            Self::Turkish => "Aç",
         }
     }
 
@@ -310,27 +172,6 @@ impl Language {
         match self {
             Self::English => "Resume",
             Self::Turkish => "Sürdür",
-        }
-    }
-
-    pub fn sync_folders_title(&self) -> &'static str {
-        match self {
-            Self::English => "Home Folders Sync",
-            Self::Turkish => "Home Klasör Eşitleme",
-        }
-    }
-
-    pub fn sync_folders_desc(&self) -> &'static str {
-        match self {
-            Self::English => "Select user home folders to sync with cloud storage",
-            Self::Turkish => "Bulut depolamaya eşitlenecek kullanıcı klasörlerini seçin",
-        }
-    }
-
-    pub fn sync_folder_target_hint(&self) -> &'static str {
-        match self {
-            Self::English => "Target: Encrypted Vault /home/",
-            Self::Turkish => "Hedef: Şifreli Kasa /home/",
         }
     }
 
@@ -582,27 +423,6 @@ impl Language {
         }
     }
 
-    pub fn wizard_connect_gdrive(&self) -> &'static str {
-        match self {
-            Self::English => "Connect Google Drive",
-            Self::Turkish => "Google Drive'a Bağlan",
-        }
-    }
-
-    pub fn wizard_connecting(&self) -> &'static str {
-        match self {
-            Self::English => "Authorizing via Browser...",
-            Self::Turkish => "Tarayıcı ile Yetkilendiriliyor...",
-        }
-    }
-
-    pub fn wizard_step1_success(&self) -> &'static str {
-        match self {
-            Self::English => "Google Drive connected successfully!",
-            Self::Turkish => "Google Drive başarıyla bağlandı!",
-        }
-    }
-
     pub fn wizard_step2_badge(&self) -> &'static str {
         match self {
             Self::English => "Step 2: Cryptographic Vault",
@@ -656,20 +476,6 @@ impl Language {
         match self {
             Self::English => "Password must be at least 8 characters.",
             Self::Turkish => "Şifre en az 8 karakter olmalıdır.",
-        }
-    }
-
-    pub fn settings_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Settings",
-            Self::Turkish => "Ayarlar",
-        }
-    }
-
-    pub fn settings_title(&self) -> &'static str {
-        match self {
-            Self::English => "Preferences",
-            Self::Turkish => "Ayarlar",
         }
     }
 
@@ -743,41 +549,6 @@ impl Language {
         }
     }
 
-    pub fn settings_accent_color(&self) -> &'static str {
-        match self {
-            Self::English => "Accent Color",
-            Self::Turkish => "Vurgu Rengi",
-        }
-    }
-
-    pub fn accent_system_dynamic(&self) -> &'static str {
-        match self {
-            Self::English => "System Dynamic (GNOME / Plasma)",
-            Self::Turkish => "Sistem Dinamik (GNOME / Plasma)",
-        }
-    }
-
-    pub fn settings_desktop_env(&self) -> &'static str {
-        match self {
-            Self::English => "Detected Desktop",
-            Self::Turkish => "Algılanan Masaüstü",
-        }
-    }
-
-    pub fn settings_fallback_badge(&self) -> &'static str {
-        match self {
-            Self::English => "Standard Adwaita Fallback",
-            Self::Turkish => "Standart Adwaita Güvenli Mod",
-        }
-    }
-
-    pub fn settings_advanced_theme(&self) -> &'static str {
-        match self {
-            Self::English => "Advanced Theme",
-            Self::Turkish => "Gelişmiş Tema",
-        }
-    }
-
     pub fn settings_custom_theme_desc(&self) -> &'static str {
         match self {
             Self::English => "Override system colors manually",
@@ -827,63 +598,10 @@ impl Language {
         }
     }
 
-    pub fn settings_general_section(&self) -> &'static str {
-        match self {
-            Self::English => "General Settings",
-            Self::Turkish => "Genel Ayarlar",
-        }
-    }
-
     pub fn settings_language(&self) -> &'static str {
         match self {
             Self::English => "Interface Language",
             Self::Turkish => "Arayüz Dili",
-        }
-    }
-
-    pub fn settings_startup_launch(&self) -> &'static str {
-        match self {
-            Self::English => "Start minimized at login",
-            Self::Turkish => "Girişte simge durumunda başlat",
-        }
-    }
-
-    pub fn settings_sync_hidden_files(&self) -> &'static str {
-        match self {
-            Self::English => "Sync Hidden Files",
-            Self::Turkish => "Gizli Dosyaları Eşitle",
-        }
-    }
-
-    pub fn settings_sync_hidden_files_desc(&self) -> &'static str {
-        match self {
-            Self::English => {
-                "Upload files and directories starting with a dot (e.g. .directory, .git)"
-            }
-            Self::Turkish => {
-                "Nokta ile başlayan gizli dosya ve klasörleri (.directory vb.) kasaya yükle"
-            }
-        }
-    }
-
-    pub fn settings_advanced_section(&self) -> &'static str {
-        match self {
-            Self::English => "Advanced",
-            Self::Turkish => "Gelişmiş",
-        }
-    }
-
-    pub fn settings_advanced_desc(&self) -> &'static str {
-        match self {
-            Self::English => "Custom Google Drive API & Developer Settings",
-            Self::Turkish => "Özel Google Drive API ve Geliştirici Ayarları",
-        }
-    }
-
-    pub fn settings_custom_api_title(&self) -> &'static str {
-        match self {
-            Self::English => "Custom Google Drive API",
-            Self::Turkish => "Özel Google Drive API",
         }
     }
 
@@ -908,59 +626,10 @@ impl Language {
         }
     }
 
-    pub fn settings_api_save_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Save",
-            Self::Turkish => "Kaydet",
-        }
-    }
-
-    pub fn settings_api_saved_msg(&self) -> &'static str {
-        match self {
-            Self::English => "API credentials saved successfully.",
-            Self::Turkish => "API kimlikleri başarıyla kaydedildi.",
-        }
-    }
-
-    pub fn settings_api_auth_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Authorize with Google",
-            Self::Turkish => "Google ile Yetkilendir",
-        }
-    }
-
-    pub fn settings_api_authorizing_msg(&self) -> &'static str {
-        match self {
-            Self::English => "Opening browser for authorization...",
-            Self::Turkish => "Yetkilendirme için tarayıcı açılıyor...",
-        }
-    }
-
-    pub fn settings_api_auth_success_msg(&self) -> &'static str {
-        match self {
-            Self::English => "Google Drive authorized successfully!",
-            Self::Turkish => "Google Drive yetkilendirmesi başarıyla tamamlandı!",
-        }
-    }
-
-    pub fn settings_api_save_and_auth_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Save & Authorize with Google",
-            Self::Turkish => "Kaydet ve Google ile Yetkilendir",
-        }
-    }
-
     pub fn settings_api_reauth_hint(&self) -> &'static str {
         match self {
             Self::English => "Note: Changing Client ID or Secret requires re-authorizing with Google so your OAuth token matches the new API credentials.",
             Self::Turkish => "Not: Özel API (Client ID / Secret) değiştirdiğinizde, OAuth anahtarının yeni API ile eşleşmesi için Google ile yeniden yetkilendirme yapılır.",
-        }
-    }
-
-    pub fn settings_close_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Done",
-            Self::Turkish => "Tamam",
         }
     }
 
@@ -975,13 +644,6 @@ impl Language {
         match self {
             Self::English => "Next Step",
             Self::Turkish => "Sonraki Adım",
-        }
-    }
-
-    pub fn wizard_connecting_drive(&self) -> &'static str {
-        match self {
-            Self::English => "Connecting to Drive...",
-            Self::Turkish => "Drive'a bağlanılıyor...",
         }
     }
 
@@ -1197,13 +859,6 @@ impl Language {
         }
     }
 
-    pub fn settings_security_section(&self) -> &'static str {
-        match self {
-            Self::English => "Security & Vault",
-            Self::Turkish => "Güvenlik ve Kasa",
-        }
-    }
-
     pub fn settings_change_pw_title(&self) -> &'static str {
         match self {
             Self::English => "Change Master Vault Password",
@@ -1236,13 +891,6 @@ impl Language {
         match self {
             Self::English => "Change Password",
             Self::Turkish => "Şifreyi Değiştir",
-        }
-    }
-
-    pub fn change_pw_header_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Change Password",
-            Self::Turkish => "Şifre Değiştir",
         }
     }
 

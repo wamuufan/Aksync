@@ -2832,7 +2832,7 @@ pub fn App() -> impl IntoView {
                                     let target_profile_str = info_opt.as_ref().map(|i| format!("{} ({})", i.target_triple, i.build_profile)).unwrap_or_else(|| "...".to_string());
                                     let stack_str = info_opt.as_ref().map(|i| i.tech_stack.clone()).unwrap_or_else(|| "...".to_string());
                                     let license_str = info_opt.as_ref().map(|i| i.license.clone()).unwrap_or_else(|| "BSD-2-Clause".to_string());
-                                    let repo_url = info_opt.as_ref().map(|i| i.repository_url.clone()).unwrap_or_else(|| "https://github.com/Akcali/Aksync".to_string());
+                                    let repo_url = info_opt.as_ref().map(|i| i.repository_url.clone()).unwrap_or_else(|| "https://github.com/wamuufan/Aksync".to_string());
 
                                     view! {
                                         <>

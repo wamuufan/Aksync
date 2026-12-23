@@ -210,12 +210,6 @@ pub struct RecoverVaultPayload {
     pub new_password: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct VaultInitPayload {
-    pub message: String,
-    pub recovery_key: String,
-}
-
 /// Storage safety and Trash lifecycle settings payload
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StorageSafetySettingsPayload {
@@ -264,7 +258,6 @@ pub enum IpcCommand {
     GetSyncHiddenFiles,
     SetSyncHiddenFiles(bool),
     GetDriveApiCredentials,
-    SetDriveApiCredentials(DriveApiCredentialsPayload),
     GetStorageSafetySettings,
     SetStorageSafetySettings(StorageSafetySettingsPayload),
     GetNetworkSettings,
@@ -279,8 +272,6 @@ pub enum IpcCommand {
     ClearSyncActivity,
     GetCloudProviderStatus,
     ConfigureCloudProvider(Box<CloudProviderConfigRequest>),
-    TriggerDriveAuth,
-    InitializeVault(String),
     InitializeVaultWithConfig(InitVaultRequest),
     ListRemoteVaults,
     VerifyCloudVaultRecoveryKey(VerifyRecoveryKeyPayload),
@@ -399,7 +390,6 @@ async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
     let rclone_bin = state.rclone_bin.clone();
     let target_mount_path = state.target_mount_path.clone();
     let sync_state = state.sync_state.clone();
-    let opt = state.optimizations.clone();
     let rc_addr = state.rc_addr.clone();
     let rc_user = state.rc_user.clone();
     let rc_pass = state.rc_pass.clone();
@@ -411,9 +401,7 @@ async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
             &selected,
             &custom_folders,
             sync_hidden,
-            opt.sync.transfers,
             &rc_addr,
-            &opt.process.vault_rc_bind_addr,
             &rc_user,
             &rc_pass,
             safety_policy,
@@ -820,73 +808,6 @@ impl IpcServer {
                         client_secret,
                     })
                 }
-                Ok(IpcCommand::SetDriveApiCredentials(mut payload)) => {
-                    let cid = payload.client_id.trim().to_string();
-                    let cs = payload.client_secret.trim().to_string();
-                    if cid.contains('\n')
-                        || cid.contains('\r')
-                        || cid.contains('\0')
-                        || cs.contains('\n')
-                        || cs.contains('\r')
-                        || cs.contains('\0')
-                    {
-                        payload.client_secret.zeroize();
-                        IpcResponse::Err(
-                            "Credentials cannot contain newline or NUL characters".to_string(),
-                        )
-                    } else {
-                        let (cfg_snapshot, remote_name) = {
-                            let mut cfg = state.daemon_config.write().await;
-                            cfg.custom_client_id = if cid.is_empty() {
-                                None
-                            } else {
-                                Some(cid.clone())
-                            };
-                            cfg.custom_client_secret = if cs.is_empty() {
-                                None
-                            } else {
-                                Some(cs.clone())
-                            };
-                            (cfg.clone(), cfg.rclone_remote.clone())
-                        };
-                        let save_res =
-                            save_config_snapshot(cfg_snapshot, state.config_path.clone()).await;
-
-                        if state.rclone_bin != "true" {
-                            info!(
-                                "Updating custom Google Drive API credentials for remote '{}'",
-                                remote_name
-                            );
-                            let conf_path =
-                                crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
-                            let cid_opt = if cid.is_empty() {
-                                None
-                            } else {
-                                Some(cid.as_str())
-                            };
-                            let cs_opt = if cs.is_empty() {
-                                None
-                            } else {
-                                Some(cs.as_str())
-                            };
-                            if let Err(e) = crate::config::update_rclone_conf_keys(
-                                &conf_path,
-                                &remote_name,
-                                &[("client_id", cid_opt), ("client_secret", cs_opt)],
-                            ) {
-                                warn!("Failed to update rclone.conf OAuth credentials: {}", e);
-                            }
-                        }
-
-                        payload.client_secret.zeroize();
-                        match save_res {
-                            Ok(()) => IpcResponse::Ok(
-                                "Google Drive API credentials updated successfully".to_string(),
-                            ),
-                            Err(e) => IpcResponse::Err(e),
-                        }
-                    }
-                }
                 Ok(IpcCommand::GetStorageSafetySettings) => {
                     let cfg = state.daemon_config.read().await;
                     IpcResponse::StorageSafetySettings(StorageSafetySettingsPayload {
@@ -1159,37 +1080,6 @@ impl IpcServer {
                 Ok(IpcCommand::ConfigureCloudProvider(mut req)) => {
                     Self::handle_configure_cloud_provider(&state, &mut req).await
                 }
-                Ok(IpcCommand::TriggerDriveAuth) => {
-                    let (remote_name, root_prefix, custom_id, custom_secret) = {
-                        let cfg = state.daemon_config.read().await;
-                        (
-                            cfg.rclone_remote.clone(),
-                            cfg.rclone_root_prefix.clone(),
-                            cfg.custom_client_id.clone(),
-                            cfg.custom_client_secret.clone(),
-                        )
-                    };
-                    let mut req = CloudProviderConfigRequest {
-                        provider: "drive".to_string(),
-                        remote_name: Some(remote_name),
-                        root_prefix,
-                        client_id: custom_id,
-                        client_secret: custom_secret,
-                        s3_provider: None,
-                        s3_endpoint: None,
-                        s3_region: None,
-                        s3_access_key_id: None,
-                        s3_secret_access_key: None,
-                        webdav_url: None,
-                        webdav_vendor: None,
-                        webdav_user: None,
-                        webdav_password: None,
-                    };
-                    Self::handle_configure_cloud_provider(&state, &mut req).await
-                }
-                Ok(IpcCommand::InitializeVault(password)) => {
-                    Self::handle_initialize_vault(&state, password).await
-                }
                 Ok(IpcCommand::InitializeVaultWithConfig(req)) => {
                     Self::handle_initialize_vault_with_config(&state, req).await
                 }
@@ -1233,9 +1123,11 @@ impl IpcServer {
                             "Cannot pause or resume while vault is locked or setup is required"
                                 .to_string(),
                         ),
-                        SyncState::Error(err) => IpcResponse::Err(format!(
-                            "Cannot change pause state while daemon is in error state: {err}"
-                        )),
+                        SyncState::Error(err) if state.fuse_pid.read().await.is_none() => {
+                            IpcResponse::Err(format!(
+                                "Cannot change pause state while daemon is in error state: {err}"
+                            ))
+                        }
                         _ => {
                             let next = if paused {
                                 SyncState::Paused
@@ -1254,9 +1146,12 @@ impl IpcServer {
                             "Cannot trigger sync while vault is locked or setup is required"
                                 .to_string(),
                         ),
-                        SyncState::Error(err) => IpcResponse::Err(format!(
-                            "Cannot trigger sync while daemon is in error state: {err}"
-                        )),
+                        // With the vault still mounted the error came from a sync run, so allow a retry
+                        SyncState::Error(err) if state.fuse_pid.read().await.is_none() => {
+                            IpcResponse::Err(format!(
+                                "Cannot trigger sync while daemon is in error state: {err}"
+                            ))
+                        }
                         _ => {
                             spawn_sync_from_state(&state).await;
                             IpcResponse::Ok("Sync triggered".to_string())
@@ -1709,141 +1604,6 @@ impl IpcServer {
                 return IpcResponse::Err("Vault is already initialized".to_string());
             }
             cfg.vault_name = v_name;
-            cfg.vault_initialized = true;
-            cfg.vault_salt_base64 = Some(salt_b64);
-            cfg.vault_verification_tag = Some(v_token);
-            cfg.wrapped_dmk = Some(wrapped_dmk);
-            cfg.wrapped_dmk_recovery = Some(wrapped_dmk_recovery);
-            cfg.webdav_password = Some(effective_webdav_pass);
-            cfg.sync_hidden_files = state.optimizations.sync.default_sync_hidden_files;
-            cfg.clone()
-        };
-        if let Err(e) = save_config_snapshot(cfg_snapshot, state.config_path.clone()).await {
-            return IpcResponse::Err(e);
-        }
-
-        {
-            let mut guard = state.master_key.write().await;
-            if let Some(ref old_k) = *guard {
-                munlock_key_slice(old_k);
-            }
-            *guard = None;
-        }
-
-        let _ = state.sync_state.send(SyncState::Locked);
-
-        IpcResponse::Ok(format!(
-            "Vault initialized successfully. Recovery Key: {}",
-            *recovery_key
-        ))
-    }
-
-    async fn handle_initialize_vault(
-        state: &Arc<DaemonSharedState>,
-        mut password: String,
-    ) -> IpcResponse {
-        let _init_guard = state.vault_init_lock.lock().await;
-
-        let is_already_init = {
-            let cfg = state.daemon_config.read().await;
-            cfg.vault_initialized
-        };
-        if is_already_init {
-            password.zeroize();
-            return IpcResponse::Err("Vault is already initialized".to_string());
-        }
-
-        if password.trim().len() < 8 {
-            password.zeroize();
-            return IpcResponse::Err(
-                "Master password must be at least 8 characters long".to_string(),
-            );
-        }
-
-        let salt_bytes = KeyDerivation::generate_salt();
-        let salt_clone = salt_bytes;
-        let pass_clone = password.clone();
-        let kek_res = tokio::task::spawn_blocking(move || {
-            let mut p = pass_clone;
-            let res = KeyDerivation::derive_key(&p, &salt_clone);
-            p.zeroize();
-            res
-        })
-        .await;
-
-        let effective_webdav_pass = {
-            let existing = state.daemon_config.read().await.webdav_password.clone();
-            if let Some(pass) = existing {
-                pass
-            } else if state.rclone_bin != "true" {
-                crate::process::read_kwallet_webdav_password(
-                    "mycloud",
-                    &state.optimizations.process.webdav_bind_addr,
-                    &state.optimizations.process.vault_webdav_bind_addr,
-                )
-                .unwrap_or_else(generate_random_webdav_password)
-            } else {
-                generate_random_webdav_password()
-            }
-        };
-        if state.rclone_bin != "true" {
-            let _ = crate::process::write_htpasswd_file("mycloud", &effective_webdav_pass);
-        }
-
-        password.zeroize();
-
-        let kek = match kek_res {
-            Ok(Ok(k)) => k,
-            Ok(Err(e)) => return IpcResponse::Err(format!("Key derivation failed: {e}")),
-            Err(e) => return IpcResponse::Err(format!("Task execution failed: {e}")),
-        };
-
-        let dmk = KeyDerivation::generate_master_key();
-
-        let wrapped_dmk = match KeyDerivation::wrap_key(&kek, &dmk) {
-            Ok(w) => w,
-            Err(e) => return IpcResponse::Err(format!("Failed to wrap DMK: {e}")),
-        };
-
-        let recovery_key = KeyDerivation::generate_recovery_key();
-        let rec_kek = match KeyDerivation::derive_kek_from_recovery(&recovery_key) {
-            Ok(k) => k,
-            Err(e) => {
-                return IpcResponse::Err(format!("Failed to derive KEK from recovery key: {e}"))
-            }
-        };
-
-        let wrapped_dmk_recovery = match KeyDerivation::wrap_key(&rec_kek, &dmk) {
-            Ok(w) => w,
-            Err(e) => {
-                return IpcResponse::Err(format!("Failed to wrap DMK with recovery key: {e}"))
-            }
-        };
-
-        let engine = CryptoEngine::from_key(*dmk);
-        let v_token = match engine.generate_vault_verification_token() {
-            Ok(t) => t,
-            Err(e) => return IpcResponse::Err(format!("Failed to generate vault token: {e}")),
-        };
-
-        let salt_b64 = base64::engine::general_purpose::STANDARD.encode(salt_bytes);
-        let vault_name = {
-            let cfg = state.daemon_config.read().await;
-            cfg.vault_name.clone()
-        };
-        let meta = CloudVaultMetadata {
-            vault_name: vault_name.clone(),
-            wrapped_dmk_recovery: wrapped_dmk_recovery.clone(),
-            vault_verification_tag: v_token.clone(),
-        };
-        if let Err(e) = Self::upload_vault_metadata(state, &vault_name, &meta).await {
-            return IpcResponse::Err(format!("Failed to upload cloud vault metadata: {e}"));
-        }
-        let cfg_snapshot = {
-            let mut cfg = state.daemon_config.write().await;
-            if cfg.vault_initialized {
-                return IpcResponse::Err("Vault is already initialized".to_string());
-            }
             cfg.vault_initialized = true;
             cfg.vault_salt_base64 = Some(salt_b64);
             cfg.vault_verification_tag = Some(v_token);
@@ -2980,8 +2740,11 @@ mod tests {
 
         // Send InitializeVault command
         let init_req =
-            serde_json::to_string(&IpcCommand::InitializeVault("supersecret123".to_string()))
-                .unwrap()
+            serde_json::to_string(&IpcCommand::InitializeVaultWithConfig(InitVaultRequest {
+                vault_name: "Vault".to_string(),
+                password: "supersecret123".to_string(),
+            }))
+            .unwrap()
                 + "\n";
         writer.write_all(init_req.as_bytes()).await.unwrap();
         writer.flush().await.unwrap();
@@ -3008,8 +2771,11 @@ mod tests {
 
         // Test 1: Re-initialization attempt should be rejected
         let reinit_req =
-            serde_json::to_string(&IpcCommand::InitializeVault("anothertoken123".to_string()))
-                .unwrap()
+            serde_json::to_string(&IpcCommand::InitializeVaultWithConfig(InitVaultRequest {
+                vault_name: "Vault".to_string(),
+                password: "anothertoken123".to_string(),
+            }))
+            .unwrap()
                 + "\n";
         writer.write_all(reinit_req.as_bytes()).await.unwrap();
         writer.flush().await.unwrap();
@@ -3072,23 +2838,10 @@ mod tests {
         }
 
         // Test 5: Custom Google Drive API Credentials Roundtrip
-        let set_creds_cmd = IpcCommand::SetDriveApiCredentials(DriveApiCredentialsPayload {
-            client_id: "custom-id-123.apps.googleusercontent.com".to_string(),
-            client_secret: "custom-secret-abc".to_string(),
-        });
-        let set_creds_req = serde_json::to_string(&set_creds_cmd).unwrap() + "\n";
-        writer.write_all(set_creds_req.as_bytes()).await.unwrap();
-        writer.flush().await.unwrap();
-
-        response_line.clear();
-        buf_reader.read_line(&mut response_line).await.unwrap();
-        let set_creds_resp: IpcResponse = serde_json::from_str(response_line.trim()).unwrap();
-        match set_creds_resp {
-            IpcResponse::Ok(msg) => assert!(msg.contains("credentials updated")),
-            _ => panic!(
-                "Expected Ok response for SetDriveApiCredentials, got {:?}",
-                set_creds_resp
-            ),
+        {
+            let mut cfg = shared_state.daemon_config.write().await;
+            cfg.custom_client_id = Some("custom-id-123.apps.googleusercontent.com".to_string());
+            cfg.custom_client_secret = Some("custom-secret-abc".to_string());
         }
 
         let get_creds_req =
@@ -3282,8 +3035,11 @@ mod tests {
 
         // 1. Initialize vault and extract Recovery Key
         let init_req =
-            serde_json::to_string(&IpcCommand::InitializeVault("supersecret123".to_string()))
-                .unwrap()
+            serde_json::to_string(&IpcCommand::InitializeVaultWithConfig(InitVaultRequest {
+                vault_name: "Vault".to_string(),
+                password: "supersecret123".to_string(),
+            }))
+            .unwrap()
                 + "\n";
         writer.write_all(init_req.as_bytes()).await.unwrap();
         writer.flush().await.unwrap();
@@ -3524,9 +3280,13 @@ mod tests {
         let mut response_line = String::new();
 
         let master_pass = "SuperSecretMasterPass123!";
-        let init_req = serde_json::to_string(&IpcCommand::InitializeVault(master_pass.to_string()))
+        let init_req =
+            serde_json::to_string(&IpcCommand::InitializeVaultWithConfig(InitVaultRequest {
+                vault_name: "Vault".to_string(),
+                password: master_pass.to_string(),
+            }))
             .unwrap()
-            + "\n";
+                + "\n";
         writer.write_all(init_req.as_bytes()).await.unwrap();
         writer.flush().await.unwrap();
 

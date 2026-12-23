@@ -1,22 +1,53 @@
-name: Build and Release (Linux x86_64 tar.gz)
+name: Build and Release
 
 on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", LICENSE]
   workflow_dispatch:
+    inputs:
+      release:
+        description: Create a draft release (otherwise only a test build)
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.release && 'release' || 'test' }}
+  cancel-in-progress: ${{ !inputs.release }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-linux:
-    name: Build & Release AkSync #${{ github.run_number }}
+  build:
+    name: Build & Test (Linux x86_64)
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      # The major version in Cargo.toml is the release number: 7.0.0 -> v7
+      - name: Read Version
+        id: version
+        env:
+          IS_RELEASE: ${{ inputs.release || false }}
+        run: |
+          MAJOR="$(sed -n 's/^version = "\([0-9][0-9]*\)\..*/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "${MAJOR}" ]; then
+            echo "::error::No workspace version found in Cargo.toml"
+            exit 1
+          fi
+          if [ "${IS_RELEASE}" = "true" ] && [ -n "$(git ls-remote --tags origin "refs/tags/v${MAJOR}")" ]; then
+            echo "::error::v${MAJOR} is already published. Raise the version in Cargo.toml first."
+            exit 1
+          fi
+          echo "tag=v${MAJOR}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Linux System Dependencies (FUSE3, WebKit2GTK, GTK3, Ayatana)
         run: |
@@ -40,7 +71,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
 
       - name: Cache Cargo Registry and Build Artifacts
         uses: Swatinem/rust-cache@v2
@@ -55,12 +85,12 @@ jobs:
         run: trunk build --config Trunk.toml --release
 
       - name: Run Workspace Unit & Integration Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Release Binaries (mycloud-daemon, mycloud-fuse, mycloud-gui)
-        run: cargo build --workspace --release
+        run: cargo build --workspace --release --locked
 
-      - name: Package Release Archive (aksync-linux-x86_64.tar.gz)
+      - name: Package Archive (aksync-linux-x86_64.tar.gz)
         run: |
           PKG_DIR="aksync-linux-x86_64"
           mkdir -p "dist-pkg/${PKG_DIR}/Aksync-bin"
@@ -75,12 +105,59 @@ jobs:
           tar -czvf aksync-linux-x86_64.tar.gz -C dist-pkg "${PKG_DIR}"
           sha256sum aksync-linux-x86_64.tar.gz > aksync-linux-x86_64.tar.gz.sha256
 
-      - name: Publish to GitHub Releases (Sequential systemd-style Release)
-        uses: softprops/action-gh-release@v2
+      - name: Upload Package to This Run
+        uses: actions/upload-artifact@v7
         with:
-          tag_name: v${{ github.run_number }}
-          name: AkSync v${{ github.run_number }}
-          generate_release_notes: true
-          files: |
+          name: aksync-linux-x86_64
+          path: |
             aksync-linux-x86_64.tar.gz
             aksync-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    name: Draft Release ${{ needs.build.outputs.tag }}
+    needs: build
+    if: ${{ inputs.release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Full History (for the commit list)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download Package
+        uses: actions/download-artifact@v8
+        with:
+          name: aksync-linux-x86_64
+
+      # Nothing is public until "Publish release" is pressed on the Releases page
+      - name: Create or Update Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          FILES=(aksync-linux-x86_64.tar.gz aksync-linux-x86_64.tar.gz.sha256)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --draft --target "${GITHUB_SHA}"
+            gh release upload "${TAG}" "${FILES[@]}" --clobber
+            echo "Draft ${TAG} updated; its notes were kept." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          PREVIOUS="$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n 1)"
+          {
+            echo "## Changes"
+            echo
+            git log --no-merges --pretty='- %s (%h)' "${PREVIOUS:+${PREVIOUS}..}HEAD"
+            if [ -n "${PREVIOUS}" ]; then
+              echo
+              echo "**Full Changelog**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREVIOUS}...${TAG}"
+            fi
+          } > notes.md
+          gh release create "${TAG}" "${FILES[@]}" --draft \
+            --title "AkSync ${TAG}" --notes-file notes.md --target "${GITHUB_SHA}"
+          echo "Draft ${TAG} created. Edit and publish it on the Releases page." >> "${GITHUB_STEP_SUMMARY}"

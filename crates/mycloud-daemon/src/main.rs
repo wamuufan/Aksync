@@ -336,7 +336,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         raw_mount_path: raw_path,
         target_mount_path: mount_path.clone(),
         fuse_bin,
-        config_path: config_path.clone(),
         webdav_addr: cli.webdav_addr.clone(),
         vault_webdav_addr: cli.vault_webdav_addr.clone(),
         webdav_user: webdav_user.clone(),
@@ -349,7 +348,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         optimizations: optimizations.clone(),
     };
 
-    let mut process_manager = ProcessManager::new(process_config, (0, 0), 0);
+    let mut process_manager = ProcessManager::new(process_config);
 
     // If key is available and setup is complete, launch subprocesses directly
     if initial_state == SyncState::Connecting {
@@ -453,7 +452,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ = home_sync_interval.tick() => {
                 let current_state = sync_state_rx.borrow().clone();
-                if current_state == SyncState::Idle {
+                // A failed sync must not stop later cycles: retry from `Error` as long as the mounts are up
+                let services_up = process_manager.fuse_pid().is_some()
+                    && (cli.skip_rclone || process_manager.rclone_pid().is_some());
+                if current_state == SyncState::Idle
+                    || (matches!(current_state, SyncState::Error(_)) && services_up)
+                {
                     let (
                         selected,
                         custom_folders,
@@ -486,7 +490,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let rclone_bin = cli.rclone_bin.clone();
                             let target_mount = mount_path.clone();
                             let sync_state = sync_state_tx.clone();
-                            let opt = optimizations.clone();
                             let rc_addr_arg = cli.rc_addr.clone();
                             let rc_user_arg = rc_user.clone();
                             let rc_pass_arg = rc_pass.clone();
@@ -498,9 +501,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &selected,
                                     &custom_folders,
                                     sync_hidden,
-                                    opt.sync.transfers,
                                     &rc_addr_arg,
-                                    &opt.process.vault_rc_bind_addr,
                                     &rc_user_arg,
                                     &rc_pass_arg,
                                     safety_policy,
@@ -713,7 +714,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let rclone_bin = cli.rclone_bin.clone();
                                         let target_mount = mount_path.clone();
                                         let sync_tx = sync_state_tx.clone();
-                                        let opt = optimizations.clone();
                                         let rc_addr_arg = cli.rc_addr.clone();
                                         let rc_user_arg = rc_user.clone();
                                         let rc_pass_arg = rc_pass.clone();
@@ -725,9 +725,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 &selected,
                                                 &custom_folders,
                                                 sync_hidden,
-                                                opt.sync.transfers,
                                                 &rc_addr_arg,
-                                                &opt.process.vault_rc_bind_addr,
                                                 &rc_user_arg,
                                                 &rc_pass_arg,
                                                 safety_policy,

@@ -17,6 +17,14 @@ static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static LAST_TRASH_PRUNE_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
 static ACTIVITY_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const TRASH_PRUNE_INTERVAL_SECS: u64 = 3600;
+static TRASH_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Minimum delay between full recursive refreshes of the raw cloud mount. Each one lists the whole
+/// remote tree, so it must not run after every 30-second sync cycle.
+const RAW_REFRESH_INTERVAL_SECS: u64 = 600;
+static LAST_RAW_REFRESH_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+/// Last reported deletion count per blocked folder, so a persisting block is reported once rather than every cycle.
+static REPORTED_BLOCKS: std::sync::Mutex<BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// Kind of synchronization event recorded in the bounded Sync Activity changelog.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,11 +81,6 @@ pub struct TrashStats {
 /// Requests cancellation of any active home synchronization cycle.
 pub fn cancel_active_home_sync() {
     HOME_SYNC_CANCELLED.store(true, Ordering::SeqCst);
-}
-
-/// Returns true if a home synchronization cycle is currently running.
-pub fn is_home_sync_running() -> bool {
-    HOME_SYNC_RUNNING.load(Ordering::SeqCst)
 }
 
 struct SyncRunGuard;
@@ -519,10 +522,14 @@ pub fn load_manifest_for_folder(target_vault_path: &Path, rel_folder: &str) -> F
 
 /// Atomically saves the sync manifest by writing to a unique temporary sibling file, syncing, and renaming.
 pub fn save_manifest(path: &Path, manifest: &FolderSyncManifest) -> std::io::Result<()> {
+    save_json_atomic(path, manifest)
+}
+
+fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_string_pretty(manifest).map_err(std::io::Error::other)?;
+    let data = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -702,88 +709,135 @@ pub fn should_skip_name(name: &str, sync_hidden: bool) -> bool {
     false
 }
 
-fn scan_tree_recursive(
-    base: &Path,
-    current: &Path,
-    sync_hidden: bool,
-    out: &mut BTreeMap<String, FileEntryState>,
-) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(current) {
-        Ok(e) => e,
-        Err(err) => {
-            warn!("Could not read directory {:?}: {}", current, err);
-            return Ok(());
-        }
-    };
+fn metadata_mtime_secs(meta: &std::fs::Metadata) -> i64 {
+    meta.modified().map(system_time_to_unix_secs).unwrap_or(0)
+}
 
+/// Result of scanning one side of a sync pair.
+///
+/// `incomplete` lists relative paths (files or directories, `""` for the root) whose contents could not
+/// be read. Their absence from `files` says nothing about deletion, so they must never be reconciled.
+#[derive(Debug, Default)]
+pub struct TreeScan {
+    pub files: BTreeMap<String, FileEntryState>,
+    pub incomplete: HashSet<String>,
+}
+
+impl TreeScan {
+    /// Returns true if the real state of `rel_path` is unknown because it or an ancestor was unreadable.
+    pub fn is_unknown(&self, rel_path: &str) -> bool {
+        if self.incomplete.is_empty() {
+            return false;
+        }
+        if self.incomplete.contains("") || self.incomplete.contains(rel_path) {
+            return true;
+        }
+        rel_path
+            .match_indices('/')
+            .any(|(idx, _)| self.incomplete.contains(&rel_path[..idx]))
+    }
+}
+
+fn scan_dir_entries(
+    entries: std::fs::ReadDir,
+    rel_dir: &str,
+    sync_hidden: bool,
+    out: &mut TreeScan,
+) {
     for entry_res in entries {
         let entry = match entry_res {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(err) => {
+                warn!("Directory listing of {:?} was cut short: {}", rel_dir, err);
+                out.incomplete.insert(rel_dir.to_string());
+                return;
+            }
         };
 
         let file_name = entry.file_name();
-        let name_str = file_name.to_string_lossy();
-
-        if should_skip_name(&name_str, sync_hidden) {
+        let name = match file_name.to_str() {
+            Some(n) => n,
+            None => {
+                warn!("Skipping non-UTF-8 file name {:?}", entry.path());
+                continue;
+            }
+        };
+        if should_skip_name(name, sync_hidden) {
             continue;
         }
 
         let path = entry.path();
-        let symlink_meta = match std::fs::symlink_metadata(&path) {
+        let rel_path = if rel_dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(err) => {
+                warn!("Could not inspect {:?}: {}", path, err);
+                out.incomplete.insert(rel_path);
+                continue;
+            }
         };
 
-        if symlink_meta.is_symlink() {
-            // Do not follow symlinks
-            continue;
-        }
-
-        if symlink_meta.is_dir() {
-            scan_tree_recursive(base, &path, sync_hidden, out)?;
-        } else if symlink_meta.is_file() {
-            let rel_path = match path.strip_prefix(base) {
-                Ok(p) => {
-                    let parts: Vec<&str> = p.iter().filter_map(|os| os.to_str()).collect();
-                    parts.join("/")
+        // Symlinks are neither followed nor synced
+        if meta.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(children) => scan_dir_entries(children, &rel_path, sync_hidden, out),
+                Err(err) => {
+                    warn!("Could not read directory {:?}: {}", path, err);
+                    out.incomplete.insert(rel_path);
                 }
-                Err(_) => continue,
-            };
-
-            let mtime_secs = match symlink_meta.modified() {
-                Ok(mtime) => match mtime.duration_since(std::time::UNIX_EPOCH) {
-                    Ok(d) => d.as_secs() as i64,
-                    Err(e) => -(e.duration().as_secs() as i64),
-                },
-                Err(_) => 0,
-            };
-
-            out.insert(
+            }
+        } else if meta.is_file() {
+            out.files.insert(
                 rel_path,
                 FileEntryState {
-                    size: symlink_meta.len(),
-                    mtime_secs,
+                    size: meta.len(),
+                    mtime_secs: metadata_mtime_secs(&meta),
                 },
             );
         }
     }
-
-    Ok(())
 }
 
-/// Recursively scans a directory tree and returns a map of relative file paths to their state.
-pub fn scan_tree(
-    root: &Path,
-    sync_hidden: bool,
-) -> std::io::Result<BTreeMap<String, FileEntryState>> {
-    if !root.exists() || !root.is_dir() {
-        return Ok(BTreeMap::new());
-    }
-
-    let mut out = BTreeMap::new();
-    scan_tree_recursive(root, root, sync_hidden, &mut out)?;
+/// Recursively scans a directory tree. An unreadable root is an error; unreadable children are
+/// reported in `TreeScan::incomplete` instead of silently looking deleted.
+pub fn scan_tree(root: &Path, sync_hidden: bool) -> std::io::Result<TreeScan> {
+    let mut out = TreeScan::default();
+    scan_dir_entries(std::fs::read_dir(root)?, "", sync_hidden, &mut out);
     Ok(out)
+}
+
+/// Returns the current state of a regular file, or `None` if no regular file exists at `path`.
+/// Any other error is returned, because it does not prove that the file is gone.
+fn current_file_state(path: &Path) -> std::io::Result<Option<FileEntryState>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(Some(FileEntryState {
+            size: m.len(),
+            mtime_secs: metadata_mtime_secs(&m),
+        })),
+        Ok(_) => Ok(None),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Fails if the file at `path` no longer matches the state seen by the scan.
+fn ensure_unchanged(path: &Path, expected: Option<&FileEntryState>) -> std::io::Result<()> {
+    if current_file_state(path)?.as_ref() == expected {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "file changed during sync; retrying next cycle",
+        ))
+    }
 }
 
 /// Compares two FileEntryState objects with a 2-second timestamp tolerance for cloud/FUSE granularity.
@@ -793,6 +847,29 @@ pub fn same_version(a: &FileEntryState, b: &FileEntryState) -> bool {
 
 /// Copies a file via a temporary sibling file, preserving modified timestamp from source.
 pub fn copy_file_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<FileEntryState> {
+    copy_file_checked(src, dst, &|| Ok(()))
+}
+
+/// Downloads a vault file, refusing to replace a local file that changed after it was scanned.
+fn download_file(
+    vault_file: &Path,
+    local_file: &Path,
+    expected_local: Option<&FileEntryState>,
+) -> std::io::Result<FileEntryState> {
+    copy_file_checked(vault_file, local_file, &|| {
+        ensure_unchanged(local_file, expected_local)
+    })
+}
+
+/// Copies via a temporary sibling, running `pre_commit` right before the final rename.
+fn copy_file_checked(
+    src: &Path,
+    dst: &Path,
+    pre_commit: &dyn Fn() -> std::io::Result<()>,
+) -> std::io::Result<FileEntryState> {
+    // Read the timestamp before copying: if the source is edited meanwhile, the copy keeps the older
+    // timestamp and the next cycle sees the difference instead of recording a torn copy as current.
+    let src_meta = std::fs::symlink_metadata(src)?;
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -813,13 +890,6 @@ pub fn copy_file_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<Fil
     }
 
     // Preserve modification time from source file and flush file data before rename
-    let src_meta = match std::fs::symlink_metadata(src) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    };
     {
         let file = match std::fs::OpenOptions::new().write(true).open(&tmp_path) {
             Ok(f) => f,
@@ -838,24 +908,140 @@ pub fn copy_file_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<Fil
     }
 
     // Atomic rename to final destination
-    if let Err(e) = std::fs::rename(&tmp_path, dst) {
+    if let Err(e) = pre_commit().and_then(|()| std::fs::rename(&tmp_path, dst)) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
 
     let dst_meta = std::fs::symlink_metadata(dst)?;
-    let mtime_secs = match dst_meta.modified() {
-        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => d.as_secs() as i64,
-            Err(e) => -(e.duration().as_secs() as i64),
-        },
-        Err(_) => 0,
-    };
-
     Ok(FileEntryState {
         size: dst_meta.len(),
-        mtime_secs,
+        mtime_secs: metadata_mtime_secs(&dst_meta),
     })
+}
+
+/// Trash directory for files removed from the user's own folders (FreeDesktop Trash layout).
+fn local_trash_root(target_vault_path: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(test) {
+        return Ok(get_sync_state_dir(target_vault_path).join("test_local_trash"));
+    }
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        if data.is_absolute() {
+            return Ok(data.join("Trash"));
+        }
+    }
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".local/share/Trash"))
+        .ok_or_else(|| std::io::Error::other("HOME is not set; cannot locate the Trash"))
+}
+
+fn local_deletion_date() -> String {
+    // SAFETY: `time` accepts NULL and `localtime_r` writes only to the valid `tm` buffer.
+    let tm = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        tm
+    };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// Moves a local file to the desktop Trash so that a deletion coming from the vault stays recoverable.
+/// On failure the original file is left in place.
+fn move_local_file_to_trash(path: &Path, trash_root: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    for dir in [&files_dir, &info_dir] {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+
+    let orig_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    // Leaves room for the counter and the ".trashinfo" suffix
+    let base = truncate_utf8_bytes(&orig_name, 220);
+    let mut encoded_path = String::new();
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            encoded_path.push(b as char);
+        } else {
+            encoded_path.push_str(&format!("%{b:02X}"));
+        }
+    }
+
+    // Creating the info file exclusively reserves the name
+    let mut reserved = None;
+    for attempt in 1..10_000u32 {
+        let name = if attempt == 1 {
+            base.to_string()
+        } else {
+            format!("{base}.{attempt}")
+        };
+        let info_path = info_dir.join(format!("{name}.trashinfo"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_path)
+        {
+            Ok(file) => {
+                let dest = files_dir.join(&name);
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    let _ = std::fs::remove_file(&info_path);
+                    continue;
+                }
+                reserved = Some((file, info_path, dest));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (mut info_file, info_path, dest) =
+        reserved.ok_or_else(|| std::io::Error::other("no free name in the Trash"))?;
+
+    let moved = (|| -> std::io::Result<()> {
+        info_file.write_all(
+            format!(
+                "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                encoded_path,
+                local_deletion_date()
+            )
+            .as_bytes(),
+        )?;
+        match std::fs::rename(path, &dest) {
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let before = current_file_state(path)?;
+                copy_file_preserving_mtime(path, &dest)?;
+                let removed = ensure_unchanged(path, before.as_ref())
+                    .and_then(|()| std::fs::remove_file(path));
+                if removed.is_err() {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                removed
+            }
+            other => other,
+        }
+    })();
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&info_path);
+    }
+    moved
 }
 
 /// Moves a deleted vault file into the vault Trash directory (`<target_vault_path>/Trash/<vault_scope>/<rel_folder>/<rel_file>`).
@@ -870,7 +1056,7 @@ pub fn move_vault_file_to_trash_in_scope(
         .join(vault_scope)
         .join(rel_folder)
         .join(rel_file);
-    if !vault_file_path.exists() {
+    if current_file_state(&vault_file_path)?.is_none() {
         return Ok(());
     }
 
@@ -909,6 +1095,7 @@ pub fn move_vault_file_to_trash_in_scope(
     }
 }
 
+#[cfg(test)]
 /// Moves a deleted home vault file into `<target_vault_path>/Trash/home/<rel_folder>/<rel_file>`.
 pub fn move_vault_file_to_trash(
     target_vault_path: &Path,
@@ -962,6 +1149,7 @@ fn make_conflict_rel_path_with_counter(
     }
 }
 
+#[cfg(test)]
 /// Generates a conflict filename inserting `.sync-conflict-<unix_secs>` before the extension.
 pub fn make_conflict_rel_path(rel_path: &str, unix_secs: u64) -> String {
     make_conflict_rel_path_with_counter(rel_path, unix_secs, None)
@@ -1163,6 +1351,10 @@ pub fn empty_vault_trash(
     }
     let trash_root = target_vault_path.join("Trash");
     let (files, dirs) = collect_trash_entries(&trash_root);
+    let _index_guard = TRASH_INDEX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = std::fs::remove_file(get_trash_index_path(target_vault_path));
 
     let mut removed_count: u64 = 0;
     let mut removed_bytes: u64 = 0;
@@ -1188,7 +1380,42 @@ pub fn empty_vault_trash(
     })
 }
 
-/// Enforces Trash retention age and maximum size rules, pruning expired and oldest files first.
+/// When a trashed file was first seen in the Trash. Its own mtime is the last edit, not the deletion
+/// time, so retention is measured from this record. Losing the record only restarts the clock.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct TrashIndexEntry {
+    first_seen_secs: u64,
+    size: u64,
+    mtime_secs: i64,
+}
+
+type TrashIndex = BTreeMap<String, TrashIndexEntry>;
+
+fn get_trash_index_path(target_vault_path: &Path) -> PathBuf {
+    get_sync_state_dir(target_vault_path).join("trash_index.json")
+}
+
+fn load_trash_index(target_vault_path: &Path) -> TrashIndex {
+    std::fs::read_to_string(get_trash_index_path(target_vault_path))
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+fn save_trash_index(target_vault_path: &Path, index: &TrashIndex) {
+    if let Err(e) = save_json_atomic(&get_trash_index_path(target_vault_path), index) {
+        warn!("Failed to save trash index: {}", e);
+    }
+}
+
+fn trash_index_key(trash_root: &Path, path: &Path) -> String {
+    path.strip_prefix(trash_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Enforces Trash retention age (counted from deletion) and maximum size, purging the longest-trashed files first.
 pub fn enforce_trash_policy(
     target_vault_path: &Path,
     retention_days: u32,
@@ -1214,64 +1441,62 @@ pub fn enforce_trash_policy(
 
     verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
 
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let mut deleted_count: u64 = 0;
-    let mut remaining: Vec<(PathBuf, u64, i64)> = Vec::with_capacity(files.len());
-
-    if retention_days > 0 {
-        let max_age_secs = (retention_days as u64).saturating_mul(86_400);
-        for (path, len, mtime_secs) in files {
-            verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
-            let file_epoch = mtime_secs.max(0) as u64;
-            let age_secs = now_secs.saturating_sub(file_epoch);
-            if age_secs > max_age_secs {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        deleted_count += 1;
-                    }
-                    Err(e) => {
-                        warn!("Failed to purge expired trash file {:?}: {}", path, e);
-                        remaining.push((path, len, mtime_secs));
-                    }
-                }
-            } else {
-                remaining.push((path, len, mtime_secs));
-            }
-        }
-    } else {
-        remaining = files;
+    let _index_guard = TRASH_INDEX_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now_secs = current_unix_secs();
+    let previous = load_trash_index(target_vault_path);
+    let mut index = TrashIndex::new();
+    let mut remaining: Vec<(PathBuf, u64, u64, i64)> = Vec::with_capacity(files.len());
+    for (path, size, mtime_secs) in files {
+        let key = trash_index_key(&trash_root, &path);
+        let first_seen_secs = previous
+            .get(&key)
+            .filter(|e| e.size == size && e.mtime_secs == mtime_secs)
+            .map_or(now_secs, |e| e.first_seen_secs.min(now_secs));
+        index.insert(
+            key,
+            TrashIndexEntry {
+                first_seen_secs,
+                size,
+                mtime_secs,
+            },
+        );
+        remaining.push((path, size, first_seen_secs, mtime_secs));
     }
+    save_trash_index(target_vault_path, &index);
 
-    if max_size_mb > 0 && !remaining.is_empty() {
-        let max_bytes = max_size_mb.saturating_mul(1024 * 1024);
-        let mut total_bytes = remaining
-            .iter()
-            .map(|(_, len, _)| *len)
-            .fold(0u64, u64::saturating_add);
+    remaining.sort_by_key(|(_, _, first_seen, mtime)| (*first_seen, *mtime));
+    let max_age_secs = u64::from(retention_days).saturating_mul(86_400);
+    let max_bytes = max_size_mb.saturating_mul(1024 * 1024);
+    let mut total_bytes = remaining
+        .iter()
+        .map(|(_, len, _, _)| *len)
+        .fold(0u64, u64::saturating_add);
+    let mut deleted_count: u64 = 0;
 
-        if total_bytes > max_bytes {
-            // Sort oldest-first by modification time so the oldest trashed files are purged first.
-            remaining.sort_by_key(|(_, _, mtime_secs)| *mtime_secs);
-            for (path, len, _) in remaining {
-                if total_bytes <= max_bytes {
-                    break;
-                }
-                verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        deleted_count += 1;
-                        total_bytes = total_bytes.saturating_sub(len);
-                    }
-                    Err(e) => {
-                        warn!("Failed to purge oversized trash file {:?}: {}", path, e);
-                    }
-                }
+    for (path, len, first_seen_secs, _) in &remaining {
+        let expired =
+            retention_days > 0 && now_secs.saturating_sub(*first_seen_secs) > max_age_secs;
+        let over_quota = max_size_mb > 0 && total_bytes > max_bytes;
+        if !expired && !over_quota {
+            // Sorted longest-trashed first: nothing after this one is expired either
+            break;
+        }
+        verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                deleted_count += 1;
+                total_bytes = total_bytes.saturating_sub(*len);
+                index.remove(&trash_index_key(&trash_root, path));
+            }
+            Err(e) => {
+                warn!("Failed to purge trash file {:?}: {}", path, e);
             }
         }
+    }
+    if deleted_count > 0 {
+        save_trash_index(target_vault_path, &index);
     }
 
     for dir in dirs {
@@ -1281,9 +1506,39 @@ pub fn enforce_trash_policy(
     Ok(deleted_count)
 }
 
+fn refresh_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .unwrap_or_default()
+}
+
+/// Refreshes the raw cloud mount in the background, at most once per `RAW_REFRESH_INTERVAL_SECS`.
+/// Files written by this device are visible without it; it only picks up changes from other devices
+/// on providers without change polling.
+fn schedule_raw_refresh(rc_addr: &str, rc_user: &str, rc_pass: &str) {
+    let now = current_unix_secs();
+    let last = LAST_RAW_REFRESH_EPOCH_SECS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < RAW_REFRESH_INTERVAL_SECS {
+        return;
+    }
+    LAST_RAW_REFRESH_EPOCH_SECS.store(now, Ordering::Relaxed);
+
+    let url = format!("http://{}/vfs/refresh", rc_addr);
+    let (user, pass) = (rc_user.to_string(), rc_pass.to_string());
+    tokio::spawn(async move {
+        let _ = refresh_http_client()
+            .post(&url)
+            .basic_auth(user, Some(pass))
+            .json(&serde_json::json!({ "recursive": "true" }))
+            .send()
+            .await;
+    });
+}
+
 /// Refreshes rclone VFS directory caches for both the raw mount and the decrypted Vault WebDAV server.
 pub async fn refresh_vfs_caches(rc_addr: &str, vault_rc_addr: &str, rc_user: &str, rc_pass: &str) {
-    let http = reqwest::Client::new();
+    let http = refresh_http_client();
     let vault_refresh_url = format!("http://{}/vfs/refresh", vault_rc_addr);
     let _ = http
         .post(&vault_refresh_url)
@@ -1333,6 +1588,7 @@ fn verify_vault_mount_guard(
     Ok(())
 }
 
+#[cfg(test)]
 /// Reconciles differences between a local folder and the corresponding encrypted vault folder.
 pub fn reconcile_folder(
     local_root: &Path,
@@ -1355,6 +1611,7 @@ pub fn reconcile_folder(
     )
 }
 
+#[cfg(test)]
 /// Reconciles differences between a local folder and the vault folder while enforcing
 /// cancellation, max-delete safety limits, and vault mount device (`st_dev`) checks before every vault mutation.
 #[allow(clippy::too_many_arguments)]
@@ -1416,11 +1673,22 @@ pub fn reconcile_folder_with_guard_scoped(
     std::fs::create_dir_all(vault_root)
         .map_err(|e| format!("Failed to create vault directory {:?}: {}", vault_root, e))?;
 
-    let local_files = scan_tree(local_root, sync_hidden)
+    let local_scan = scan_tree(local_root, sync_hidden)
         .map_err(|e| format!("Failed to scan local folder {:?}: {}", local_root, e))?;
     verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
-    let vault_files = scan_tree(vault_root, sync_hidden)
+    let vault_scan = scan_tree(vault_root, sync_hidden)
         .map_err(|e| format!("Failed to scan vault folder {:?}: {}", vault_root, e))?;
+    if !local_scan.incomplete.is_empty() || !vault_scan.incomplete.is_empty() {
+        warn!(
+            "{} local and {} vault paths in '{}' could not be read; leaving them untouched this cycle",
+            local_scan.incomplete.len(),
+            vault_scan.incomplete.len(),
+            rel_folder
+        );
+    }
+    let is_unknown = |rel: &str| local_scan.is_unknown(rel) || vault_scan.is_unknown(rel);
+    let local_files = &local_scan.files;
+    let vault_files = &vault_scan.files;
 
     let mut all_paths = std::collections::BTreeSet::new();
     for k in local_files.keys() {
@@ -1440,8 +1708,13 @@ pub fn reconcile_folder_with_guard_scoped(
                 let local_opt = local_files.get(*rel_path);
                 let vault_opt = vault_files.get(*rel_path);
                 let manifest_opt = manifest.files.get(*rel_path);
-                manifest_opt.is_some()
-                    && matches!((local_opt, vault_opt), (Some(_), None) | (None, Some(_)))
+                match (local_opt, vault_opt, manifest_opt) {
+                    _ if is_unknown(rel_path) => false,
+                    // A locally edited file is uploaded again instead of being deleted
+                    (Some(local), None, Some(prev)) => same_version(local, prev),
+                    (None, Some(_), Some(_)) => true,
+                    _ => false,
+                }
             })
             .count();
 
@@ -1451,18 +1724,25 @@ pub fn reconcile_folder_with_guard_scoped(
                 "Blocked {} deletions in '{}' (safety limit: {}). Review your folder or adjust the threshold in Settings.",
                 planned_deletions, rel_folder, max_delete_threshold
             );
-            send_desktop_notification(summary, &body);
-            let blocked_entry = SyncActivityEntry {
-                timestamp_secs: current_unix_secs(),
-                kind: SyncActivityKind::Blocked,
-                scope: vault_scope.to_string(),
-                folder: rel_folder.to_string(),
-                rel_path: "*".to_string(),
-                size_bytes: 0,
-                detail: Some(body),
-            };
-            if let Err(e) = append_activity_entries(target_vault_path, &[blocked_entry]) {
-                warn!("Failed to persist blocked sync activity entry: {}", e);
+            let already_reported = REPORTED_BLOCKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(vault_root.to_path_buf(), planned_deletions)
+                == Some(planned_deletions);
+            if !already_reported {
+                send_desktop_notification(summary, &body);
+                let blocked_entry = SyncActivityEntry {
+                    timestamp_secs: current_unix_secs(),
+                    kind: SyncActivityKind::Blocked,
+                    scope: vault_scope.to_string(),
+                    folder: rel_folder.to_string(),
+                    rel_path: "*".to_string(),
+                    size_bytes: 0,
+                    detail: Some(body),
+                };
+                if let Err(e) = append_activity_entries(target_vault_path, &[blocked_entry]) {
+                    warn!("Failed to persist blocked sync activity entry: {}", e);
+                }
             }
             return Err(format!(
                 "Mass deletion blocked in '{}': {} deletions exceed safety limit of {}",
@@ -1470,6 +1750,11 @@ pub fn reconcile_folder_with_guard_scoped(
             ));
         }
     }
+
+    REPORTED_BLOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(vault_root);
 
     let mut new_manifest = FolderSyncManifest {
         version: 1,
@@ -1483,6 +1768,22 @@ pub fn reconcile_folder_with_guard_scoped(
         let local_opt = local_files.get(&rel_path);
         let vault_opt = vault_files.get(&rel_path);
         let manifest_opt = manifest.files.get(&rel_path);
+
+        // A missing entry only counts as deleted if a direct lookup confirms it. Read errors, timeouts
+        // and files the listing left out keep their manifest entry and are retried next cycle.
+        let absence_unconfirmed = |missing: bool, root: &Path| {
+            missing && !matches!(current_file_state(&root.join(&rel_path)), Ok(None))
+        };
+        if is_unknown(&rel_path)
+            || (manifest_opt.is_some()
+                && (absence_unconfirmed(local_opt.is_none(), local_root)
+                    || absence_unconfirmed(vault_opt.is_none(), vault_root)))
+        {
+            if let Some(prev) = manifest_opt {
+                new_manifest.files.insert(rel_path.clone(), prev.clone());
+            }
+            continue;
+        }
 
         match (local_opt, vault_opt) {
             // Case 1: Present in BOTH local and vault
@@ -1499,8 +1800,11 @@ pub fn reconcile_folder_with_guard_scoped(
                                 // Vault was modified while local was untouched: copy vault -> local
                                 let local_file_path = local_root.join(&rel_path);
                                 let vault_file_path = vault_root.join(&rel_path);
-                                match copy_file_preserving_mtime(&vault_file_path, &local_file_path)
-                                {
+                                match download_file(
+                                    &vault_file_path,
+                                    &local_file_path,
+                                    Some(l_state),
+                                ) {
                                     Ok(new_state) => {
                                         let size_bytes = new_state.size;
                                         new_manifest.files.insert(rel_path.clone(), new_state);
@@ -1770,9 +2074,12 @@ pub fn reconcile_folder_with_guard_scoped(
             // Case 2: Present ONLY in local, absent in vault
             (Some(l_state), None) => {
                 let local_file_path = local_root.join(&rel_path);
-                if let Some(prev) = manifest_opt {
-                    // File existed at last sync and was deleted from the vault: delete local file
-                    match std::fs::remove_file(&local_file_path) {
+                if let Some(prev) = manifest_opt.filter(|prev| same_version(l_state, prev)) {
+                    // Unedited since last sync and deleted from the vault: move local file to the desktop Trash
+                    let trashed = ensure_unchanged(&local_file_path, Some(l_state))
+                        .and_then(|()| local_trash_root(target_vault_path))
+                        .and_then(|trash| move_local_file_to_trash(&local_file_path, &trash));
+                    match trashed {
                         Ok(()) => {
                             activity_entries.push(SyncActivityEntry {
                                 timestamp_secs: current_unix_secs(),
@@ -1790,7 +2097,8 @@ pub fn reconcile_folder_with_guard_scoped(
                         }
                     }
                 } else {
-                    // New local file: copy local -> vault and record in new_manifest
+                    // New local file, or one edited after the vault copy was deleted (the edit wins):
+                    // copy local -> vault and record in new_manifest
                     verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
                     let vault_file_path = vault_root.join(&rel_path);
                     match copy_file_preserving_mtime(&local_file_path, &vault_file_path) {
@@ -1812,6 +2120,9 @@ pub fn reconcile_folder_with_guard_scoped(
                                 "Failed to copy new local file to vault {:?}: {}",
                                 rel_path, e
                             );
+                            if let Some(prev) = manifest_opt {
+                                new_manifest.files.insert(rel_path.clone(), prev.clone());
+                            }
                         }
                     }
                 }
@@ -1855,7 +2166,7 @@ pub fn reconcile_folder_with_guard_scoped(
                     } else {
                         let vault_file_path = vault_root.join(&rel_path);
                         let local_file_path = local_root.join(&rel_path);
-                        match copy_file_preserving_mtime(&vault_file_path, &local_file_path) {
+                        match download_file(&vault_file_path, &local_file_path, None) {
                             Ok(new_state) => {
                                 let size_bytes = new_state.size;
                                 new_manifest.files.insert(rel_path.clone(), new_state);
@@ -1990,39 +2301,6 @@ pub fn get_user_home_folders(selected: &[String]) -> Vec<SyncFolderInfo> {
     folders
 }
 
-/// Executes resilient bidirectional synchronization for all selected home and custom folders
-/// with the encrypted vault (`{target_vault_path}/home/{rel_path}` and `{target_vault_path}/custom/{alias}`).
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_home_sync(
-    rclone_bin: &str,
-    target_vault_path: &Path,
-    folders: &[String],
-    custom_folders: &[CustomSyncFolder],
-    sync_hidden: bool,
-    transfers: u32,
-    rc_addr: &str,
-    vault_rc_addr: &str,
-    rc_user: &str,
-    rc_pass: &str,
-    safety_policy: SyncSafetyPolicy,
-) -> Result<(), String> {
-    execute_home_sync_inner(
-        None,
-        rclone_bin,
-        target_vault_path,
-        folders,
-        custom_folders,
-        sync_hidden,
-        transfers,
-        rc_addr,
-        vault_rc_addr,
-        rc_user,
-        rc_pass,
-        safety_policy,
-    )
-    .await
-}
-
 /// Executes home and custom folder sync while managing `SyncState` transitions atomically for the winning runner.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_home_sync_with_state(
@@ -2032,9 +2310,7 @@ pub async fn execute_home_sync_with_state(
     folders: &[String],
     custom_folders: &[CustomSyncFolder],
     sync_hidden: bool,
-    transfers: u32,
     rc_addr: &str,
-    vault_rc_addr: &str,
     rc_user: &str,
     rc_pass: &str,
     safety_policy: SyncSafetyPolicy,
@@ -2046,9 +2322,7 @@ pub async fn execute_home_sync_with_state(
         folders,
         custom_folders,
         sync_hidden,
-        transfers,
         rc_addr,
-        vault_rc_addr,
         rc_user,
         rc_pass,
         safety_policy,
@@ -2126,15 +2400,12 @@ async fn execute_home_sync_inner(
     folders: &[String],
     custom_folders: &[CustomSyncFolder],
     sync_hidden: bool,
-    transfers: u32,
     rc_addr: &str,
-    vault_rc_addr: &str,
     rc_user: &str,
     rc_pass: &str,
     safety_policy: SyncSafetyPolicy,
 ) -> Result<(), String> {
     use crate::ipc::SyncState;
-    let _ = transfers;
 
     if HOME_SYNC_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -2392,8 +2663,7 @@ async fn execute_home_sync_inner(
 
     let final_result = match blocking_result {
         Ok(Ok(())) => {
-            // Refresh VFS cache on Vault WebDAV and raw mount so new files appear immediately
-            refresh_vfs_caches(rc_addr, vault_rc_addr, rc_user, rc_pass).await;
+            schedule_raw_refresh(rc_addr, rc_user, rc_pass);
 
             info!("Home folders encrypted synchronization cycle completed.");
             Ok(())
@@ -2592,15 +2862,14 @@ mod tests {
         let _lock = TEST_SYNC_MUTEX.lock().await;
         let temp_dir =
             std::env::temp_dir().join(format!("mycloud_test_homesync_{}", std::process::id()));
-        let res = execute_home_sync(
+        let res = execute_home_sync_inner(
+            None,
             "rclone",
             &temp_dir,
             &[],
             &[],
             false,
-            4,
             "127.0.0.1:5572",
-            "127.0.0.1:5573",
             "mycloud",
             "test_pass",
             SyncSafetyPolicy::default(),
@@ -2614,15 +2883,14 @@ mod tests {
         let _lock = TEST_SYNC_MUTEX.lock().await;
         let nonexistent = Path::new("/nonexistent/vault/path");
         let folders = vec!["Belgeler".to_string()];
-        let res = execute_home_sync(
+        let res = execute_home_sync_inner(
+            None,
             "rclone",
             nonexistent,
             &folders,
             &[],
             false,
-            4,
             "127.0.0.1:5572",
-            "127.0.0.1:5573",
             "mycloud",
             "test_pass",
             SyncSafetyPolicy::default(),
@@ -2853,7 +3121,7 @@ mod tests {
         );
 
         // A conflict file exists in local_root
-        let local_files = scan_tree(&local_root, false).unwrap();
+        let local_files = scan_tree(&local_root, false).unwrap().files;
         let conflict_rel = local_files
             .keys()
             .find(|k| is_conflict_file(k))
@@ -2926,7 +3194,7 @@ mod tests {
         );
 
         // Ensure NO conflict file was downloaded to local_root
-        let local_files = scan_tree(&local_root, false).unwrap();
+        let local_files = scan_tree(&local_root, false).unwrap().files;
         let local_has_conflict = local_files.keys().any(|k| is_conflict_file(k));
         assert!(
             !local_has_conflict,
@@ -3044,6 +3312,22 @@ mod tests {
         // Also place a file inside empty_sub that is expired so empty_sub becomes empty and gets pruned
         let expired_nested = empty_sub.join("nested_expired.txt");
         write_with_age(&expired_nested, 1024, 35);
+
+        // Retention counts from when a file was trashed, so record the ages in the trash index
+        let trash_root = target_vault_path.join("Trash");
+        let mut index = TrashIndex::new();
+        for path in [&expired, &older_in_quota, &newer_survivor, &expired_nested] {
+            let state = current_file_state(path).unwrap().unwrap();
+            index.insert(
+                trash_index_key(&trash_root, path),
+                TrashIndexEntry {
+                    first_seen_secs: state.mtime_secs as u64,
+                    size: state.size,
+                    mtime_secs: state.mtime_secs,
+                },
+            );
+        }
+        save_trash_index(&target_vault_path, &index);
 
         let purged = enforce_trash_policy(&target_vault_path, 30, 2, None, &|| Ok(())).unwrap();
         assert_eq!(purged, 3);
@@ -3230,15 +3514,14 @@ mod tests {
         }];
 
         // Cycle 1: local -> vault/custom/MediaShare/photo.jpg
-        execute_home_sync(
+        execute_home_sync_inner(
+            None,
             "true",
             &target_vault_path,
             &[],
             &custom_list,
             false,
-            4,
             "127.0.0.1:5572",
-            "127.0.0.1:5573",
             "mycloud",
             "test_pass",
             SyncSafetyPolicy::default(),
@@ -3259,15 +3542,14 @@ mod tests {
 
         // Cycle 2: local file deleted -> moved to vault/Trash/custom/MediaShare/photo.jpg
         std::fs::remove_file(custom_dir.join("photo.jpg")).unwrap();
-        execute_home_sync(
+        execute_home_sync_inner(
+            None,
             "true",
             &target_vault_path,
             &[],
             &custom_list,
             false,
-            4,
             "127.0.0.1:5572",
-            "127.0.0.1:5573",
             "mycloud",
             "test_pass",
             SyncSafetyPolicy::default(),
@@ -3285,15 +3567,14 @@ mod tests {
 
         // Cycle 3: add another file, sync, then unplug (remove) custom_dir -> vault copy MUST survive and missing dir must NOT be recreated!
         std::fs::write(custom_dir.join("keep.txt"), "external-drive-file").unwrap();
-        execute_home_sync(
+        execute_home_sync_inner(
+            None,
             "true",
             &target_vault_path,
             &[],
             &custom_list,
             false,
-            4,
             "127.0.0.1:5572",
-            "127.0.0.1:5573",
             "mycloud",
             "test_pass",
             SyncSafetyPolicy::default(),
@@ -3308,15 +3589,14 @@ mod tests {
         assert!(vault_keep.exists());
 
         std::fs::remove_dir_all(&custom_dir).unwrap();
-        execute_home_sync(
+        execute_home_sync_inner(
+            None,
             "true",
             &target_vault_path,
             &[],
             &custom_list,
             false,
-            4,
             "127.0.0.1:5572",
-            "127.0.0.1:5573",
             "mycloud",
             "test_pass",
             SyncSafetyPolicy::default(),
@@ -3494,5 +3774,146 @@ mod tests {
         assert!(load_activity_log(&target_vault_path).is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn sync_docs(
+        env: &(PathBuf, PathBuf, PathBuf),
+        manifest: &FolderSyncManifest,
+    ) -> FolderSyncManifest {
+        reconcile_folder(&env.0, &env.1, &env.2, "Documents", false, manifest).unwrap()
+    }
+
+    #[test]
+    fn test_unreadable_vault_dir_never_deletes_local_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = setup_test_env("unreadable_vault");
+        let (local_root, vault_root, target) = &env;
+        std::fs::create_dir_all(local_root.join("sub")).unwrap();
+        for i in 0..20 {
+            std::fs::write(local_root.join(format!("sub/f{i}.txt")), "important").unwrap();
+        }
+        let manifest = sync_docs(&env, &FolderSyncManifest::default());
+        assert_eq!(manifest.files.len(), 20);
+
+        let locked = vault_root.join("sub");
+        for mode in [0o000, 0o600] {
+            // 0o000: listing fails. 0o600: names are listed but every stat fails.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+            if std::fs::symlink_metadata(locked.join("f0.txt")).is_ok() {
+                // Running as root: permission bits are not enforced
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+            let after = sync_docs(&env, &manifest);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                after, manifest,
+                "manifest must be preserved (mode {mode:o})"
+            );
+            assert_eq!(scan_tree(local_root, false).unwrap().files.len(), 20);
+        }
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn test_local_edit_wins_over_vault_deletion() {
+        let env = setup_test_env("edit_vs_delete");
+        let (local_root, vault_root, target) = &env;
+        std::fs::write(local_root.join("a.txt"), "v1").unwrap();
+        let manifest = sync_docs(&env, &FolderSyncManifest::default());
+
+        std::fs::write(local_root.join("a.txt"), "v2 with new work").unwrap();
+        std::fs::remove_file(vault_root.join("a.txt")).unwrap();
+        let after = sync_docs(&env, &manifest);
+
+        for root in [local_root, vault_root] {
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                "v2 with new work"
+            );
+        }
+        assert!(after.files.contains_key("a.txt"));
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn test_vault_deletion_moves_local_file_to_desktop_trash() {
+        let env = setup_test_env("local_trash");
+        let (local_root, vault_root, target) = &env;
+        let trash = local_trash_root(target).unwrap();
+        let mut manifest = FolderSyncManifest::default();
+        for (round, trashed_name) in [(1, "çok önemli.txt"), (2, "çok önemli.txt.2")] {
+            let body = format!("content {round}");
+            std::fs::write(local_root.join("çok önemli.txt"), &body).unwrap();
+            manifest = sync_docs(&env, &manifest);
+            std::fs::remove_file(vault_root.join("çok önemli.txt")).unwrap();
+            manifest = sync_docs(&env, &manifest);
+
+            assert!(!local_root.join("çok önemli.txt").exists());
+            assert_eq!(
+                std::fs::read_to_string(trash.join("files").join(trashed_name)).unwrap(),
+                body
+            );
+            let info = std::fs::read_to_string(
+                trash.join("info").join(format!("{trashed_name}.trashinfo")),
+            )
+            .unwrap();
+            assert!(info.starts_with("[Trash Info]\nPath=/"));
+            assert!(info.contains("%C3%A7ok%20%C3%B6nemli.txt\nDeletionDate="));
+        }
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn test_trash_retention_counts_from_deletion_not_last_edit() {
+        let env = setup_test_env("trash_age");
+        let (local_root, _, target) = &env;
+        let path = local_root.join("old.txt");
+        std::fs::write(&path, "x").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86_400),
+        )
+        .unwrap();
+        drop(file);
+        let manifest = sync_docs(&env, &FolderSyncManifest::default());
+        std::fs::remove_file(&path).unwrap();
+        sync_docs(&env, &manifest);
+
+        let trashed = target.join("Trash/home/Documents/old.txt");
+        let prune = || enforce_trash_policy(target, 30, 5120, None, &|| Ok(())).unwrap();
+        assert_eq!(prune(), 0);
+        assert!(trashed.exists());
+
+        // 31 days after deletion it is purged
+        let mut index = load_trash_index(target);
+        for entry in index.values_mut() {
+            entry.first_seen_secs -= 31 * 86_400;
+        }
+        save_trash_index(target, &index);
+        assert_eq!(prune(), 1);
+        assert!(!trashed.exists());
+        assert!(load_trash_index(target).is_empty());
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn test_download_does_not_overwrite_concurrent_local_edit() {
+        let env = setup_test_env("download_race");
+        let (local_root, vault_root, target) = &env;
+        let (local, vault) = (local_root.join("a.txt"), vault_root.join("a.txt"));
+        std::fs::write(&vault, "from vault").unwrap();
+        std::fs::write(&local, "scanned").unwrap();
+        let scanned = current_file_state(&local).unwrap();
+        std::fs::write(&local, "edited after scan").unwrap();
+
+        assert!(download_file(&vault, &local, scanned.as_ref()).is_err());
+        assert!(download_file(&vault, &local, None).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&local).unwrap(),
+            "edited after scan"
+        );
+        assert_eq!(std::fs::read_dir(local_root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
 }

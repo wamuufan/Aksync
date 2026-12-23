@@ -76,9 +76,6 @@ home_sync_interval_secs = 30
 # GUI arayüzündeki hız ve transfer istatistiklerinin güncelleme sıklığı (milisaniye, varsayılan: 1000ms)
 stats_interval_ms = 1000
 
-# Rclone eşitleme sırasında aynı anda çalıştırılacak eşzamanlı dosya transferi sayısı
-transfers = 4
-
 # Yeni kurulumlarda gizli dosyaların (noktayla başlayanlar) varsayılan olarak eşitlenip eşitlenmeyeceği
 default_sync_hidden_files = false
 
@@ -92,9 +89,6 @@ webdav_bind_addr = "127.0.0.1:8765"
 
 # Şifrelenmiş MyCloud kasası WebDAV yerel adresi
 vault_webdav_bind_addr = "127.0.0.1:8766"
-
-# rclone RC API dinleme adresi
-rc_bind_addr = "127.0.0.1:5572"
 
 # Vault WebDAV rclone RC API dinleme adresi
 vault_rc_bind_addr = "127.0.0.1:5573"

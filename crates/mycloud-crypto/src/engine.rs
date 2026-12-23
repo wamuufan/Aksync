@@ -1,11 +1,8 @@
 use argon2::{Algorithm, Argon2, Params, Version};
-use blake2::{digest::Mac, Blake2b512, Blake2bMac512, Digest};
+use blake2::{digest::Mac, Blake2bMac512};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     Key as ChaChaKey, XChaCha20Poly1305, XNonce,
-};
-use crypto_secretbox::{
-    aead::Aead as SalsaAead, Key as SalsaKey, Nonce as SalsaNonce, XSalsa20Poly1305,
 };
 use rand::RngCore;
 use zeroize::Zeroize;
@@ -14,10 +11,6 @@ use crate::error::CryptoError;
 
 pub const CHUNK_PLAIN_SIZE: usize = 65536; // 64 KB
 pub const MAC_SIZE: usize = 16; // Poly1305 MAC tag
-pub const CHUNK_CIPHER_SIZE: usize = CHUNK_PLAIN_SIZE + MAC_SIZE; // 65552 bytes (v2)
-pub const CHUNK_CIPHER_SIZE_V2: usize = CHUNK_CIPHER_SIZE;
-pub const HEADER_SIZE: usize = 24; // 192-bit base nonce (v2)
-pub const HEADER_SIZE_V2: usize = HEADER_SIZE;
 pub const KEY_SIZE: usize = 32; // 256-bit key
 pub const NONCE_SIZE: usize = 24; // 192-bit nonce
 
@@ -202,7 +195,7 @@ impl KeyDerivation {
     }
 }
 
-/// Cryptographic engine utilizing XChaCha20-Poly1305 (v3) and XSalsa20-Poly1305 (v2 fallback).
+/// Cryptographic engine utilizing XChaCha20-Poly1305 (Format v3).
 pub struct CryptoEngine {
     master_key: [u8; KEY_SIZE],
     k_data: [u8; KEY_SIZE],
@@ -213,17 +206,12 @@ pub struct CryptoEngine {
 }
 
 impl CryptoEngine {
-    /// Derives a subkey from the master key using Blake2bMac512.
-    pub fn derive_subkey(master_key: &[u8; KEY_SIZE], context: &[u8]) -> [u8; KEY_SIZE] {
-        derive_subkey(master_key, context)
-    }
-
     /// Creates a new engine instance with the given 256-bit key and derives subkeys.
     pub fn from_key(master_key: [u8; KEY_SIZE]) -> Self {
         let k_data = derive_subkey(&master_key, b"aksync-v3-data");
         let k_hdr = derive_subkey(&master_key, b"aksync-v3-hdr");
         let k_name = derive_subkey(&master_key, b"aksync-v3-name");
-        let k_name_mac = Self::derive_subkey(&master_key, b"aksync-subkey-name-mac-v3");
+        let k_name_mac = derive_subkey(&master_key, b"aksync-subkey-name-mac-v3");
         let k_canary = derive_subkey(&master_key, b"aksync-v3-canary");
 
         Self {
@@ -337,12 +325,6 @@ impl CryptoEngine {
         let mut file_id = [0u8; FILE_ID_SIZE];
         file_id.copy_from_slice(&header[8..32]);
         Ok(file_id)
-    }
-
-    /// Checks if a prefix starts with the Format v3 magic bytes "AKS3".
-    #[inline]
-    pub fn is_v3_header(prefix: &[u8]) -> bool {
-        prefix.len() >= 4 && &prefix[0..4] == MAGIC_V3
     }
 
     // ==========================================
@@ -490,77 +472,6 @@ impl CryptoEngine {
         plain_offset / (CHUNK_PLAIN_SIZE as u64)
     }
 
-    /// Returns the byte offset within the chunk for the given plaintext byte offset in Format v3.
-    #[inline]
-    pub fn plain_offset_in_chunk_v3(plain_offset: u64) -> usize {
-        (plain_offset % (CHUNK_PLAIN_SIZE as u64)) as usize
-    }
-
-    // ==========================================
-    // Legacy Format v2: Operations (for Migration & Fallback)
-    // ==========================================
-
-    /// Generates a random 192-bit Base Nonce to be stored in the file header (v2).
-    pub fn generate_base_nonce() -> [u8; NONCE_SIZE] {
-        let mut nonce = [0u8; NONCE_SIZE];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        nonce
-    }
-
-    /// Derives a 192-bit chunk nonce cryptographically from the base nonce and chunk index using BLAKE2b (v2).
-    pub fn derive_chunk_nonce(base_nonce: &[u8; NONCE_SIZE], chunk_index: u64) -> [u8; NONCE_SIZE] {
-        let mut hasher = Blake2b512::new();
-        blake2::Digest::update(&mut hasher, b"mycloud-chunk-nonce-v2");
-        blake2::Digest::update(&mut hasher, base_nonce);
-        blake2::Digest::update(&mut hasher, chunk_index.to_le_bytes());
-        let hash = blake2::Digest::finalize(hasher);
-        let mut nonce = [0u8; NONCE_SIZE];
-        nonce.copy_from_slice(&hash[0..NONCE_SIZE]);
-        nonce
-    }
-
-    /// Encrypts a chunk payload (up to 64 KB) using XSalsa20-Poly1305 with master_key (v2).
-    pub fn encrypt_chunk(
-        &self,
-        chunk_nonce: &[u8; NONCE_SIZE],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        if plaintext.len() > CHUNK_PLAIN_SIZE {
-            return Err(CryptoError::InvalidHeader(format!(
-                "Plaintext chunk exceeds maximum allowed chunk size: {} > {}",
-                plaintext.len(),
-                CHUNK_PLAIN_SIZE
-            )));
-        }
-
-        let cipher = XSalsa20Poly1305::new(SalsaKey::from_slice(&self.master_key));
-        let nonce = SalsaNonce::from_slice(chunk_nonce);
-        SalsaAead::encrypt(&cipher, nonce, plaintext)
-            .map_err(|e| CryptoError::EncryptionFailed(e.to_string()))
-    }
-
-    /// Decrypts a chunk payload (up to 65552 bytes) using XSalsa20-Poly1305 with master_key (v2).
-    pub fn decrypt_chunk(
-        &self,
-        chunk_nonce: &[u8; NONCE_SIZE],
-        ciphertext: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        if ciphertext.len() < MAC_SIZE {
-            return Err(CryptoError::DecryptionFailed);
-        }
-        if ciphertext.len() > CHUNK_CIPHER_SIZE {
-            return Err(CryptoError::InvalidHeader(format!(
-                "Ciphertext chunk exceeds maximum chunk size: {} > {}",
-                ciphertext.len(),
-                CHUNK_CIPHER_SIZE
-            )));
-        }
-
-        let cipher = XSalsa20Poly1305::new(SalsaKey::from_slice(&self.master_key));
-        let nonce = SalsaNonce::from_slice(chunk_nonce);
-        SalsaAead::decrypt(&cipher, nonce, ciphertext).map_err(|_| CryptoError::DecryptionFailed)
-    }
-
     // ==========================================
     // Vault Verification Token (Canary)
     // ==========================================
@@ -583,7 +494,6 @@ impl CryptoEngine {
     }
 
     /// Verifies if a given hex-encoded token matches the canary under this engine's key.
-    /// Tries k_canary (v3) first, then falls back to master_key with XSalsa20Poly1305 (v2).
     pub fn verify_vault_token(&self, token_hex: &str) -> bool {
         const CANARY_NONCE: [u8; NONCE_SIZE] = *b"mycloud-canary-nonce-24b";
         const CANARY_PLAINTEXT: &[u8] = b"mycloud-vault-verified-v1";
@@ -593,89 +503,15 @@ impl CryptoEngine {
             Err(_) => return false,
         };
 
-        // 1. Try v3 with k_canary + XChaCha20Poly1305
-        let cipher_v3 = XChaCha20Poly1305::new(ChaChaKey::from_slice(&self.k_canary));
-        let nonce_v3 = XNonce::from_slice(&CANARY_NONCE);
-        let payload_v3 = Payload {
+        let cipher = XChaCha20Poly1305::new(ChaChaKey::from_slice(&self.k_canary));
+        let nonce = XNonce::from_slice(&CANARY_NONCE);
+        let payload = Payload {
             msg: &bytes,
             aad: b"aksync-canary-aad",
         };
-        if let Ok(decrypted) = cipher_v3.decrypt(nonce_v3, payload_v3) {
-            if decrypted == CANARY_PLAINTEXT {
-                return true;
-            }
-        }
-
-        // 2. Try v2 fallback with master_key + XSalsa20Poly1305
-        let cipher_v2 = XSalsa20Poly1305::new(SalsaKey::from_slice(&self.master_key));
-        let nonce_v2 = SalsaNonce::from_slice(&CANARY_NONCE);
-        if let Ok(decrypted) = SalsaAead::decrypt(&cipher_v2, nonce_v2, bytes.as_slice()) {
-            if decrypted == CANARY_PLAINTEXT {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    // ==========================================
-    // Legacy Format v2: Size Calculations
-    // ==========================================
-
-    /// Translates raw ciphertext file size to decrypted plaintext file size (v2).
-    pub fn calculate_plain_size(raw_file_size: u64) -> u64 {
-        if raw_file_size <= HEADER_SIZE as u64 {
-            return 0;
-        }
-
-        let payload_size = raw_file_size - HEADER_SIZE as u64;
-        let full_chunks = payload_size / (CHUNK_CIPHER_SIZE as u64);
-        let remainder = payload_size % (CHUNK_CIPHER_SIZE as u64);
-
-        if remainder == 0 {
-            full_chunks * (CHUNK_PLAIN_SIZE as u64)
-        } else if remainder > MAC_SIZE as u64 {
-            (full_chunks * (CHUNK_PLAIN_SIZE as u64)) + (remainder - MAC_SIZE as u64)
-        } else {
-            // Remainder contains only MAC or is incomplete/corrupted
-            full_chunks * (CHUNK_PLAIN_SIZE as u64)
-        }
-    }
-
-    /// Translates plaintext file size to encrypted raw file size (v2).
-    pub fn calculate_raw_size(plain_size: u64) -> u64 {
-        if plain_size == 0 {
-            return HEADER_SIZE as u64;
-        }
-
-        let full_chunks = plain_size / (CHUNK_PLAIN_SIZE as u64);
-        let remainder = plain_size % (CHUNK_PLAIN_SIZE as u64);
-
-        if remainder == 0 {
-            (HEADER_SIZE as u64) + (full_chunks * (CHUNK_CIPHER_SIZE as u64))
-        } else {
-            (HEADER_SIZE as u64)
-                + (full_chunks * (CHUNK_CIPHER_SIZE as u64))
-                + (remainder + MAC_SIZE as u64)
-        }
-    }
-
-    /// Returns the raw ciphertext file byte offset where chunk `chunk_index` begins (v2).
-    #[inline]
-    pub fn chunk_offset_to_cipher_offset(chunk_index: u64) -> u64 {
-        (HEADER_SIZE as u64) + (chunk_index * (CHUNK_CIPHER_SIZE as u64))
-    }
-
-    /// Returns the chunk index containing the given plaintext byte offset (v2).
-    #[inline]
-    pub fn plain_offset_to_chunk_index(plain_offset: u64) -> u64 {
-        plain_offset / (CHUNK_PLAIN_SIZE as u64)
-    }
-
-    /// Returns the byte offset within the chunk for the given plaintext byte offset (v2).
-    #[inline]
-    pub fn plain_offset_in_chunk(plain_offset: u64) -> usize {
-        (plain_offset % (CHUNK_PLAIN_SIZE as u64)) as usize
+        cipher
+            .decrypt(nonce, payload)
+            .is_ok_and(|decrypted| decrypted == CANARY_PLAINTEXT)
     }
 }
 
@@ -695,29 +531,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_chunk_encryption_decryption_v2() {
-        let engine = CryptoEngine::from_key([0x55; 32]);
-        let base_nonce = CryptoEngine::generate_base_nonce();
-        let chunk_nonce = CryptoEngine::derive_chunk_nonce(&base_nonce, 0);
-
-        let plaintext = vec![0xAB; CHUNK_PLAIN_SIZE];
-        let ciphertext = engine
-            .encrypt_chunk(&chunk_nonce, &plaintext)
-            .expect("encrypt failed");
-        assert_eq!(ciphertext.len(), CHUNK_CIPHER_SIZE);
-
-        let decrypted = engine
-            .decrypt_chunk(&chunk_nonce, &ciphertext)
-            .expect("decrypt failed");
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
     fn test_v3_header_roundtrip() {
         let engine = CryptoEngine::from_key([0x42; 32]);
         let (header, file_id) = engine.create_v3_header();
         assert_eq!(header.len(), HEADER_SIZE_V3);
-        assert!(CryptoEngine::is_v3_header(&header));
 
         let verified_file_id = engine.verify_v3_header(&header).expect("valid header");
         assert_eq!(verified_file_id, file_id);
@@ -838,15 +655,6 @@ mod tests {
         assert!(engine.verify_vault_token(&token));
         assert!(!wrong_engine.verify_vault_token(&token));
         assert!(!engine.verify_vault_token("invalid_hex_string"));
-
-        // Test v2 backward compatibility: manually encrypt v2 canary with master_key
-        const CANARY_NONCE: [u8; NONCE_SIZE] = *b"mycloud-canary-nonce-24b";
-        const CANARY_PLAINTEXT: &[u8] = b"mycloud-vault-verified-v1";
-        let cipher_v2 = XSalsa20Poly1305::new(SalsaKey::from_slice(&key));
-        let nonce_v2 = SalsaNonce::from_slice(&CANARY_NONCE);
-        let v2_encrypted = SalsaAead::encrypt(&cipher_v2, nonce_v2, CANARY_PLAINTEXT).unwrap();
-        let v2_token = data_encoding::HEXLOWER.encode(&v2_encrypted);
-        assert!(engine.verify_vault_token(&v2_token));
     }
 
     #[test]

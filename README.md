@@ -7,7 +7,7 @@
 [![Cryptography: XChaCha20-Poly1305](https://img.shields.io/badge/AEAD-XChaCha20--Poly1305%20%2B%20Argon2id-success.svg)](#3-cryptographic-architecture-format-v3--aks3)
 [![Desktop: KDE Plasma & GNOME](https://img.shields.io/badge/Linux-KDE%20Plasma%20%7C%20GNOME-informational.svg)](#4-desktop-environment-aware-native-ui-kde-breeze--gnome-adwaita)
 
-**AkSync** is a **100% pure Rust** zero-knowledge, end-to-end encrypted (E2EE) cloud filesystem and desktop orchestration suite for Linux. It layers a high-concurrency cryptographic FUSE filesystem (`mycloud-fuse`) directly on top of an isolated `rclone` VFS transport layer, providing transparent POSIX file access over Google Drive without ever exposing plaintext data, filenames, or cryptographic keys to the cloud provider or the underlying transport process.
+**AkSync** is a **100% pure Rust** zero-knowledge, end-to-end encrypted (E2EE) cloud filesystem and desktop orchestration suite for Linux. It layers a high-concurrency cryptographic FUSE filesystem (`mycloud-fuse`) directly on top of an isolated `rclone` VFS transport layer, providing transparent POSIX file access over Google Drive, OneDrive, Dropbox, S3, WebDAV, or any remote already set up in `rclone`, without ever exposing plaintext data, filenames, or cryptographic keys to the cloud provider or the underlying transport process.
 
 From the kernel-facing FUSE driver (`mycloud-fuse`) and self-healing orchestration daemon (`mycloud-daemon`) to the WebAssembly reactive desktop frontend (`Leptos` + `Tauri`), the entire codebase contains **zero lines of JavaScript and no `node_modules`**.
 
@@ -43,12 +43,12 @@ $XDG_RUNTIME_DIR/mycloud/raw_vault    ◄── [rclone mount] (VFS Cache Mode: 
        │
        │ (3. Observes ONLY opaque AKS3 ciphertext blocks & Base32 names; syncs to cloud)
        ▼
-[Google Drive (`Aksync/<Vault_Name>` remote vault)]
+[Cloud provider of your choice (`Aksync/<Vault_Name>` remote vault)]
 ```
 
 ### Why This Separation of Concerns Matters
 - **Strict Zero-Knowledge Boundary:** `rclone` never possesses your master passphrase, Key Encryption Key (`KEK`), Data Master Key (`DMK`), or plaintext files. The lower mount point at `$XDG_RUNTIME_DIR/mycloud/raw_vault` (backed by RAM-resident `tmpfs`) exposes exclusively authenticated `AKS3` ciphertext frames and Base32-encoded encrypted filenames.
-- **Transparent POSIX Semantics:** When an application writes to `~/.local/share/mycloud/vault`, the Linux kernel routes the request through `/dev/fuse` to `mycloud-fuse`. The FUSE worker pool encrypts the stream into 64 KiB authenticated chunks in memory and commits them to `raw_vault`, where `rclone`'s write-back VFS cache (`--vfs-cache-mode writes`) asynchronously flushes the ciphertext to Google Drive.
+- **Transparent POSIX Semantics:** When an application writes to `~/.local/share/mycloud/vault`, the Linux kernel routes the request through `/dev/fuse` to `mycloud-fuse`. The FUSE worker pool encrypts the stream into 64 KiB authenticated chunks in memory and commits them to `raw_vault`, where `rclone`'s write-back VFS cache (`--vfs-cache-mode writes`) asynchronously flushes the ciphertext to the cloud.
 
 ---
 
@@ -58,21 +58,21 @@ Naive wrapper utilities spawn background processes blindly (`Command::new("rclon
 
 ### A. Two-Phase Mount Verification (`/proc/self/mountinfo` + RC Handshake + `FUSE_SUPER_MAGIC`)
 If `mycloud-fuse` were mounted before `rclone` finished establishing the remote VFS mount, encrypted writes would silently fall through onto the local underlying directory rather than the cloud transport.
-- [`crates/mycloud-daemon/src/process.rs`](crates/mycloud-daemon/src/process.rs) (`wait_for_mount_ready`) prevents split-brain mounts via a three-stage verification gate:
+- [`crates/mycloud-daemon/src/process.rs`](crates/mycloud-daemon/src/process.rs) (`wait_for_mount`, `wait_rclone_rc_ready`) prevents split-brain mounts via a three-stage verification gate:
   1. **Kernel Mount Table Inspection:** Parses `/proc/self/mountinfo` (`is_mountpoint_ready`), handling octal escape sequences (such as `\040` for spaces), to confirm the kernel has registered `raw_vault` as an active `fuse.rclone` mount.
-  2. **Authenticated RC Readiness Probe:** Polls `rclone`'s loopback Remote Control HTTP API (`127.0.0.1:5572`) using ephemeral `Basic Auth` credentials (`wait_for_rclone_rc_ready`) until `vfs/stats` returns a healthy operational payload.
+  2. **Authenticated RC Readiness Probe:** Polls `rclone`'s loopback Remote Control HTTP API (`127.0.0.1:5572`) using ephemeral `Basic Auth` credentials until `core/version` answers successfully.
   3. **Superblock Magic Verification:** Inside [`crates/mycloud-fuse/src/main.rs`](crates/mycloud-fuse/src/main.rs), `mycloud-fuse` issues `libc::statfs` against the backing store and verifies `f_type == FUSE_SUPER_MAGIC (0x65735546)` before serving I/O.
 
-### B. Desktop Freeze Prevention (`WorkerPool` + `RawMountHealth` Circuit Breaker + Dolphin Rules)
+### B. Desktop Freeze Prevention (`WorkerPool` + `RawMountHealth` Mount Probe + Dolphin Rules)
 Network-backed FUSE filesystems are notorious on Linux for freezing file managers (`D` state / uninterruptible sleep) when upstream connections stall or when desktop indexers aggressively generate thumbnails.
-1. **8-Thread Bounded Worker Pool & Timeout Scheduler (`mycloud-fuse`):** Incoming kernel FUSE requests are dispatched via `crossbeam-channel` across an 8-thread `WorkerPool`. A dedicated `TimeoutScheduler` tracks every in-flight operation; if the backing store stalls beyond the configured deadline (15s), an atomic `ReplyGuard` immediately returns `EIO` to the kernel, guaranteeing that every FUSE request is answered exactly once and preventing desktop hangs.
-2. **Circuit Breaker (`RawMountHealth`):** If the underlying `rclone` mount disconnects or returns `ENOTCONN`, `RawMountHealth` trips a 15-second cooldown circuit breaker, short-circuiting subsequent I/O with immediate `EIO` responses instead of queueing doomed disk operations.
+1. **8-Thread Bounded Worker Pool & Timeout Scheduler (`mycloud-fuse`):** Incoming kernel FUSE requests are dispatched via `crossbeam-channel` across an 8-thread `WorkerPool`. A dedicated `TimeoutScheduler` tracks every in-flight operation; if the backing store stalls beyond the configured deadline (60s by default), an atomic `ReplyGuard` immediately returns `EIO` to the kernel, guaranteeing that every FUSE request is answered exactly once and preventing desktop hangs.
+2. **Mount Health Check (`RawMountHealth`):** A background probe checks the underlying `rclone` mount every 2 seconds. While it is disconnected or not responding, requests get an immediate `EIO` instead of queueing doomed disk operations.
 3. **KDE Dolphin Thumbnail & Indexer Throttling:** `apply_folder_freeze_prevention_rules` injects `.directory` (`Preview=false`) and `.nomedia` metadata into the mounted vault so KDE `kio-extras` / `thumbnail.so` workers do not saturate cloud bandwidth attempting to preview gigabytes of encrypted media.
 4. **Self-Healing Process Supervisor:** `mycloud-daemon` continuously monitors child PIDs and mount health, automatically respawning crashed `rclone` or `mycloud-fuse` instances using bounded exponential backoff (`2s -> 4s -> 8s ... max 60s`).
 
 ### C. Zero-Leak Key Transport & Process Hardening (`--key-stdin` + `mlock` + `PR_SET_DUMPABLE`)
 Passing cryptographic keys via CLI arguments (`--key-hex`) or environment variables exposes secrets to any local unprivileged process reading `/proc/<PID>/cmdline` or `/proc/<PID>/environ`.
-- **Anonymous Pipe Key Handoff:** `spawn_fuse_mount` launches `mycloud-fuse` strictly with `--key-stdin`, writing the 32-byte Data Master Key across an anonymous kernel pipe (`Stdio::piped()`) and immediately closing the descriptor.
+- **Anonymous Pipe Key Handoff:** `spawn_fuse` launches `mycloud-fuse` strictly with `--key-stdin`, writing the 32-byte Data Master Key across an anonymous kernel pipe (`Stdio::piped()`) and immediately closing the descriptor.
 - **Kernel Memory Locking & Dump Protection:** Upon startup, both `mycloud-daemon` and `mycloud-fuse` invoke:
   - `libc::prctl(libc::PR_SET_DUMPABLE, 0)` to disable core dumps and block unprivileged `ptrace` attachment.
   - `libc::mlock()` to pin key material pages in physical RAM (`VmLck` in `/proc/<PID>/status`), preventing the kernel from paging sensitive keys out to unencrypted disk swap.
@@ -83,10 +83,13 @@ Passing cryptographic keys via CLI arguments (`--key-hex`) or environment variab
 - **Dolphin Places Integration:** `update_kde_places` dynamically registers the mounted vault in `~/.local/share/user-places.xbel` with native `folder-cloud` iconography.
 - **Live System Palette Extraction:** Reads `~/.config/kdeglobals` and GTK `gsettings` at runtime to extract the active desktop environment, dark/light scheme, and system accent color.
 
-### E. One-Way Encrypted Home Directory Backup Bridge (`home_sync.rs`)
-When you select user directories (e.g., `Documents`, `Desktop`, `Pictures`) for automatic backup:
-- `get_user_home_folders` parses `~/.config/user-dirs.dirs` (FreeDesktop XDG User Directories specification) to resolve localized directory paths automatically.
-- `execute_home_sync` synchronizes selected folders directly into the **mounted FUSE vault (`~/.local/share/mycloud/vault/home/...`)**, ensuring every file passes through `mycloud-fuse` for chunked `AKS3` encryption before touching the cloud cache, followed by an authenticated `vfs/refresh` RC notification.
+### E. Two-Way Encrypted Folder Sync (`home_sync.rs`)
+Select standard folders (`Documents`, `Desktop`, `Pictures`, ...) or add any other folder, and AkSync keeps them identical to their copy in the vault, in both directions, every 30 seconds.
+- **Where files go:** Standard folders are found through `~/.config/user-dirs.dirs`, so localized names work, and are stored under `home/` in the vault; added folders go under `custom/<alias>`. Everything is written through the mounted vault, so it is encrypted before it reaches the cloud cache.
+- **Conflicts:** If a file changed on both sides, both versions are kept; one of them is renamed to `name.sync-conflict-<timestamp>.ext`. For files of 50 MiB or more, the vault version goes to the vault's `Trash` instead, so large files are not duplicated.
+- **Deletions are recoverable:** A file deleted on the computer moves to `Trash` in the vault, where it is kept for 30 days by default. A file deleted in the vault moves to the desktop trash. If the other copy was edited in the meantime, the edit wins.
+- **Mass-deletion guard:** If a sync would delete more files than the limit (100 by default), it stops and notifies you.
+- **Unreadable is not deleted:** A file or folder that cannot be read, for example during a network problem, is never treated as deleted; it is tried again in the next cycle.
 
 ---
 
@@ -104,6 +107,12 @@ The cryptographic engine ([`crates/mycloud-crypto`](crates/mycloud-crypto)) impl
 | **Contextual AAD (33 B)** | Per-Chunk Binding | Every chunk's Poly1305 tag authenticates `file_id (24 B) \|\| LE64(chunk_index) (8 B) \|\| is_last (1 B)`. Defeats in-file block reordering, cross-file chunk splicing, and truncation attacks, returning `libc::EIO` on any mismatch. |
 | **Directory-Bound Filenames** | `DirIV` + `Base32` | Each directory contains an encrypted `.aksync_diriv` storing a unique 16-byte `dir_id`. Filenames are encrypted with `k_name` using `dir_id` as AAD, enabling `O(1)` atomic directory renames. Filenames exceeding 119 bytes (up to POSIX `255 B`) use `AKS_LN_<hash>` + `.name` sidecars. |
 
+### Passphrase and Recovery Key
+- **Passphrase:** Opens the vault on a computer where it is already set up. The salt and the passphrase-wrapped key are stored only in the local `config.toml`, never in the cloud, so someone with access to your cloud account cannot try to guess your passphrase.
+- **Recovery Key:** Opens the vault on a new computer, or if `config.toml` is lost. The cloud holds only the copy of the key wrapped with this 260-bit random key (`.aksync_vault.json`).
+
+> **Keep the Recovery Key somewhere safe outside this computer.** If you lose both it and `config.toml`, nobody can open the vault again, even with the correct passphrase.
+
 ---
 
 ## 4. Desktop-Environment-Aware Native UI (KDE Breeze & GNOME Adwaita)
@@ -118,6 +127,7 @@ AkSync features a clean, edge-to-edge split-view native utility interface that a
 ## 5. Installation & Building from Source
 
 - 📦 **[Installation & Build Guide (`INSTALLATION.md`)](./INSTALLATION.md)** — Complete instructions for installing prebuilt release archives and building from source.
+- 🚀 **[Building and Releasing with GitHub Actions](./INSTALLATION.md#building-and-releasing-with-github-actions)** — How test builds and releases are made.
 
 ```bash
 # One-step production release build:
@@ -130,6 +140,8 @@ AkSync features a clean, edge-to-edge split-view native utility interface that a
 
 ```text
 AkSync/
+├── .github/workflows/
+│   └── release.yml            # Test build on every push; draft release on request
 ├── crates/
 │   ├── mycloud-crypto/        # Format v3 (AKS3) XChaCha20-Poly1305, Argon2id, DirIV, DEK/KEK envelope encryption
 │   ├── mycloud-fuse/          # Multi-threaded FUSE (/dev/fuse) cryptographic filesystem driver
@@ -139,6 +151,9 @@ AkSync/
 │   ├── build.sh               # Automated production build script (Trunk WASM + Cargo workspace release)
 │   ├── install.sh             # Distribution package installer (openSUSE Tumbleweed dep setup & user install)
 │   ├── aksync-launch.sh       # Unified launcher wrapper (starts daemon + GUI, cleans up on exit)
+│   ├── run.sh                 # Local development run
+│   ├── audit.sh               # Formatting, lint and test checks
+│   ├── clean.sh               # Removes build output
 │   └── uninstall.sh           # Clean uninstaller script
 ├── optimizations.toml         # Compile-time embedded rclone VFS, caching, and network tuning parameters
 ├── INSTALLATION.md            # Installation and source build instructions

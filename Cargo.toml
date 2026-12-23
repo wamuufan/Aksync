@@ -8,6 +8,11 @@ members = [
     "crates/mycloud-gui/src-tauri",
 ]
 
+# Sürüm numarasının tek kaynağı. Her yayında yalnızca ilk sayıyı artırın (7.0.0 -> 8.0.0);
+# yayın etiketi buradan üretilir (v7, v8, ...).
+[workspace.package]
+version = "7.0.0"
+
 # ==============================================================================
 # Profil ve Disk Optimizasyonları
 # ==============================================================================

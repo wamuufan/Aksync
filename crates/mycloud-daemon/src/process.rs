@@ -65,31 +65,85 @@ pub fn unmount_path_lazy(path: &Path) {
         .output();
 }
 
-/// Kills any stale processes binding or matching the specified port/pattern
-pub fn cleanup_stale_port_processes(port_or_pattern: &str) {
-    let pattern = format!("rclone.*{}", port_or_pattern);
-    let _ = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", &pattern])
-        .output();
+/// Returns true if `args` is an `rclone mount`/`rclone serve` started by AkSync that listens on `addr`.
+/// The user's own rclone processes must never match, even on the same port.
+fn is_aksync_rclone_on_addr(args: &[&str], addr: &str) -> bool {
+    let is_rclone = args
+        .first()
+        .and_then(|bin| Path::new(bin).file_name())
+        .is_some_and(|name| name == "rclone");
+    let has_option = |name: &str, value: &str| args.windows(2).any(|w| w == [name, value]);
+    is_rclone
+        && matches!(args.get(1), Some(&"mount") | Some(&"serve"))
+        && (has_option("--addr", addr) || has_option("--rc-addr", addr))
+        && (has_option("--rc-user", "mycloud")
+            || args
+                .windows(2)
+                .any(|w| w[0] == "--cache-dir" && w[1].contains("/mycloud/")))
 }
 
-/// Convenience helper to kill stale WebDAV and RC processes on ports 8765, 8766, 5572, 5573
-pub fn kill_stale_rclone_webdav() {
-    cleanup_stale_port_processes("8765");
-    cleanup_stale_port_processes("8766");
-    cleanup_stale_port_processes("5572");
-    cleanup_stale_port_processes("5573");
-    cleanup_stale_rclone_oauth();
+/// Returns true for interactive `rclone config create` / `rclone authorize` runs, which hold OAuth port 53682.
+fn is_rclone_oauth(args: &[&str]) -> bool {
+    let is_rclone = args
+        .first()
+        .and_then(|bin| Path::new(bin).file_name())
+        .is_some_and(|name| name == "rclone");
+    is_rclone
+        && (args.get(1) == Some(&"authorize")
+            || (args.get(1..3) == Some(&["config", "create"][..])
+                && args.contains(&"config_is_local")))
 }
 
-/// Kills any stale `rclone config create` or `rclone authorize` processes holding OAuth port 53682
+/// Sends SIGTERM to this user's processes whose argv matches, then waits up to 3s for them to exit
+/// so that their ports and cache directories are free again.
+fn terminate_matching_processes(matches: impl Fn(&[&str]) -> bool) {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `getuid` always succeeds and takes no arguments.
+    let uid = unsafe { libc::getuid() };
+    let own_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let pid = match entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        {
+            Some(pid) if pid != own_pid => pid,
+            _ => continue,
+        };
+        if !entry.metadata().is_ok_and(|m| m.uid() == uid) {
+            continue;
+        }
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        let args: Vec<&str> = cmdline.trim_end_matches('\0').split('\0').collect();
+        if matches(&args) {
+            info!("Stopping stale rclone process (PID {})", pid);
+            // SAFETY: plain signal to a PID owned by this user.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            pids.push(pid);
+        }
+    }
+    for _ in 0..30 {
+        // An empty or missing cmdline means the process has exited (or is a zombie)
+        pids.retain(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty())
+        });
+        if pids.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Stops leftover AkSync rclone processes listening on `addr` (`host:port`)
+pub fn cleanup_stale_port_processes(addr: &str) {
+    terminate_matching_processes(|args| is_aksync_rclone_on_addr(args, addr));
+}
+
+/// Stops stale rclone OAuth helpers holding port 53682
 pub fn cleanup_stale_rclone_oauth() {
-    let _ = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", "rclone.*config create"])
-        .output();
-    let _ = std::process::Command::new("pkill")
-        .args(["-TERM", "-f", "rclone.*authorize"])
-        .output();
+    terminate_matching_processes(is_rclone_oauth);
 }
 
 /// Prepares a mountpoint directory, ensuring it is unmounted and completely empty.
@@ -424,14 +478,6 @@ pub fn expand_cache_dir(name: &str) -> PathBuf {
     let dir = base.join(name);
     let _ = std::fs::create_dir_all(&dir);
     dir
-}
-
-pub fn get_gdrive_mount_path() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/share/mycloud/gdrive")
-    } else {
-        std::env::temp_dir().join("mycloud/gdrive")
-    }
 }
 
 /// Atomically writes content to path with 0o600 permissions using a .tmp sibling file
@@ -802,11 +848,7 @@ struct RcloneAboutResponse {
 
 #[derive(Debug, Deserialize)]
 struct RcloneCoreStatsResponse {
-    #[allow(dead_code)]
-    pub bytes: Option<u64>,
     pub speed: Option<f64>,
-    #[allow(dead_code)]
-    pub transfers: Option<u64>,
 }
 
 /// Generates an Apache htpasswd SHA1 record: `username:{SHA}base64(sha1(password))`
@@ -1027,7 +1069,6 @@ pub struct ProcessConfig {
     pub raw_mount_path: PathBuf,
     pub target_mount_path: PathBuf,
     pub fuse_bin: PathBuf,
-    pub config_path: PathBuf,
     pub webdav_addr: String,
     pub vault_webdav_addr: String,
     pub webdav_user: String,
@@ -1109,7 +1150,7 @@ impl ProcessManager {
         &self.config.raw_mount_path
     }
 
-    pub fn new(config: ProcessConfig, initial_quota: (u64, u64), initial_files: u64) -> Self {
+    pub fn new(config: ProcessConfig) -> Self {
         let http_timeout = Duration::from_secs(config.optimizations.network.http_timeout_secs);
         let about_timeout = Duration::from_secs(config.optimizations.network.about_timeout_secs);
 
@@ -1132,9 +1173,9 @@ impl ProcessManager {
             about_client,
             last_about_attempt: Arc::new(tokio::sync::RwLock::new(None)),
             about_unsupported: Arc::new(AtomicBool::new(false)),
-            cached_quota: Arc::new(tokio::sync::RwLock::new(initial_quota)),
+            cached_quota: Arc::new(tokio::sync::RwLock::new((0, 0))),
             last_file_count_attempt: Arc::new(tokio::sync::RwLock::new(None)),
-            cached_files_count: Arc::new(AtomicU64::new(initial_files)),
+            cached_files_count: Arc::new(AtomicU64::new(0)),
             restart_attempts: 0,
             next_restart_allowed: None,
             last_healthy_since: None,
@@ -1766,7 +1807,7 @@ impl ProcessManager {
             let cached_files = Arc::clone(&self.cached_files_count);
 
             tokio::task::spawn_blocking(move || {
-                // If count is already populated from config, skip expensive traversal of the 150GB remote mount
+                // Once counted, skip expensive traversal of the 150GB remote mount
                 if cached_files.load(Ordering::Relaxed) > 0 {
                     return;
                 }
@@ -1834,13 +1875,20 @@ impl ProcessManager {
             Duration::from_secs(self.config.optimizations.network.rc_ready_timeout_secs);
         let retry_interval =
             Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
-        wait_for_mount(
+        if let Err(e) = wait_for_mount(
             &self.config.target_mount_path,
             "fuse",
             mount_timeout,
             retry_interval,
         )
-        .await?;
+        .await
+        {
+            // Drop the child so the supervisor sees a missing service and retries
+            if let Some(mut fuse) = self.fuse_child.take() {
+                let _ = fuse.kill().await;
+            }
+            return Err(e);
+        }
 
         if self.config.optimizations.features.enable_freeze_prevention {
             apply_folder_freeze_prevention_rules(&self.config.target_mount_path);
@@ -2193,6 +2241,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_stale_rclone_matching_ignores_user_processes() {
+        let addr = "127.0.0.1:5572";
+        let ours = [
+            "/usr/bin/rclone",
+            "mount",
+            "g:Aksync/v",
+            "/run/user/1000/mycloud/raw_vault",
+            "--rc",
+            "--rc-addr",
+            addr,
+            "--rc-user",
+            "mycloud",
+        ];
+        assert!(is_aksync_rclone_on_addr(&ours, addr));
+        assert!(!is_aksync_rclone_on_addr(&ours, "127.0.0.1:5573"));
+        let webdav = [
+            "rclone",
+            "serve",
+            "webdav",
+            "g:",
+            "--addr",
+            "127.0.0.1:8765",
+            "--cache-dir",
+            "/home/u/.cache/mycloud/rclone_webdav_gdrive",
+        ];
+        assert!(is_aksync_rclone_on_addr(&webdav, "127.0.0.1:8765"));
+
+        for user_cmd in [
+            &["rclone", "mount", "g:", "/mnt/g", "--rc", "--rc-addr", addr][..],
+            &["rclone", "sync", "/data/5572", "g:5572"][..],
+            &["vim", "rclone", "--rc-addr", addr, "--rc-user", "mycloud"][..],
+            &[""][..],
+        ] {
+            assert!(!is_aksync_rclone_on_addr(user_cmd, addr), "{user_cmd:?}");
+        }
+        assert!(is_rclone_oauth(&[
+            "rclone",
+            "config",
+            "create",
+            "r",
+            "drive",
+            "config_is_local",
+            "true"
+        ]));
+        assert!(!is_rclone_oauth(&[
+            "rclone", "config", "create", "mine", "sftp"
+        ]));
+        assert!(!is_rclone_oauth(&["rclone", "config", "show"]));
+    }
+
+    #[test]
     fn test_unescape_octal() {
         assert_eq!(unescape_octal(r"hello\040world"), "hello world");
         assert_eq!(
@@ -2329,7 +2428,6 @@ mod tests {
             raw_mount_path: PathBuf::from("/tmp/raw"),
             target_mount_path: PathBuf::from("/tmp/target"),
             fuse_bin: PathBuf::from("mycloud-fuse"),
-            config_path: PathBuf::from("/tmp/config.toml"),
             webdav_addr: "127.0.0.1:8765".to_string(),
             vault_webdav_addr: "127.0.0.1:8766".to_string(),
             webdav_user: "u".to_string(),
@@ -2338,7 +2436,7 @@ mod tests {
             bwlimit: "off".to_string(),
             optimizations: opt,
         };
-        let mut pm = ProcessManager::new(cfg, (0, 0), 0);
+        let mut pm = ProcessManager::new(cfg);
         assert!(pm.can_attempt_restart());
 
         let expected_delays = [

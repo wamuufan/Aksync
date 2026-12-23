@@ -48,22 +48,31 @@ cleanup() {
     fi
     CLEANED_UP=1
 
-    if [ "${STARTED_DAEMON}" -eq 1 ] || pgrep -x "mycloud-daemon" >/dev/null 2>&1; then
-        # Gracefully stop daemon first, then FUSE and AkSync rclone child processes
-        if [ -n "${DAEMON_PID}" ] && kill -0 "${DAEMON_PID}" >/dev/null 2>&1; then
-            kill -TERM "${DAEMON_PID}" >/dev/null 2>&1 || true
-        fi
-        signal_aksync_procs TERM
+    # Another AkSync window still uses the daemon; the last one to close stops it
+    if pgrep -u "$(id -u)" -x "mycloud-gui" >/dev/null 2>&1; then
+        return
+    fi
 
-        # Brief wait for graceful shutdown
+    if [ "${STARTED_DAEMON}" -eq 1 ] || pgrep -x "mycloud-daemon" >/dev/null 2>&1; then
+        # Signal only the daemon: it stops FUSE before rclone and gives rclone up to 10s to finish writing.
+        pkill -TERM -u "$(id -u)" -x "mycloud-daemon" >/dev/null 2>&1 || true
+
+        # The daemon's own shutdown takes up to ~21s in the worst case, usually well under a second
         local i=0
-        while [ "${i}" -lt 20 ]; do
-            if ! aksync_procs_running; then
-                break
-            fi
+        while [ "${i}" -lt 250 ] && pgrep -u "$(id -u)" -x "mycloud-daemon" >/dev/null 2>&1; do
             sleep 0.1
             i=$((i + 1))
         done
+
+        # Stop anything the daemon left behind
+        if aksync_procs_running; then
+            signal_aksync_procs TERM
+            i=0
+            while [ "${i}" -lt 30 ] && aksync_procs_running; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+        fi
 
         # Force kill any remaining stubborn AkSync processes
         signal_aksync_procs KILL

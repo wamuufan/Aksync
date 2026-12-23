@@ -117,21 +117,46 @@ fi
 INSTALL_DIR="${HOME:?}/.local/bin/Aksync"
 LOCAL_BIN_DIR="${HOME:?}/.local/bin"
 
+aksync_running() {
+    pgrep -u "$(id -u)" -x "mycloud-gui|mycloud-daemon|mycloud-fuse" >/dev/null 2>&1
+}
+
+if aksync_running; then
+    echo "[INFO] AkSync is running. Closing it before the update..."
+    # Closing the window makes the launcher shut the daemon down cleanly; the daemon stops the rest
+    pkill -TERM -u "$(id -u)" -x "mycloud-gui" >/dev/null 2>&1 || true
+    pkill -TERM -u "$(id -u)" -x "mycloud-daemon" >/dev/null 2>&1 || true
+    waited=0
+    while [ "${waited}" -lt 300 ] && aksync_running; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    if aksync_running; then
+        echo "[ERROR] AkSync did not close within 30 seconds. Nothing was changed."
+        echo "[INFO] Quit AkSync from its tray menu, then run this installer again."
+        exit 1
+    fi
+fi
+
 echo "[INFO] Installing AkSync binaries and scripts to ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}" "${LOCAL_BIN_DIR}"
 
-cp "${BIN_SOURCE_DIR}/mycloud-daemon" "${INSTALL_DIR}/mycloud-daemon"
-cp "${BIN_SOURCE_DIR}/mycloud-fuse"   "${INSTALL_DIR}/mycloud-fuse"
-cp "${BIN_SOURCE_DIR}/mycloud-gui"    "${INSTALL_DIR}/mycloud-gui"
-cp "${SCRIPT_SOURCE_DIR}/aksync-launch.sh" "${INSTALL_DIR}/aksync-launch.sh"
-cp "${SCRIPT_SOURCE_DIR}/uninstall.sh"     "${INSTALL_DIR}/uninstall.sh"
-
-chmod 755 \
-    "${INSTALL_DIR}/mycloud-daemon" \
-    "${INSTALL_DIR}/mycloud-fuse" \
-    "${INSTALL_DIR}/mycloud-gui" \
-    "${INSTALL_DIR}/aksync-launch.sh" \
-    "${INSTALL_DIR}/uninstall.sh"
+# Copy everything next to its destination first and rename last, so a failed copy never leaves a mix of versions
+INSTALL_FILES=(
+    "${BIN_SOURCE_DIR}/mycloud-daemon"
+    "${BIN_SOURCE_DIR}/mycloud-fuse"
+    "${BIN_SOURCE_DIR}/mycloud-gui"
+    "${SCRIPT_SOURCE_DIR}/aksync-launch.sh"
+    "${SCRIPT_SOURCE_DIR}/uninstall.sh"
+)
+trap 'rm -f "${INSTALL_DIR:?}"/.*.new' EXIT
+for src in "${INSTALL_FILES[@]}"; do
+    install -m 755 "${src}" "${INSTALL_DIR}/.$(basename "${src}").new"
+done
+for src in "${INSTALL_FILES[@]}"; do
+    name="$(basename "${src}")"
+    mv -f "${INSTALL_DIR}/.${name}.new" "${INSTALL_DIR}/${name}"
+done
 
 echo "[INFO] Creating terminal launcher symlink at ${LOCAL_BIN_DIR}/aksync..."
 ln -sf "${INSTALL_DIR}/aksync-launch.sh" "${LOCAL_BIN_DIR}/aksync"
@@ -161,6 +186,14 @@ EOF
 # ------------------------------------------------------------------------------
 echo ""
 echo "[SUCCESS] AkSync has been installed successfully!"
+FUSE_VERSION="$(fusermount3 --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+if [[ -n "${FUSE_VERSION}" ]] \
+    && [[ "$(printf '%s\n' 3.15 "${FUSE_VERSION}" | sort -V | head -n1)" != "3.15" ]] \
+    && ! grep -qsE '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf; then
+    echo "[WARN] fusermount3 ${FUSE_VERSION} is older than 3.15, so the vault cannot be mounted until"
+    echo "       'user_allow_other' is enabled in /etc/fuse.conf. Enable it once with:"
+    echo "       echo user_allow_other | sudo tee -a /etc/fuse.conf"
+fi
 echo "[INFO] You can launch AkSync from your Application Menu (AkSync) or from the terminal with:"
 echo "       aksync"
 echo "[INFO] Make sure ${HOME}/.local/bin is included in your PATH if launching from the terminal."

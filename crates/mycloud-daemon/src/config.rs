@@ -82,18 +82,6 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub vault_verification_tag: Option<String>,
 
-    /// Last known cached storage used bytes (persisted for instant 0ms GUI startup)
-    #[serde(default)]
-    pub cached_storage_used: u64,
-
-    /// Last known cached storage total bytes (persisted for instant 0ms GUI startup)
-    #[serde(default)]
-    pub cached_storage_total: u64,
-
-    /// Last known cached count of monitored files (persisted for instant 0ms GUI startup)
-    #[serde(default)]
-    pub cached_files_count: u64,
-
     /// List of user home folders selected for cloud sync (e.g. ["Belgeler", "Masaüstü"])
     #[serde(default)]
     pub selected_sync_folders: Vec<String>,
@@ -163,9 +151,6 @@ impl Default for DaemonConfig {
             vault_salt_base64: None,
             vault_initialized: false,
             vault_verification_tag: None,
-            cached_storage_used: 0,
-            cached_storage_total: 0,
-            cached_files_count: 0,
             selected_sync_folders: Vec::new(),
             custom_sync_folders: Vec::new(),
             sync_hidden_files: opt.sync.default_sync_hidden_files,
@@ -824,8 +809,6 @@ pub struct SyncSection {
     pub home_sync_interval_secs: u64,
     #[serde(default = "default_stats_interval_ms")]
     pub stats_interval_ms: u64,
-    #[serde(default = "default_transfers")]
-    pub transfers: u32,
     #[serde(default = "default_sync_hidden_files")]
     pub default_sync_hidden_files: bool,
 }
@@ -838,8 +821,6 @@ pub struct ProcessSection {
     pub webdav_bind_addr: String,
     #[serde(default = "default_vault_webdav_bind_addr")]
     pub vault_webdav_bind_addr: String,
-    #[serde(default = "default_rc_bind_addr")]
-    pub rc_bind_addr: String,
     #[serde(default = "default_vault_rc_bind_addr")]
     pub vault_rc_bind_addr: String,
 }
@@ -912,9 +893,6 @@ fn default_home_sync_interval_secs() -> u64 {
 fn default_stats_interval_ms() -> u64 {
     1000
 }
-fn default_transfers() -> u32 {
-    4
-}
 fn default_sync_hidden_files() -> bool {
     false
 }
@@ -926,9 +904,6 @@ fn default_webdav_bind_addr() -> String {
 }
 fn default_vault_webdav_bind_addr() -> String {
     "127.0.0.1:8766".to_string()
-}
-fn default_rc_bind_addr() -> String {
-    "127.0.0.1:5572".to_string()
 }
 fn default_vault_rc_bind_addr() -> String {
     "127.0.0.1:5573".to_string()
@@ -1010,7 +985,6 @@ impl Default for SyncSection {
         Self {
             home_sync_interval_secs: default_home_sync_interval_secs(),
             stats_interval_ms: default_stats_interval_ms(),
-            transfers: default_transfers(),
             default_sync_hidden_files: default_sync_hidden_files(),
         }
     }
@@ -1022,7 +996,6 @@ impl Default for ProcessSection {
             sigterm_timeout_secs: default_sigterm_timeout_secs(),
             webdav_bind_addr: default_webdav_bind_addr(),
             vault_webdav_bind_addr: default_vault_webdav_bind_addr(),
-            rc_bind_addr: default_rc_bind_addr(),
             vault_rc_bind_addr: default_vault_rc_bind_addr(),
         }
     }
@@ -1227,7 +1200,6 @@ provider = AWS
         assert_eq!(cfg.cache.dir_cache_time, "24h");
         assert_eq!(cfg.cache.attr_timeout, "5s");
         assert_eq!(cfg.network.drive_pacer_burst, 10);
-        assert_eq!(cfg.sync.transfers, 4);
         assert_eq!(cfg.sync.home_sync_interval_secs, 30);
         assert_eq!(cfg.process.sigterm_timeout_secs, 3);
         assert_eq!(cfg.network.timeout, "30s");
