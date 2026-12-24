@@ -74,6 +74,8 @@ jobs:
 
       - name: Cache Cargo Registry and Build Artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install Trunk (WASM Bundler)
         uses: taiki-e/install-action@v2
@@ -84,11 +86,13 @@ jobs:
         working-directory: crates/mycloud-gui
         run: trunk build --config Trunk.toml --release
 
-      - name: Run Workspace Unit & Integration Tests
-        run: cargo test --workspace --locked
-
+      # The frontend is already built by Trunk; compiling it again for Linux is wasted time
       - name: Build Release Binaries (mycloud-daemon, mycloud-fuse, mycloud-gui)
-        run: cargo build --workspace --release --locked
+        run: cargo build --workspace --exclude mycloud-gui-frontend --release --locked
+
+      # Same profile and packages as above, so the dependencies are not compiled a second time
+      - name: Run Workspace Unit & Integration Tests
+        run: cargo test --workspace --exclude mycloud-gui-frontend --release --locked
 
       - name: Package Archive (aksync-linux-x86_64.tar.gz)
         run: |
