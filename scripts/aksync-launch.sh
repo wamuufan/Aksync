@@ -27,19 +27,22 @@ unmount_fuse_mounts() {
     fi
 }
 
+# Only this user's processes: another user on the same computer may run AkSync too
+OWN_UID="$(id -u)"
+
 signal_aksync_procs() {
     local sig="$1"
-    pkill "-${sig}" -x "mycloud-daemon" >/dev/null 2>&1 || true
-    pkill "-${sig}" -x "mycloud-fuse" >/dev/null 2>&1 || true
-    pkill "-${sig}" -f "rclone.*127\.0\.0\.1:876[56]" >/dev/null 2>&1 || true
-    pkill "-${sig}" -f "rclone mount.*mycloud/raw_" >/dev/null 2>&1 || true
+    pkill "-${sig}" -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1 || true
+    pkill "-${sig}" -u "${OWN_UID}" -x "mycloud-fuse" >/dev/null 2>&1 || true
+    pkill "-${sig}" -u "${OWN_UID}" -f "rclone serve webdav.*127\.0\.0\.1:876[56]" >/dev/null 2>&1 || true
+    pkill "-${sig}" -u "${OWN_UID}" -f "rclone mount.*mycloud/raw_" >/dev/null 2>&1 || true
 }
 
 aksync_procs_running() {
-    pgrep -x "mycloud-daemon" >/dev/null 2>&1 \
-        || pgrep -x "mycloud-fuse" >/dev/null 2>&1 \
-        || pgrep -f "rclone.*127\.0\.0\.1:876[56]" >/dev/null 2>&1 \
-        || pgrep -f "rclone mount.*mycloud/raw_" >/dev/null 2>&1
+    pgrep -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1 \
+        || pgrep -u "${OWN_UID}" -x "mycloud-fuse" >/dev/null 2>&1 \
+        || pgrep -u "${OWN_UID}" -f "rclone serve webdav.*127\.0\.0\.1:876[56]" >/dev/null 2>&1 \
+        || pgrep -u "${OWN_UID}" -f "rclone mount.*mycloud/raw_" >/dev/null 2>&1
 }
 
 cleanup() {
@@ -49,17 +52,17 @@ cleanup() {
     CLEANED_UP=1
 
     # Another AkSync window still uses the daemon; the last one to close stops it
-    if pgrep -u "$(id -u)" -x "mycloud-gui" >/dev/null 2>&1; then
+    if pgrep -u "${OWN_UID}" -x "mycloud-gui" >/dev/null 2>&1; then
         return
     fi
 
-    if [ "${STARTED_DAEMON}" -eq 1 ] || pgrep -x "mycloud-daemon" >/dev/null 2>&1; then
+    if [ "${STARTED_DAEMON}" -eq 1 ] || pgrep -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1; then
         # Signal only the daemon: it stops FUSE before rclone and gives rclone up to 10s to finish writing.
-        pkill -TERM -u "$(id -u)" -x "mycloud-daemon" >/dev/null 2>&1 || true
+        pkill -TERM -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1 || true
 
         # The daemon's own shutdown takes up to ~21s in the worst case, usually well under a second
         local i=0
-        while [ "${i}" -lt 250 ] && pgrep -u "$(id -u)" -x "mycloud-daemon" >/dev/null 2>&1; do
+        while [ "${i}" -lt 250 ] && pgrep -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1; do
             sleep 0.1
             i=$((i + 1))
         done
@@ -84,7 +87,7 @@ cleanup() {
 trap cleanup INT TERM
 
 # Start daemon if it is not already running
-if ! pgrep -x "mycloud-daemon" >/dev/null 2>&1; then
+if ! pgrep -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1; then
     # Clean up any stale or hanging FUSE mounts before starting
     unmount_fuse_mounts
 

@@ -186,14 +186,6 @@ EOF
 # ------------------------------------------------------------------------------
 echo ""
 echo "[SUCCESS] AkSync has been installed successfully!"
-FUSE_VERSION="$(fusermount3 --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
-if [[ -n "${FUSE_VERSION}" ]] \
-    && [[ "$(printf '%s\n' 3.15 "${FUSE_VERSION}" | sort -V | head -n1)" != "3.15" ]] \
-    && ! grep -qsE '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf; then
-    echo "[WARN] fusermount3 ${FUSE_VERSION} is older than 3.15, so the vault cannot be mounted until"
-    echo "       'user_allow_other' is enabled in /etc/fuse.conf. Enable it once with:"
-    echo "       echo user_allow_other | sudo tee -a /etc/fuse.conf"
-fi
 echo "[INFO] You can launch AkSync from your Application Menu (AkSync) or from the terminal with:"
 echo "       aksync"
 echo "[INFO] Make sure ${HOME}/.local/bin is included in your PATH if launching from the terminal."

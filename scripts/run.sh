@@ -6,7 +6,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="${HOME:?}/.cargo/bin:${HOME:?}/.local/bin:${PATH}"
-export PKG_CONFIG_PATH="${HOME:?}/.pkgconfig:${ROOT_DIR}/.pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
 
 DAEMON_PID=""
 LIBEXEC_TMP=""
@@ -15,7 +14,6 @@ LIBEXEC_TMP=""
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
 YELLOW='\033[1;33m'
-RED='\033[0;31m'
 NC='\033[0m'
 
 log_info() {
@@ -30,38 +28,41 @@ log_warn() {
     echo -e "${YELLOW}[WARN]${NC} $1"
 }
 
-log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
 # ------------------------------------------------------------------------------
 # 0. Ensure Native Binaries Exist (Auto-build if missing or outdated)
 # ------------------------------------------------------------------------------
 if [ ! -f "${ROOT_DIR}/target/release/mycloud-daemon" ] || \
    [ ! -f "${ROOT_DIR}/target/release/mycloud-fuse" ] || \
    [ ! -f "${ROOT_DIR}/target/release/mycloud-gui" ] || \
-   [ -n "$(find "${ROOT_DIR}/crates" -name '*.rs' -newer "${ROOT_DIR}/target/release/mycloud-daemon" 2>/dev/null)" ]; then
+   [ -n "$(find "${ROOT_DIR}/crates" "${ROOT_DIR}/Cargo.toml" "${ROOT_DIR}/optimizations.toml" \
+        \( -name '*.rs' -o -name '*.toml' -o -name 'index.html' -o -name 'tauri.conf.json' \) \
+        -not -path '*/dist/*' -newer "${ROOT_DIR}/target/release/mycloud-daemon" 2>/dev/null)" ]; then
     log_warn "Release binaries missing or outdated. Running ./scripts/build.sh..."
     "${ROOT_DIR}/scripts/build.sh"
 fi
 
-# Clean up any leftover AkSync processes and mounts from prior sessions before starting
-pkill -TERM -x "mycloud-daemon" 2>/dev/null || true
-pkill -TERM -x "mycloud-fuse" 2>/dev/null || true
-pkill -TERM -f "rclone.*127\.0\.0\.1:876[56]" 2>/dev/null || true
-pkill -TERM -f "rclone mount.*mycloud/raw_" 2>/dev/null || true
-pkill -TERM -f "rclone config create mycloud_gdrive" 2>/dev/null || true
-sleep 0.2
+OWN_UID="$(id -u)"
 
-fusermount3 -u -z "${HOME:?}/.local/share/mycloud/gdrive" 2>/dev/null || true
-fusermount3 -u -z "${HOME:?}/.local/share/mycloud/vault" 2>/dev/null || true
-fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_vault" 2>/dev/null || true
-fusermount3 -u -z "${HOME:?}/MyCloud" 2>/dev/null || true
-fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_mount" 2>/dev/null || true
-if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-    fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_vault" 2>/dev/null || true
-    fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_mount" 2>/dev/null || true
-fi
+stop_leftovers() {
+    pkill -TERM -u "${OWN_UID}" -x "mycloud-fuse" 2>/dev/null || true
+    pkill -TERM -u "${OWN_UID}" -f "rclone serve webdav.*127\.0\.0\.1:876[56]" 2>/dev/null || true
+    pkill -TERM -u "${OWN_UID}" -f "rclone mount.*mycloud/raw_" 2>/dev/null || true
+
+    # Lazily unmount so file managers (e.g. Dolphin) never cause 'Device or resource busy'
+    fusermount3 -u -z "${HOME:?}/.local/share/mycloud/vault" 2>/dev/null || true
+    fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_vault" 2>/dev/null || true
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_vault" 2>/dev/null || true
+    fi
+}
+
+# Stop a daemon from an earlier session first; it shuts its own processes down in the right order
+pkill -TERM -u "${OWN_UID}" -x "mycloud-daemon" 2>/dev/null || true
+for _ in {1..250}; do
+    pgrep -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1 || break
+    sleep 0.1
+done
+stop_leftovers
 
 # ------------------------------------------------------------------------------
 # 1. Start mycloud-daemon in background
@@ -77,28 +78,16 @@ cleanup() {
         kill -TERM "${DAEMON_PID}" 2>/dev/null || true
         wait "${DAEMON_PID}" 2>/dev/null || true
     fi
-    pkill -TERM -x "mycloud-fuse" 2>/dev/null || true
-    pkill -TERM -f "rclone.*127\.0\.0\.1:876[56]" 2>/dev/null || true
-    pkill -TERM -f "rclone mount.*mycloud/raw_" 2>/dev/null || true
-    pkill -TERM -f "rclone config create mycloud_gdrive" 2>/dev/null || true
-
-    # Lazily unmount so file managers (e.g. Dolphin) never cause 'Device or resource busy'
-    fusermount3 -u -z "${HOME:?}/.local/share/mycloud/gdrive" 2>/dev/null || true
-    fusermount3 -u -z "${HOME:?}/.local/share/mycloud/vault" 2>/dev/null || true
-    fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_vault" 2>/dev/null || true
-    fusermount3 -u -z "${HOME:?}/MyCloud" 2>/dev/null || true
-    fusermount3 -u -z "${HOME:?}/.cache/mycloud/raw_mount" 2>/dev/null || true
-    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
-        fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_vault" 2>/dev/null || true
-        fusermount3 -u -z "${XDG_RUNTIME_DIR}/mycloud/raw_mount" 2>/dev/null || true
-    fi
+    stop_leftovers
 
     if [ -n "${LIBEXEC_TMP:-}" ] && [ -d "${LIBEXEC_TMP}" ]; then
         rm -rf "${LIBEXEC_TMP:?}"
     fi
     log_success "Daemon process terminated cleanly."
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log_success "mycloud-daemon active (PID: ${DAEMON_PID}). Waiting for IPC readiness..."
 for _ in {1..100}; do

@@ -91,7 +91,6 @@ pub struct TransferStats {
     pub download_speed: u64,
     pub storage_used: u64,
     pub storage_total: u64,
-    pub files_synced: u64,
 }
 
 #[derive(Serialize)]
@@ -232,7 +231,6 @@ pub async fn get_transfer_stats() -> TransferStats {
         download_speed: 0,
         storage_used: 0,
         storage_total: 0,
-        files_synced: 0,
     };
 
     let empty_args = JsValue::from_str("{}");

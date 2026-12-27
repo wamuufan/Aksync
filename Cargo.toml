@@ -8,26 +8,26 @@ members = [
     "crates/mycloud-gui/src-tauri",
 ]
 
-# Sürüm numarasının tek kaynağı. Her yayında yalnızca ilk sayıyı artırın (7.0.0 -> 8.0.0);
-# yayın etiketi buradan üretilir (v7, v8, ...).
+# The only source of the version number. For each release raise only the first number (7.0.0 -> 8.0.0);
+# the release tag is derived from it (v7, v8, ...).
 [workspace.package]
 version = "7.0.0"
 
 # ==============================================================================
-# Profil ve Disk Optimizasyonları
+# Profiles and disk usage
 # ==============================================================================
 
-# Geliştirme (debug) profili: Kendi kodumuz için hafif debug (satır bilgisi)
+# Development profile: light debug info (line numbers) for our own code
 [profile.dev]
 debug = 1
 
-# Dış bağımlılıkların devasa debug sembollerini (DWARF) kapatıp kodları optimize eder.
-# Bu ayar disk kullanımını %70-%80 oranında düşürür ve linkleme süresini ciddi hızlandırır.
+# Optimizes the dependencies and leaves out their huge debug symbols (DWARF). This cuts disk usage by
+# 70-80% and makes linking much faster.
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
 
-# Sürüm (release) profili: Maksimum sıkıştırma ve sembol temizliği
+# Release profile: smallest and fastest binaries, without symbols
 [profile.release]
 opt-level = 3
 lto = "thin"

@@ -201,48 +201,13 @@ impl DaemonConfig {
 
     /// Saves the current configuration to disk atomically with 0o600 permissions
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-
         let content = toml::to_string_pretty(self)?;
-        let tmp_path = path.with_extension("toml.tmp");
-
-        {
-            use std::fs::OpenOptions;
-            use std::io::Write;
-
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-
-            let mut file = options.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-        }
-
-        std::fs::rename(&tmp_path, path)?;
+        write_file_atomic_0600(path, &content)?;
 
         #[cfg(unix)]
-        {
+        if let Some(parent) = path.parent() {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
 
         info!("Saved daemon configuration to {:?}", path);
@@ -322,47 +287,44 @@ pub fn validate_root_prefix(
     Ok(normalized)
 }
 
-/// Atomically writes content to `path` with `0o600` permissions (and `0o700` parent directory).
+/// Atomically writes content to `path` with `0o600` permissions.
+///
+/// A missing parent directory is created with `0o700`; an existing one keeps its permissions, because it
+/// may be shared (`~/.local/share`, `~/.config/gtk-3.0`). A symlink is written through, not replaced.
 pub fn write_file_atomic_0600(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
-    let rand_val = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), rand_val));
-    {
-        use std::fs::OpenOptions;
-        use std::io::Write;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp_path = target.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
+        std::fs::rename(&tmp_path, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    std::fs::rename(&tmp_path, path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    written
 }
 
 /// Resolves the active `rclone.conf` path from environment variables without spawning a subprocess.
@@ -426,6 +388,23 @@ pub fn parse_rclone_remote_names(content: &str) -> Vec<String> {
     remotes
 }
 
+/// Refuses to edit an `rclone.conf` protected with a configuration password: it is one encrypted blob, and
+/// adding plain text to it would make every remote in it unreadable.
+fn ensure_plain_rclone_conf(content: &str) -> Result<(), String> {
+    let encrypted = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with(['#', ';']))
+        .is_some_and(|l| l.starts_with("RCLONE_ENCRYPT_"));
+    if encrypted {
+        return Err(
+            "rclone.conf is encrypted with a configuration password, which AkSync does not support"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_ini_section(section: &str) -> Result<(), String> {
     if section.is_empty()
         || section.contains('\n')
@@ -465,6 +444,7 @@ pub fn upsert_rclone_conf_section_in_content(
     section_name: &str,
     entries: &[(&str, &str)],
 ) -> Result<String, String> {
+    ensure_plain_rclone_conf(existing)?;
     validate_ini_section(section_name)?;
     for (k, v) in entries {
         validate_ini_kv(k, v)?;
@@ -531,12 +511,73 @@ pub fn upsert_rclone_conf_section(
         .map_err(|e| format!("Failed to write rclone config {:?}: {e}", conf_path))
 }
 
+/// Returns the raw lines of `[section_name]`, header included
+fn rclone_conf_section_lines<'a>(content: &'a str, section_name: &str) -> Option<Vec<&'a str>> {
+    let mut lines: Option<Vec<&str>> = None;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if lines.is_some() {
+                break;
+            }
+            if t[1..t.len() - 1].trim() == section_name {
+                lines = Some(vec![line]);
+            }
+        } else if let Some(lines) = lines.as_mut() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Puts `[section_name]` back to what it was in `original` and leaves the other sections as they are now:
+/// running rclone processes store renewed login tokens there.
+pub fn restore_rclone_conf_section(
+    conf_path: &Path,
+    original: &str,
+    section_name: &str,
+) -> Result<(), String> {
+    let current = match std::fs::read_to_string(conf_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed to read rclone config {conf_path:?}: {e}")),
+    };
+    ensure_plain_rclone_conf(&current)?;
+    let before = rclone_conf_section_lines(original, section_name);
+    let now = rclone_conf_section_lines(&current, section_name);
+    if before == now {
+        return Ok(());
+    }
+
+    let mut lines: Vec<&str> = Vec::new();
+    let mut in_section = false;
+    for line in current.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_section = t[1..t.len() - 1].trim() == section_name;
+            if in_section {
+                lines.extend(before.iter().flatten());
+            }
+        }
+        if !in_section {
+            lines.push(line);
+        }
+    }
+    if now.is_none() {
+        lines.extend(before.iter().flatten());
+    }
+    let restored: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    write_file_atomic_0600(conf_path, &restored)
+        .map_err(|e| format!("Failed to write rclone config {conf_path:?}: {e}"))
+}
+
 /// Updates or removes specific keys inside an existing `[section_name]` without disturbing other keys (like `token`) or sections.
 pub fn update_rclone_conf_keys_in_content(
     existing: &str,
     section_name: &str,
     updates: &[(&str, Option<&str>)],
 ) -> Result<Option<String>, String> {
+    ensure_plain_rclone_conf(existing)?;
     validate_ini_section(section_name)?;
     for (k, v_opt) in updates {
         validate_ini_kv(k, v_opt.unwrap_or(""))?;
@@ -821,8 +862,8 @@ pub struct ProcessSection {
     pub webdav_bind_addr: String,
     #[serde(default = "default_vault_webdav_bind_addr")]
     pub vault_webdav_bind_addr: String,
-    #[serde(default = "default_vault_rc_bind_addr")]
-    pub vault_rc_bind_addr: String,
+    #[serde(default = "default_webdav_rc_bind_addr")]
+    pub webdav_rc_bind_addr: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -905,7 +946,7 @@ fn default_webdav_bind_addr() -> String {
 fn default_vault_webdav_bind_addr() -> String {
     "127.0.0.1:8766".to_string()
 }
-fn default_vault_rc_bind_addr() -> String {
+fn default_webdav_rc_bind_addr() -> String {
     "127.0.0.1:5573".to_string()
 }
 fn default_rclone_timeout() -> String {
@@ -996,7 +1037,7 @@ impl Default for ProcessSection {
             sigterm_timeout_secs: default_sigterm_timeout_secs(),
             webdav_bind_addr: default_webdav_bind_addr(),
             vault_webdav_bind_addr: default_vault_webdav_bind_addr(),
-            vault_rc_bind_addr: default_vault_rc_bind_addr(),
+            webdav_rc_bind_addr: default_webdav_rc_bind_addr(),
         }
     }
 }
@@ -1163,6 +1204,19 @@ provider = AWS
                 .is_err()
         );
 
+        // An encrypted configuration must never be edited
+        let encrypted = "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nQUJDREVG\n";
+        assert!(
+            upsert_rclone_conf_section_in_content(encrypted, "aksync_s3", &[("type", "s3")])
+                .is_err()
+        );
+        assert!(update_rclone_conf_keys_in_content(
+            encrypted,
+            "aksync_s3",
+            &[("client_id", Some("x"))]
+        )
+        .is_err());
+
         // Atomic 0o600 file write preserving unrelated sections
         let temp_dir =
             std::env::temp_dir().join(format!("mycloud_rclone_conf_test_{}", std::process::id()));
@@ -1189,6 +1243,69 @@ provider = AWS
         assert!(on_disk.contains("[existing_drive]\ntype = drive"));
         assert!(on_disk.contains("[aksync_webdav]\ntype = webdav\nvendor = nextcloud"));
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_restoring_a_remote_keeps_other_sections() {
+        let dir =
+            std::env::temp_dir().join(format!("mycloud_conf_restore_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rclone.conf");
+        let original =
+            "[mine]\ntype = onedrive\ntoken = old\n\n[aksync_s3]\ntype = s3\nregion = a\n";
+
+        // The attempt failed while another process renewed a token
+        let failed = original
+            .replace("token = old", "token = renewed")
+            .replace("region = a", "region = wrong");
+        std::fs::write(&path, &failed).unwrap();
+        restore_rclone_conf_section(&path, original, "aksync_s3").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("token = old", "token = renewed")
+        );
+
+        // A remote that did not exist before is removed again
+        std::fs::write(&path, format!("{original}\n[aksync_webdav]\nurl = x\n")).unwrap();
+        restore_rclone_conf_section(&path, original, "aksync_webdav").unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("webdav"));
+        // A remote that was lost comes back
+        std::fs::write(&path, "[mine]\ntype = onedrive\n").unwrap();
+        restore_rclone_conf_section(&path, original, "aksync_s3").unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[aksync_s3]\ntype = s3\nregion = a\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_atomic_write_keeps_shared_parent_mode_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("mycloud_atomic_write_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (shared, dotfiles) = (base.join("shared"), base.join("dotfiles"));
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dotfiles.join("bookmarks"), "old").unwrap();
+        let link = shared.join("bookmarks");
+        std::os::unix::fs::symlink(dotfiles.join("bookmarks"), &link).unwrap();
+
+        write_file_atomic_0600(&link, "new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(dotfiles.join("bookmarks")).unwrap(),
+            "new"
+        );
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&shared), 0o755);
+
+        write_file_atomic_0600(&base.join("private/file"), "x").unwrap();
+        assert_eq!(mode(&base.join("private")), 0o700);
+        assert_eq!(std::fs::read_dir(&dotfiles).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

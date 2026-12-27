@@ -142,8 +142,8 @@ impl Language {
 
     pub fn synced_home_folders_subtitle(&self) -> &'static str {
         match self {
-            Self::English => "Selected folders are automatically backed up to the encrypted vault",
-            Self::Turkish => "Seçili klasörler şifreli kasaya otomatik yedeklenir",
+            Self::English => "Selected folders are kept in two-way sync with the encrypted vault; deletions apply to both sides",
+            Self::Turkish => "Seçili klasörler şifreli kasayla çift yönlü eşitlenir; silme işlemleri iki tarafa da uygulanır",
         }
     }
 
@@ -186,8 +186,36 @@ impl Language {
 
     pub fn wizard_title(&self) -> &'static str {
         match self {
-            Self::English => "Welcome to MyCloud",
-            Self::Turkish => "MyCloud'a Hoş Geldiniz",
+            Self::English => "Welcome to AkSync",
+            Self::Turkish => "AkSync'e Hoş Geldiniz",
+        }
+    }
+
+    pub fn wizard_badge_connected(&self) -> &'static str {
+        match self {
+            Self::English => "Connected",
+            Self::Turkish => "Bağlandı",
+        }
+    }
+
+    pub fn wizard_badge_found_in_cloud(&self) -> &'static str {
+        match self {
+            Self::English => "Found in Cloud",
+            Self::Turkish => "Bulutta Bulundu",
+        }
+    }
+
+    pub fn wizard_recovery_key_empty(&self) -> &'static str {
+        match self {
+            Self::English => "Please enter the recovery key.",
+            Self::Turkish => "Lütfen kurtarma anahtarını girin.",
+        }
+    }
+
+    pub fn optional_placeholder(&self) -> &'static str {
+        match self {
+            Self::English => "Optional",
+            Self::Turkish => "İsteğe bağlı",
         }
     }
 
@@ -1008,6 +1036,13 @@ impl Language {
         }
     }
 
+    pub fn settings_empty_trash_confirm_btn(&self) -> &'static str {
+        match self {
+            Self::English => "Delete permanently? Click again",
+            Self::Turkish => "Kalıcı olarak silinsin mi? Tekrar tıklayın",
+        }
+    }
+
     pub fn settings_emptying_trash_btn(&self) -> &'static str {
         match self {
             Self::English => "Emptying...",
@@ -1480,10 +1515,38 @@ impl Language {
                     "Geçersiz kurtarma anahtarı.".to_string()
                 } else if clean.contains("Invalid current master password") {
                     "Mevcut ana şifre hatalı.".to_string()
-                } else if clean.contains("Daemon offline") || clean.contains("socket") {
+                } else if clean.contains("Daemon IPC request timed out") {
+                    "Arka plan servisi zamanında yanıt vermedi.".to_string()
+                } else if clean.contains("Daemon offline")
+                    || clean.contains("Failed to contact daemon")
+                    || clean.contains("socket")
+                {
                     "Arka plan servisi çevrimdışı. Bağlanılamadı.".to_string()
-                } else if clean.contains("Vault has not been initialized") {
+                } else if clean.contains("Vault is not initialized") {
                     "Kasa henüz başlatılmamış.".to_string()
+                } else if clean.contains("belong to no known vault") {
+                    "Bu isimdeki bulut klasöründe zaten bilinmeyen dosyalar var. Lütfen farklı bir kasa adı seçin."
+                        .to_string()
+                } else if clean.contains("already contains a different vault") {
+                    "Yeni depolamada aynı isimde farklı bir kasa var; sağlayıcı değiştirilmedi."
+                        .to_string()
+                } else if let Some((_, detail)) =
+                    clean.split_once("Could not check cloud storage for an existing vault: ")
+                {
+                    format!("Bulutta mevcut kasa olup olmadığı denetlenemedi: {detail}")
+                } else if let Some((_, detail)) =
+                    clean.split_once("Could not list the vaults in cloud storage: ")
+                {
+                    format!("Buluttaki kasalar listelenemedi: {detail}")
+                } else if clean.contains("could not be removed from the trash") {
+                    "Çöp kutusundaki bazı dosyalar silinemedi. Lütfen yeniden deneyin.".to_string()
+                } else if clean.contains("encrypted with a configuration password") {
+                    "rclone.conf bir yapılandırma parolasıyla şifrelenmiş; AkSync bunu desteklemiyor."
+                        .to_string()
+                } else if clean.contains("exited unexpectedly")
+                    || clean.contains("exited prematurely")
+                {
+                    "Kasa bağlantısı kesildi; otomatik olarak yeniden bağlanılıyor.".to_string()
                 } else if clean.contains("Mass deletion blocked") {
                     if let Some((folder_part, rest)) = clean
                         .strip_prefix("Mass deletion blocked in '")

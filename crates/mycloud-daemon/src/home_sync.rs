@@ -22,6 +22,8 @@ static TRASH_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// remote tree, so it must not run after every 30-second sync cycle.
 const RAW_REFRESH_INTERVAL_SECS: u64 = 600;
 static LAST_RAW_REFRESH_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+/// Set once the sync state is known to belong to the currently mounted vault.
+static SYNC_STATE_VERIFIED: AtomicBool = AtomicBool::new(false);
 /// Last reported deletion count per blocked folder, so a persisting block is reported once rather than every cycle.
 static REPORTED_BLOCKS: std::sync::Mutex<BTreeMap<PathBuf, usize>> =
     std::sync::Mutex::new(BTreeMap::new());
@@ -76,6 +78,8 @@ impl Default for SyncSafetyPolicy {
 pub struct TrashStats {
     pub file_count: u64,
     pub total_bytes: u64,
+    /// Files that could not be removed when emptying the Trash
+    pub failed_count: u64,
 }
 
 /// Requests cancellation of any active home synchronization cycle.
@@ -200,6 +204,36 @@ fn normalize_or_canonicalize(path: &Path) -> PathBuf {
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+/// Checks a newly selected home folder against the other synced folders. Overlapping folders would be stored
+/// in the vault twice.
+pub fn check_home_folder_overlap(
+    folder: &str,
+    selected: &[String],
+    custom: &[CustomSyncFolder],
+) -> Result<(), String> {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()));
+    let path = normalize_or_canonicalize(&home.join(folder));
+    for other in selected.iter().filter(|other| *other != folder) {
+        if paths_overlap(&path, &normalize_or_canonicalize(&home.join(other))) {
+            return Err(format!(
+                "Folder path overlaps with an enabled Home Folder '{other}'"
+            ));
+        }
+    }
+    for other in custom {
+        if paths_overlap(
+            &path,
+            &normalize_or_canonicalize(Path::new(&other.local_path)),
+        ) {
+            return Err(format!(
+                "Folder path overlaps with existing custom folder '{}' ({})",
+                other.alias, other.local_path
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validates and normalizes a user-specified custom directory for bidirectional sync under `vault/custom/<alias>`.
@@ -399,6 +433,10 @@ pub struct FileEntryState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FolderSyncManifest {
     pub version: u32,
+    /// Local folder these entries describe. An alias can be removed and added again for another folder,
+    /// whose files must not look deleted because of the old entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_root: Option<String>,
     pub files: BTreeMap<String, FileEntryState>,
 }
 
@@ -406,9 +444,59 @@ impl Default for FolderSyncManifest {
     fn default() -> Self {
         Self {
             version: 1,
+            local_root: None,
             files: BTreeMap::new(),
         }
     }
+}
+
+/// Forgets what was synced so far. Without manifests the next cycle merges both sides and deletes nothing.
+pub fn reset_sync_state(target_vault_path: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(get_sync_state_dir(target_vault_path)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let is_manifest = path.extension().is_some_and(|e| e == "json")
+            && path != get_activity_log_path(target_vault_path);
+        if is_manifest || path == get_vault_id_path(target_vault_path) {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn get_vault_id_path(target_vault_path: &Path) -> PathBuf {
+    get_sync_state_dir(target_vault_path).join("vault_id")
+}
+
+/// Makes the next sync cycle check that the sync state belongs to the mounted vault.
+pub fn require_vault_check() {
+    SYNC_STATE_VERIFIED.store(false, Ordering::SeqCst);
+}
+
+/// Makes sure the manifests describe the vault that is mounted now.
+///
+/// After switching the storage account or recovering another vault, files recorded for the old vault are
+/// missing in the new one, which looks exactly like a deletion in the vault and would remove the local
+/// copies. The random identity of the vault's root directory tells the vaults apart.
+fn bind_sync_state_to_vault(target_vault_path: &Path, raw_mount: &Path) -> std::io::Result<()> {
+    let identity = std::fs::read(raw_mount.join(".aksync_diriv"))?;
+    let vault_id = hex::encode(Sha1::digest(&identity));
+    let id_path = get_vault_id_path(target_vault_path);
+    match std::fs::read_to_string(&id_path) {
+        Ok(saved) if saved.trim() == vault_id => return Ok(()),
+        Ok(_) => {
+            info!("A different vault is mounted; starting its sync state from scratch");
+            reset_sync_state(target_vault_path)?;
+        }
+        // Sync state from a version that did not record the vault
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::config::write_file_atomic_0600(&id_path, &vault_id)
 }
 
 /// Derives the state directory for storing sync manifests.
@@ -702,6 +790,7 @@ pub fn should_skip_name(name: &str, sync_hidden: bool) -> bool {
         || name.starts_with(".aksync_")
         || name.ends_with(".tmp")
         || name.ends_with(".part")
+        || name.ends_with(".crdownload")
         || name.contains(".tmp.")
     {
         return true;
@@ -850,15 +939,50 @@ pub fn copy_file_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<Fil
     copy_file_checked(src, dst, &|| Ok(()))
 }
 
-/// Downloads a vault file, refusing to replace a local file that changed after it was scanned.
-fn download_file(
-    vault_file: &Path,
-    local_file: &Path,
-    expected_local: Option<&FileEntryState>,
+/// Copies a file to the other side, refusing to replace a destination that changed after it was scanned
+/// (`None`: that did not exist). It is then compared again in the next cycle.
+fn transfer_file(
+    src: &Path,
+    dst: &Path,
+    expected_dst: Option<&FileEntryState>,
 ) -> std::io::Result<FileEntryState> {
-    copy_file_checked(vault_file, local_file, &|| {
-        ensure_unchanged(local_file, expected_local)
-    })
+    copy_file_checked(src, dst, &|| ensure_unchanged(dst, expected_dst))
+}
+
+/// Compares the content of two files.
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    let (mut buf_a, mut buf_b) = (vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]);
+    loop {
+        let len = a.read(&mut buf_a)?;
+        if len == 0 {
+            return Ok(b.read(&mut buf_b[..1])? == 0);
+        }
+        match b.read_exact(&mut buf_b[..len]) {
+            Ok(()) if buf_a[..len] == buf_b[..len] => {}
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Gives the local file the vault copy's timestamp if both have the same content. Such files differ only in
+/// their dates (restored from a backup, or a provider without modification times) and are no conflict.
+fn adopt_identical_file(
+    local_file: &Path,
+    vault_file: &Path,
+    local: &FileEntryState,
+    vault: &FileEntryState,
+) -> std::io::Result<Option<FileEntryState>> {
+    if local.size != vault.size || !same_content(local_file, vault_file)? {
+        return Ok(None);
+    }
+    ensure_unchanged(local_file, Some(local))?;
+    let mtime = std::fs::symlink_metadata(vault_file)?.modified()?;
+    File::open(local_file)?.set_modified(mtime)?;
+    current_file_state(local_file)
 }
 
 /// Copies via a temporary sibling, running `pre_commit` right before the final rename.
@@ -1045,7 +1169,7 @@ fn move_local_file_to_trash(path: &Path, trash_root: &Path) -> std::io::Result<(
 }
 
 /// Moves a deleted vault file into the vault Trash directory (`<target_vault_path>/Trash/<vault_scope>/<rel_folder>/<rel_file>`).
-/// Falls back to fs::remove_file if rename fails across mounts (mycloud-fuse intercepts unlink to move into Trash).
+/// On failure the file stays where it is and the caller retries in the next cycle.
 pub fn move_vault_file_to_trash_in_scope(
     target_vault_path: &Path,
     vault_scope: &str,
@@ -1080,19 +1204,9 @@ pub fn move_vault_file_to_trash_in_scope(
     }
 
     if let Some(parent) = trash_dest_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-
-    match std::fs::rename(&vault_file_path, &trash_dest_path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            warn!(
-                "fs::rename to trash failed ({:?} -> {:?}): {}. Falling back to fs::remove_file",
-                vault_file_path, trash_dest_path, e
-            );
-            std::fs::remove_file(&vault_file_path)
-        }
-    }
+    std::fs::rename(&vault_file_path, &trash_dest_path)
 }
 
 #[cfg(test)]
@@ -1175,28 +1289,26 @@ fn find_unique_conflict_rel_path(
     make_conflict_rel_path_with_counter(rel_path, unix_secs, Some(10_000))
 }
 
-fn send_desktop_notification(summary: &str, body: &str) {
+pub(crate) fn send_desktop_notification(summary: &str, body: &str) {
     if cfg!(test) {
         return;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("notify-send")
-            .args([
-                "--app-name=AkSync",
-                "--icon=folder-cloud",
-                "--urgency=critical",
-                summary,
-                body,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (summary, body);
+    let child = std::process::Command::new("notify-send")
+        .args([
+            "--app-name=AkSync",
+            "--icon=folder-cloud",
+            "--urgency=critical",
+            "--",
+            summary,
+            body,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        // Reaped in the background; otherwise it stays a zombie for as long as the daemon runs
+        std::thread::spawn(move || child.wait());
     }
 }
 
@@ -1338,6 +1450,7 @@ pub fn compute_trash_stats(target_vault_path: &Path) -> Result<TrashStats, Strin
     Ok(TrashStats {
         file_count,
         total_bytes,
+        failed_count: 0,
     })
 }
 
@@ -1358,6 +1471,7 @@ pub fn empty_vault_trash(
 
     let mut removed_count: u64 = 0;
     let mut removed_bytes: u64 = 0;
+    let mut failed_count: u64 = 0;
     for (path, len, _) in files {
         match std::fs::remove_file(&path) {
             Ok(()) => {
@@ -1366,6 +1480,7 @@ pub fn empty_vault_trash(
             }
             Err(e) => {
                 warn!("Failed to permanently remove trash file {:?}: {}", path, e);
+                failed_count += 1;
             }
         }
     }
@@ -1377,6 +1492,7 @@ pub fn empty_vault_trash(
     Ok(TrashStats {
         file_count: removed_count,
         total_bytes: removed_bytes,
+        failed_count,
     })
 }
 
@@ -1506,54 +1622,20 @@ pub fn enforce_trash_policy(
     Ok(deleted_count)
 }
 
-fn refresh_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .unwrap_or_default()
-}
-
 /// Refreshes the raw cloud mount in the background, at most once per `RAW_REFRESH_INTERVAL_SECS`.
 /// Files written by this device are visible without it; it only picks up changes from other devices
 /// on providers without change polling.
-fn schedule_raw_refresh(rc_addr: &str, rc_user: &str, rc_pass: &str) {
+async fn schedule_raw_refresh(rc_addr: &str, rc_user: &str, rc_pass: &str) {
     let now = current_unix_secs();
     let last = LAST_RAW_REFRESH_EPOCH_SECS.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < RAW_REFRESH_INTERVAL_SECS {
         return;
     }
     LAST_RAW_REFRESH_EPOCH_SECS.store(now, Ordering::Relaxed);
-
-    let url = format!("http://{}/vfs/refresh", rc_addr);
-    let (user, pass) = (rc_user.to_string(), rc_pass.to_string());
-    tokio::spawn(async move {
-        let _ = refresh_http_client()
-            .post(&url)
-            .basic_auth(user, Some(pass))
-            .json(&serde_json::json!({ "recursive": "true" }))
-            .send()
-            .await;
-    });
-}
-
-/// Refreshes rclone VFS directory caches for both the raw mount and the decrypted Vault WebDAV server.
-pub async fn refresh_vfs_caches(rc_addr: &str, vault_rc_addr: &str, rc_user: &str, rc_pass: &str) {
-    let http = refresh_http_client();
-    let vault_refresh_url = format!("http://{}/vfs/refresh", vault_rc_addr);
-    let _ = http
-        .post(&vault_refresh_url)
-        .basic_auth(rc_user, Some(rc_pass))
-        .json(&serde_json::json!({ "recursive": "true" }))
-        .send()
-        .await;
-
-    let refresh_url = format!("http://{}/vfs/refresh", rc_addr);
-    let _ = http
-        .post(&refresh_url)
-        .basic_auth(rc_user, Some(rc_pass))
-        .json(&serde_json::json!({ "recursive": "true" }))
-        .send()
-        .await;
+    // The first cycle runs right after mounting, when the cache is fresh
+    if last != 0 {
+        crate::process::start_raw_refresh(rc_addr, rc_user, rc_pass).await;
+    }
 }
 
 fn verify_vault_mount_guard(
@@ -1710,9 +1792,10 @@ pub fn reconcile_folder_with_guard_scoped(
                 let manifest_opt = manifest.files.get(*rel_path);
                 match (local_opt, vault_opt, manifest_opt) {
                     _ if is_unknown(rel_path) => false,
-                    // A locally edited file is uploaded again instead of being deleted
-                    (Some(local), None, Some(prev)) => same_version(local, prev),
-                    (None, Some(_), Some(_)) => true,
+                    // A copy edited since the last sync is transferred again instead of being deleted
+                    (Some(left), None, Some(prev)) | (None, Some(left), Some(prev)) => {
+                        same_version(left, prev)
+                    }
                     _ => false,
                 }
             })
@@ -1756,10 +1839,7 @@ pub fn reconcile_folder_with_guard_scoped(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(vault_root);
 
-    let mut new_manifest = FolderSyncManifest {
-        version: 1,
-        files: BTreeMap::new(),
-    };
+    let mut new_manifest = FolderSyncManifest::default();
     let mut activity_entries: Vec<SyncActivityEntry> = Vec::new();
 
     for rel_path in all_paths {
@@ -1800,7 +1880,7 @@ pub fn reconcile_folder_with_guard_scoped(
                                 // Vault was modified while local was untouched: copy vault -> local
                                 let local_file_path = local_root.join(&rel_path);
                                 let vault_file_path = vault_root.join(&rel_path);
-                                match download_file(
+                                match transfer_file(
                                     &vault_file_path,
                                     &local_file_path,
                                     Some(l_state),
@@ -1838,8 +1918,11 @@ pub fn reconcile_folder_with_guard_scoped(
                                 )?;
                                 let local_file_path = local_root.join(&rel_path);
                                 let vault_file_path = vault_root.join(&rel_path);
-                                match copy_file_preserving_mtime(&local_file_path, &vault_file_path)
-                                {
+                                match transfer_file(
+                                    &local_file_path,
+                                    &vault_file_path,
+                                    Some(v_state),
+                                ) {
                                     Ok(new_state) => {
                                         let size_bytes = new_state.size;
                                         new_manifest.files.insert(rel_path.clone(), new_state);
@@ -1881,6 +1964,26 @@ pub fn reconcile_folder_with_guard_scoped(
                         let local_file_path = local_root.join(&rel_path);
                         let vault_file_path = vault_root.join(&rel_path);
 
+                        match adopt_identical_file(
+                            &local_file_path,
+                            &vault_file_path,
+                            l_state,
+                            v_state,
+                        ) {
+                            Ok(None) => {}
+                            Ok(Some(state)) => {
+                                new_manifest.files.insert(rel_path.clone(), state);
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!("Could not compare both copies of {:?}: {}", rel_path, e);
+                                if let Some(prev) = manifest_opt {
+                                    new_manifest.files.insert(rel_path.clone(), prev.clone());
+                                }
+                                continue;
+                            }
+                        }
+
                         if v_state.size < LARGE_CONFLICT_THRESHOLD_BYTES {
                             let conflict_rel = find_unique_conflict_rel_path(
                                 &rel_path,
@@ -1899,31 +2002,12 @@ pub fn reconcile_folder_with_guard_scoped(
                             if let Some(parent) = vault_conflict_path.parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
-                            let mut moved_conflict = true;
                             if let Err(e) = std::fs::rename(&vault_file_path, &vault_conflict_path)
                             {
                                 warn!(
-                                    "fs::rename failed ({:?} -> {:?}): {}. Attempting copy fallback.",
+                                    "Failed to set the vault version aside ({:?} -> {:?}): {}",
                                     vault_file_path, vault_conflict_path, e
                                 );
-                                match copy_file_preserving_mtime(
-                                    &vault_file_path,
-                                    &vault_conflict_path,
-                                ) {
-                                    Ok(_) => {
-                                        let _ = std::fs::remove_file(&vault_file_path);
-                                    }
-                                    Err(copy_err) => {
-                                        warn!(
-                                            "Fallback copy failed for conflict {:?}: {}",
-                                            vault_conflict_path, copy_err
-                                        );
-                                        moved_conflict = false;
-                                    }
-                                }
-                            }
-
-                            if !moved_conflict {
                                 if let Some(prev) = manifest_opt {
                                     new_manifest.files.insert(rel_path.clone(), prev.clone());
                                 }
@@ -1937,7 +2021,7 @@ pub fn reconcile_folder_with_guard_scoped(
                                 abort_check,
                             )?;
                             let mut conflict_uploaded_size = None;
-                            match copy_file_preserving_mtime(&local_file_path, &vault_file_path) {
+                            match transfer_file(&local_file_path, &vault_file_path, None) {
                                 Ok(uploaded_state) => {
                                     conflict_uploaded_size = Some(uploaded_state.size);
                                     new_manifest.files.insert(rel_path.clone(), uploaded_state);
@@ -2013,23 +2097,12 @@ pub fn reconcile_folder_with_guard_scoped(
                             if let Some(parent) = trash_conflict_path.parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
-                            let mut moved_large = true;
                             if let Err(e) = std::fs::rename(&vault_file_path, &trash_conflict_path)
                             {
                                 warn!(
-                                    "Failed to rename large vault file to trash ({:?} -> {:?}): {}. Falling back to remove_file.",
+                                    "Failed to move large vault file to trash ({:?} -> {:?}): {}",
                                     vault_file_path, trash_conflict_path, e
                                 );
-                                if let Err(rm_err) = std::fs::remove_file(&vault_file_path) {
-                                    warn!(
-                                        "Failed to remove large vault file {:?}: {}",
-                                        vault_file_path, rm_err
-                                    );
-                                    moved_large = false;
-                                }
-                            }
-
-                            if !moved_large {
                                 if let Some(prev) = manifest_opt {
                                     new_manifest.files.insert(rel_path.clone(), prev.clone());
                                 }
@@ -2042,7 +2115,7 @@ pub fn reconcile_folder_with_guard_scoped(
                                 expected_vault_dev,
                                 abort_check,
                             )?;
-                            match copy_file_preserving_mtime(&local_file_path, &vault_file_path) {
+                            match transfer_file(&local_file_path, &vault_file_path, None) {
                                 Ok(uploaded_state) => {
                                     let size_bytes = uploaded_state.size;
                                     new_manifest.files.insert(rel_path.clone(), uploaded_state);
@@ -2101,7 +2174,7 @@ pub fn reconcile_folder_with_guard_scoped(
                     // copy local -> vault and record in new_manifest
                     verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
                     let vault_file_path = vault_root.join(&rel_path);
-                    match copy_file_preserving_mtime(&local_file_path, &vault_file_path) {
+                    match transfer_file(&local_file_path, &vault_file_path, None) {
                         Ok(new_state) => {
                             let size_bytes = new_state.size;
                             new_manifest.files.insert(rel_path.clone(), new_state);
@@ -2130,8 +2203,8 @@ pub fn reconcile_folder_with_guard_scoped(
 
             // Case 3: Present ONLY in vault, absent in local
             (None, Some(v_state)) => {
-                if let Some(prev) = manifest_opt {
-                    // File existed at last sync and was deleted locally: move vault file to Trash
+                if let Some(prev) = manifest_opt.filter(|prev| same_version(v_state, prev)) {
+                    // Unedited since last sync and deleted locally: move vault file to Trash
                     verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
                     match move_vault_file_to_trash_in_scope(
                         target_vault_path,
@@ -2156,7 +2229,7 @@ pub fn reconcile_folder_with_guard_scoped(
                         }
                     }
                 } else {
-                    // New file in vault OR user reset PC and ticked sync on existing vault
+                    // New in the vault, or edited there after the local copy was deleted (the edit wins)
                     if is_conflict_file(&rel_path) && v_state.size >= LARGE_CONFLICT_THRESHOLD_BYTES
                     {
                         info!(
@@ -2166,7 +2239,7 @@ pub fn reconcile_folder_with_guard_scoped(
                     } else {
                         let vault_file_path = vault_root.join(&rel_path);
                         let local_file_path = local_root.join(&rel_path);
-                        match download_file(&vault_file_path, &local_file_path, None) {
+                        match transfer_file(&vault_file_path, &local_file_path, None) {
                             Ok(new_state) => {
                                 let size_bytes = new_state.size;
                                 new_manifest.files.insert(rel_path.clone(), new_state);
@@ -2182,6 +2255,9 @@ pub fn reconcile_folder_with_guard_scoped(
                             }
                             Err(e) => {
                                 warn!("Failed to copy vault file to local {:?}: {}", rel_path, e);
+                                if let Some(prev) = manifest_opt {
+                                    new_manifest.files.insert(rel_path.clone(), prev.clone());
+                                }
                             }
                         }
                     }
@@ -2307,6 +2383,7 @@ pub async fn execute_home_sync_with_state(
     sync_state: &watch::Sender<crate::ipc::SyncState>,
     rclone_bin: &str,
     target_vault_path: &Path,
+    raw_mount_path: &Path,
     folders: &[String],
     custom_folders: &[CustomSyncFolder],
     sync_hidden: bool,
@@ -2319,6 +2396,7 @@ pub async fn execute_home_sync_with_state(
         Some(sync_state),
         rclone_bin,
         target_vault_path,
+        Some(raw_mount_path),
         folders,
         custom_folders,
         sync_hidden,
@@ -2338,13 +2416,23 @@ fn sync_single_scoped_folder(
     vault_scope: &str,
     folder_id: &str,
     manifest_file: &Path,
-    manifest: &FolderSyncManifest,
+    mut manifest: FolderSyncManifest,
     sync_hidden: bool,
     expected_vault_dev: Option<u64>,
     max_delete_threshold: u32,
     abort_check: &dyn Fn() -> Result<(), String>,
     first_folder_error: &mut Option<String>,
 ) -> Result<(), String> {
+    let local_root = source_dir.to_string_lossy().to_string();
+    if manifest
+        .local_root
+        .as_ref()
+        .is_some_and(|r| *r != local_root)
+    {
+        info!("'{folder_id}' now belongs to {source_dir:?}; ignoring its old sync state");
+        manifest = FolderSyncManifest::default();
+    }
+
     info!(
         "Reconciling {} folder {:?} <-> {:?} (sync_hidden={})",
         vault_scope, source_dir, target_dir, sync_hidden
@@ -2357,12 +2445,13 @@ fn sync_single_scoped_folder(
         vault_scope,
         folder_id,
         sync_hidden,
-        manifest,
+        &manifest,
         expected_vault_dev,
         max_delete_threshold,
         abort_check,
     ) {
-        Ok(new_manifest) => {
+        Ok(mut new_manifest) => {
+            new_manifest.local_root = Some(local_root);
             if let Err(e) = save_manifest(manifest_file, &new_manifest) {
                 error!("Failed to save sync manifest to {:?}: {}", manifest_file, e);
             }
@@ -2397,6 +2486,7 @@ async fn execute_home_sync_inner(
     sync_state: Option<&watch::Sender<crate::ipc::SyncState>>,
     rclone_bin: &str,
     target_vault_path: &Path,
+    raw_mount_path: Option<&Path>,
     folders: &[String],
     custom_folders: &[CustomSyncFolder],
     sync_hidden: bool,
@@ -2427,6 +2517,9 @@ async fn execute_home_sync_inner(
         return Ok(());
     }
 
+    // Before looking at the state: a lock or pause that comes after this check also sets the flag
+    HOME_SYNC_CANCELLED.store(false, Ordering::SeqCst);
+
     if let Some(tx) = sync_state {
         let mut aborted_due_to_state = false;
         tx.send_if_modified(|cur| {
@@ -2452,10 +2545,9 @@ async fn execute_home_sync_inner(
         }
     }
 
-    HOME_SYNC_CANCELLED.store(false, Ordering::SeqCst);
-
     let rclone_bin_owned = rclone_bin.to_string();
     let target_vault_owned = target_vault_path.to_path_buf();
+    let raw_mount_owned = raw_mount_path.map(Path::to_path_buf);
     let folders_owned = folders.to_vec();
 
     let blocking_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -2472,7 +2564,17 @@ async fn execute_home_sync_inner(
         let expected_vault_dev =
             verify_active_fuse_mount(&target_vault_owned, rclone_bin_owned != "true")?;
 
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        if let Some(raw_mount) = raw_mount_owned {
+            if !SYNC_STATE_VERIFIED.load(Ordering::SeqCst) {
+                // Creating a folder makes mycloud-fuse write the root identity of a brand-new vault
+                std::fs::create_dir_all(target_vault_owned.join("home"))
+                    .and_then(|()| bind_sync_state_to_vault(&target_vault_owned, &raw_mount))
+                    .map_err(|e| format!("Could not identify the mounted vault: {e}"))?;
+                SYNC_STATE_VERIFIED.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let home =std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let home_path = Path::new(&home);
         let mut first_folder_error: Option<String> = None;
 
@@ -2535,7 +2637,7 @@ async fn execute_home_sync_inner(
                     "home",
                     rel_folder,
                     &manifest_file,
-                    &manifest,
+                    manifest,
                     sync_hidden,
                     expected_vault_dev,
                     safety_policy.max_delete_threshold,
@@ -2615,7 +2717,7 @@ async fn execute_home_sync_inner(
                     "custom",
                     &custom.alias,
                     &manifest_file,
-                    &manifest,
+                    manifest,
                     sync_hidden,
                     expected_vault_dev,
                     safety_policy.max_delete_threshold,
@@ -2663,7 +2765,7 @@ async fn execute_home_sync_inner(
 
     let final_result = match blocking_result {
         Ok(Ok(())) => {
-            schedule_raw_refresh(rc_addr, rc_user, rc_pass);
+            schedule_raw_refresh(rc_addr, rc_user, rc_pass).await;
 
             info!("Home folders encrypted synchronization cycle completed.");
             Ok(())
@@ -2866,6 +2968,7 @@ mod tests {
             None,
             "rclone",
             &temp_dir,
+            None,
             &[],
             &[],
             false,
@@ -2887,6 +2990,7 @@ mod tests {
             None,
             "rclone",
             nonexistent,
+            None,
             &folders,
             &[],
             false,
@@ -3518,6 +3622,7 @@ mod tests {
             None,
             "true",
             &target_vault_path,
+            None,
             &[],
             &custom_list,
             false,
@@ -3546,6 +3651,7 @@ mod tests {
             None,
             "true",
             &target_vault_path,
+            None,
             &[],
             &custom_list,
             false,
@@ -3571,6 +3677,7 @@ mod tests {
             None,
             "true",
             &target_vault_path,
+            None,
             &[],
             &custom_list,
             false,
@@ -3593,6 +3700,7 @@ mod tests {
             None,
             "true",
             &target_vault_path,
+            None,
             &[],
             &custom_list,
             false,
@@ -3837,6 +3945,143 @@ mod tests {
     }
 
     #[test]
+    fn test_vault_edit_wins_over_local_deletion() {
+        let env = setup_test_env("vault_edit_vs_delete");
+        let (local_root, vault_root, target) = &env;
+        std::fs::write(local_root.join("a.txt"), "v1").unwrap();
+        let manifest = sync_docs(&env, &FolderSyncManifest::default());
+
+        std::fs::remove_file(local_root.join("a.txt")).unwrap();
+        std::fs::write(vault_root.join("a.txt"), "v2 from another device").unwrap();
+        let after = sync_docs(&env, &manifest);
+
+        for root in [local_root, vault_root] {
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                "v2 from another device"
+            );
+        }
+        assert!(after.files.contains_key("a.txt"));
+        assert!(!target.join("Trash").exists());
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn test_identical_files_with_different_dates_are_no_conflict() {
+        let env = setup_test_env("identical");
+        let (local_root, vault_root, target) = &env;
+        let set_age = |path: &Path, secs: u64| {
+            let mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+            File::open(path).unwrap().set_modified(mtime).unwrap();
+        };
+        for (name, vault_content) in [("same.txt", "content"), ("other.txt", "CONTENT")] {
+            std::fs::write(local_root.join(name), "content").unwrap();
+            std::fs::write(vault_root.join(name), vault_content).unwrap();
+            set_age(&vault_root.join(name), 5000);
+        }
+
+        let manifest = sync_docs(&env, &FolderSyncManifest::default());
+        let files = scan_tree(local_root, false).unwrap().files;
+        assert_eq!(files.len(), 3, "one conflict copy: {files:?}");
+        assert!(files.keys().any(|k| k.starts_with("other.sync-conflict-")));
+        let vault_state = current_file_state(&vault_root.join("same.txt")).unwrap();
+        assert!(same_version(
+            &files["same.txt"],
+            vault_state.as_ref().unwrap()
+        ));
+        // Nothing is left to do in the next cycle
+        assert_eq!(sync_docs(&env, &manifest), manifest);
+        assert_eq!(scan_tree(local_root, false).unwrap().files, files);
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn test_switching_vaults_never_deletes_local_files() {
+        let env = setup_test_env("other_vault");
+        let (local_root, vault_root, target) = &env;
+        let raw = target.parent().unwrap().join("raw");
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::write(raw.join(".aksync_diriv"), "vault one").unwrap();
+        let manifest_path = get_manifest_path(target, "Documents");
+        std::fs::write(local_root.join("a.txt"), "only local copy").unwrap();
+        let first = sync_docs(&env, &FolderSyncManifest::default());
+
+        // State without a recorded vault (from an older version) is adopted, and kept for the same vault
+        save_manifest(&manifest_path, &first).unwrap();
+        append_activity_entries(
+            target,
+            &[SyncActivityEntry {
+                timestamp_secs: 1,
+                kind: SyncActivityKind::Uploaded,
+                scope: "home".to_string(),
+                folder: "Documents".to_string(),
+                rel_path: "a.txt".to_string(),
+                size_bytes: 1,
+                detail: None,
+            }],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            bind_sync_state_to_vault(target, &raw).unwrap();
+            assert_eq!(load_manifest(&manifest_path), first);
+        }
+
+        // Another account with an empty vault of the same name
+        std::fs::remove_file(vault_root.join("a.txt")).unwrap();
+        std::fs::write(raw.join(".aksync_diriv"), "vault two").unwrap();
+        bind_sync_state_to_vault(target, &raw).unwrap();
+        sync_docs(&env, &load_manifest(&manifest_path));
+        for root in [local_root, vault_root] {
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                "only local copy"
+            );
+        }
+        assert!(!load_activity_log(target).is_empty());
+
+        // An unreadable identity must stop the sync instead of guessing
+        std::fs::remove_file(raw.join(".aksync_diriv")).unwrap();
+        assert!(bind_sync_state_to_vault(target, &raw).is_err());
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_readding_an_alias_for_another_folder_keeps_the_vault_files() {
+        let _lock = TEST_SYNC_MUTEX.lock().await;
+        let (_, _, target) = setup_test_env("alias_reuse");
+        let base = target.parent().unwrap().to_path_buf();
+        for name in ["first", "second"] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.txt")), name).unwrap();
+            let custom = vec![CustomSyncFolder {
+                alias: "Work".to_string(),
+                local_path: dir.to_string_lossy().to_string(),
+                enabled: true,
+            }];
+            execute_home_sync_inner(
+                None,
+                "true",
+                &target,
+                None,
+                &[],
+                &custom,
+                false,
+                "127.0.0.1:5572",
+                "mycloud",
+                "test_pass",
+                SyncSafetyPolicy::default(),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(target.join("custom/Work/first.txt").exists());
+        assert!(base.join("second/first.txt").exists());
+        assert!(!target.join("Trash").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn test_vault_deletion_moves_local_file_to_desktop_trash() {
         let env = setup_test_env("local_trash");
         let (local_root, vault_root, target) = &env;
@@ -3907,8 +4152,8 @@ mod tests {
         let scanned = current_file_state(&local).unwrap();
         std::fs::write(&local, "edited after scan").unwrap();
 
-        assert!(download_file(&vault, &local, scanned.as_ref()).is_err());
-        assert!(download_file(&vault, &local, None).is_err());
+        assert!(transfer_file(&vault, &local, scanned.as_ref()).is_err());
+        assert!(transfer_file(&vault, &local, None).is_err());
         assert_eq!(
             std::fs::read_to_string(&local).unwrap(),
             "edited after scan"

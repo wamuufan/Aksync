@@ -190,10 +190,26 @@ async fn fetch_and_apply_theme(
     }
 }
 
+/// Returns the saved interface language, or the desktop's language on the first start.
+fn initial_language() -> Language {
+    let code = get_storage_item("aksync_language").or_else(|| {
+        let win = leptos::web_sys::window()?;
+        let navigator =
+            js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("navigator")).ok()?;
+        js_sys::Reflect::get(&navigator, &wasm_bindgen::JsValue::from_str("language"))
+            .ok()?
+            .as_string()
+    });
+    match code {
+        Some(code) if !code.to_ascii_lowercase().starts_with("tr") => Language::English,
+        _ => Language::Turkish,
+    }
+}
+
 async fn fetch_and_apply_status(
     is_paused: ReadSignal<bool>,
     set_is_paused: WriteSignal<bool>,
-    set_is_setup_done: WriteSignal<bool>,
+    set_is_setup_done: SetupDoneSetter,
     set_status: WriteSignal<DaemonStatusPayload>,
     initial_fetch: bool,
 ) {
@@ -220,12 +236,45 @@ async fn fetch_and_apply_status(
     }
 }
 
+/// Switches between the setup wizard and the normal views.
+///
+/// The daemon reports a new vault as finished as soon as it exists, but the wizard must stay open until the
+/// user has saved the recovery key, which is shown only once.
+#[derive(Clone, Copy)]
+struct SetupDoneSetter {
+    done: WriteSignal<bool>,
+    recovery_key_pending: RwSignal<bool>,
+}
+
+impl SetupDoneSetter {
+    fn set(&self, done: bool) {
+        if !(done && self.recovery_key_pending.get_untracked()) {
+            self.done.set(done);
+        }
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
-    let (lang, set_lang) = create_signal(Language::Turkish);
+    let (lang, set_lang) = create_signal(initial_language());
+    let select_lang = move |language: Language| {
+        set_lang.set(language);
+        set_storage_item(
+            "aksync_language",
+            match language {
+                Language::Turkish => "tr",
+                Language::English => "en",
+            },
+        );
+    };
     let (active_tab, set_active_tab) = create_signal(ActiveTab::SyncFolders);
     let (is_initialized, set_is_initialized) = create_signal(false);
-    let (is_setup_done, set_is_setup_done) = create_signal(false);
+    let (is_setup_done, set_setup_done_signal) = create_signal(false);
+    let recovery_key_pending = create_rw_signal(false);
+    let set_is_setup_done = SetupDoneSetter {
+        done: set_setup_done_signal,
+        recovery_key_pending,
+    };
 
     // Appearance & Settings signals
     let (theme_mode, set_theme_mode) = create_signal(
@@ -352,7 +401,6 @@ pub fn App() -> impl IntoView {
     }
 
     // Setup wizard signals lifted here so re-renders never wipe inputs or focus
-    let (step1_done, set_step1_done) = create_signal(false);
     let (password, set_password) = create_signal(String::new());
     let (confirm_password, set_confirm_password) = create_signal(String::new());
 
@@ -360,19 +408,19 @@ pub fn App() -> impl IntoView {
         state: SyncState::Locked,
         rclone_pid: None,
         fuse_pid: None,
-        raw_mount_path: "~/.cache/mycloud/Google Drive".to_string(),
-        target_mount_path: "~/MyCloud".to_string(),
+        raw_mount_path: String::new(),
+        target_mount_path: String::new(),
     });
     let (stats, set_stats) = create_signal(TransferStats {
         upload_speed: 0,
         download_speed: 0,
         storage_used: 0,
         storage_total: 0,
-        files_synced: 0,
     });
     let (is_paused, set_is_paused) = create_signal(false);
     let (is_syncing_anim, set_is_syncing_anim) = create_signal(false);
     let (sync_folders, set_sync_folders) = create_signal(Vec::<SyncFolderInfo>::new());
+    let (home_folders_error, set_home_folders_error) = create_signal(Option::<String>::None);
     let (custom_folders, set_custom_folders) = create_signal(Vec::<CustomSyncFolder>::new());
     let (custom_path_input, set_custom_path_input) = create_signal(String::new());
     let (custom_alias_input, set_custom_alias_input) = create_signal(String::new());
@@ -574,8 +622,11 @@ pub fn App() -> impl IntoView {
         });
     }
 
+    // A memo, because the status is set every second and would move the focus back each time
+    let is_locked_view =
+        create_memo(move |_| is_initialized.get() && status.get().state == SyncState::Locked);
     create_effect(move |_| {
-        if is_initialized.get() && status.get().state == SyncState::Locked {
+        if is_locked_view.get() {
             if let Some(el) = password_input_ref.get() {
                 let _ = el.focus();
             }
@@ -695,8 +746,13 @@ pub fn App() -> impl IntoView {
             .collect();
 
         leptos::spawn_local(async move {
-            if let Err(err) = tauri_bridge::set_sync_folders(selected).await {
-                leptos::logging::warn!("Failed to save sync folders: {err}");
+            match tauri_bridge::set_sync_folders(selected).await {
+                Ok(_) => set_home_folders_error.set(None),
+                Err(err) => {
+                    // Show what is really configured instead of the rejected choice
+                    set_home_folders_error.set(Some(lang.get_untracked().translate_error(&err)));
+                    set_sync_folders.set(tauri_bridge::get_sync_folders().await);
+                }
             }
         });
     };
@@ -797,7 +853,8 @@ pub fn App() -> impl IntoView {
         set_sync_hidden_files.set(next);
         leptos::spawn_local(async move {
             if let Err(err) = tauri_bridge::set_sync_hidden_files(next).await {
-                leptos::logging::warn!("Failed to save hidden files setting: {err}");
+                set_sync_hidden_files.set(!next);
+                set_home_folders_error.set(Some(lang.get_untracked().translate_error(&err)));
             }
         });
     };
@@ -873,7 +930,18 @@ pub fn App() -> impl IntoView {
         });
     };
 
+    // Emptying the Trash cannot be undone, so the button asks for a second click
+    let (trash_confirming, set_trash_confirming) = create_signal(false);
     let on_empty_trash = move |_| {
+        if !trash_confirming.get_untracked() {
+            set_trash_confirming.set(true);
+            leptos::spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(5000).await;
+                set_trash_confirming.set(false);
+            });
+            return;
+        }
+        set_trash_confirming.set(false);
         set_trash_emptying.set(true);
         set_safety_feedback_msg.set(None);
         leptos::spawn_local(async move {
@@ -1305,8 +1373,7 @@ pub fn App() -> impl IntoView {
             >
                 <SetupWizard
                     lang=lang
-                    step1_done=step1_done
-                    set_step1_done=set_step1_done
+                    recovery_key_pending=recovery_key_pending
                     password=password
                     set_password=set_password
                     confirm_password=confirm_password
@@ -1690,7 +1757,7 @@ pub fn App() -> impl IntoView {
                                     </svg>
                                     <span>{move || lang.get().open_folder_btn()}</span>
                                 </button>
-                                <button class="btn" on:click=on_sync_now>
+                                <button class="btn" disabled=move || is_paused.get() on:click=on_sync_now>
                                     <svg class=move || if is_syncing_anim.get() || matches!(status.get().state, SyncState::Syncing) { "spin-anim" } else { "" } width="15" height="15" style="width: 1rem; height: 1rem;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                         <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/>
                                     </svg>
@@ -1777,6 +1844,12 @@ pub fn App() -> impl IntoView {
                                     }
                                 }}
                             </div>
+
+                            {move || home_folders_error.get().map(|msg| view! {
+                                <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0;">
+                                    {msg}
+                                </div>
+                            })}
 
                             <label class="checkbox-line">
                                 <input
@@ -2238,7 +2311,7 @@ pub fn App() -> impl IntoView {
                         </div>
                     </div>
 
-                    // Tab 3: Application Settings
+                    // Tab 4: Application Settings
                     <div style=move || if active_tab.get() == ActiveTab::AppSettings { "display: flex; flex-direction: column; gap: 1.1rem;" } else { "display: none;" }>
                         // Appearance & Language
                         <div class="content-section">
@@ -2258,14 +2331,14 @@ pub fn App() -> impl IntoView {
                                         <button
                                             type="button"
                                             class=move || if lang.get() == Language::Turkish { "segmented-btn active" } else { "segmented-btn" }
-                                            on:click=move |_| set_lang.set(Language::Turkish)
+                                            on:click=move |_| select_lang(Language::Turkish)
                                         >
                                             "TR"
                                         </button>
                                         <button
                                             type="button"
                                             class=move || if lang.get() == Language::English { "segmented-btn active" } else { "segmented-btn" }
-                                            on:click=move |_| set_lang.set(Language::English)
+                                            on:click=move |_| select_lang(Language::English)
                                         >
                                             "EN"
                                         </button>
@@ -2603,7 +2676,13 @@ pub fn App() -> impl IntoView {
                                                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                                         <path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>
                                                     </svg>
-                                                    <span>{lang.get().settings_empty_trash_btn()}</span>
+                                                    <span style=move || if trash_confirming.get() { "color: var(--color-error); font-weight: 600;" } else { "" }>
+                                                        {move || if trash_confirming.get() {
+                                                            lang.get().settings_empty_trash_confirm_btn()
+                                                        } else {
+                                                            lang.get().settings_empty_trash_btn()
+                                                        }}
+                                                    </span>
                                                 }.into_view()
                                             }}
                                         </button>

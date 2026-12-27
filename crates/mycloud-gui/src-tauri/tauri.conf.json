@@ -19,10 +19,6 @@
         "visible": true
       }
     ],
-    "trayIcon": {
-      "iconPath": "icons/32x32.png",
-      "tooltip": "AkSync — Şifreli Bulut Sürücüsü"
-    },
     "security": {
       "csp": null
     }

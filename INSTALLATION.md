@@ -13,17 +13,7 @@ AkSync requires the following runtime packages on your system:
 sudo zypper install -y rclone fuse3 libwebkit2gtk-4_1-0 libayatana-appindicator3-1
 ```
 
-### Older systems: allow FUSE mounts (once)
-
-Check your FUSE version with `fusermount3 --version`. From 3.15 on (openSUSE Tumbleweed, for example) there is nothing to do.
-
-Older versions, such as 3.14 on Ubuntu 24.04, can only mount the vault if `user_allow_other` is enabled in `/etc/fuse.conf`. You have to enable it yourself; the installer only checks it:
-
-```bash
-grep -qxF user_allow_other /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf
-```
-
-In both cases AkSync answers only requests from your own user and root.
+No system configuration is needed. In particular, `user_allow_other` in `/etc/fuse.conf`, which earlier versions asked for, can stay off: the vault is mounted for your own user only.
 
 ---
 
@@ -51,9 +41,11 @@ Install the native build dependencies and `rustup` on **openSUSE Tumbleweed**:
 sudo zypper install -y \
   gcc gcc-c++ make pkg-config curl git \
   fuse3-devel fuse3 rclone libopenssl-devel \
-  gtk3-devel webkit2gtk3-soup2-devel libayatana-appindicator3-devel librsvg-devel \
+  gtk3-devel 'pkgconfig(webkit2gtk-4.1)' libayatana-appindicator3-devel librsvg-devel \
   rustup
 ```
+
+`pkgconfig(webkit2gtk-4.1)` selects the package that provides WebKitGTK 4.1, whatever its current name is.
 
 Initialize the Rust toolchain, add the WebAssembly target, and install `trunk`:
 ```bash
@@ -107,3 +99,4 @@ The draft is visible only to you, and the tag (`v8`) is created when you publish
   ```bash
   ~/.local/bin/Aksync/uninstall.sh
   ```
+  It asks before deleting your local configuration. That file holds the key your password opens: once it is gone, only the Recovery Key opens the vault.

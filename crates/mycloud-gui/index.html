@@ -100,10 +100,10 @@
         }
 
         /* -------------------------------------------------------------
-           Masaüstü Ortamı Özelleştirmeleri (KDE Breeze vs GNOME Adwaita)
+           Desktop environment styles (KDE Breeze vs GNOME Adwaita)
            ------------------------------------------------------------- */
 
-        /* 1. KDE Breeze Stili (.de-kde) */
+        /* 1. KDE Breeze style (.de-kde) */
         .de-kde {
             --radius-widget: 4px;
             --radius-box: 4px;
@@ -169,7 +169,7 @@
             font-weight: 600;
         }
 
-        /* 2. GNOME Libadwaita / GTK Stili (.de-gnome) */
+        /* 2. GNOME Libadwaita / GTK style (.de-gnome) */
         .de-gnome {
             --radius-widget: 6px;
             --radius-box: 8px;
@@ -231,7 +231,7 @@
         }
 
         /* -------------------------------------------------------------
-           Ana Masaüstü İskeleti (Split-View Edge-to-Edge)
+           Main layout (edge-to-edge split view)
            ------------------------------------------------------------- */
         .desktop-split-layout {
             display: flex;
@@ -241,7 +241,7 @@
             overflow: hidden;
         }
 
-        /* Sol Kenar Çubuğu */
+        /* Left sidebar */
         .sidebar {
             width: 14.5rem;
             flex-shrink: 0;
@@ -267,7 +267,7 @@
             flex-shrink: 0;
         }
 
-        /* Sol Alt Depolama ve Kilit Kutusu */
+        /* Storage and lock box at the bottom left */
         .sidebar-footer {
             padding: 0.85rem 0.95rem 0.35rem;
             border-top: 1px solid var(--card-border);
@@ -304,7 +304,7 @@
             transition: width 0.35s ease;
         }
 
-        /* Sağ İçerik Bölmesi */
+        /* Right content pane */
         .content-pane {
             flex: 1;
             height: 100%;
@@ -317,7 +317,7 @@
         }
 
         /* -------------------------------------------------------------
-           Genel Buton & Form Elemanları
+           Common buttons and form elements
            ------------------------------------------------------------- */
         .btn {
             display: inline-flex;
@@ -339,7 +339,12 @@
             width: 100%;
         }
 
-        /* Native Checkbox */
+        .btn:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
+
+        /* Native checkbox */
         .native-checkbox {
             appearance: none;
             -webkit-appearance: none;
@@ -375,7 +380,7 @@
             transform: rotate(-45deg) translate(1px, -1px);
         }
 
-        /* Checkbox Satırı */
+        /* Checkbox row */
         .checkbox-line {
             display: inline-flex;
             align-items: center;
@@ -391,7 +396,7 @@
             color: var(--text-primary);
         }
 
-        /* Üst Durum ve Aksiyon Şeridi */
+        /* Status and action toolbar */
         .status-toolbar {
             display: flex;
             align-items: center;
@@ -466,7 +471,7 @@
             flex-shrink: 0;
         }
 
-        /* Gömülü Klasör Listesi Kutusu */
+        /* Inset folder list */
         .content-section {
             display: flex;
             flex-direction: column;
@@ -566,7 +571,7 @@
         }
 
         /* -------------------------------------------------------------
-           Ayarlar ve Kasa Güvenliği Kartları / Kutuları
+           Settings and vault security boxes
            ------------------------------------------------------------- */
         .pref-box {
             background: var(--view-bg);
@@ -647,7 +652,7 @@
             box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-color) 25%, transparent);
         }
 
-        /* Segmented Button (Açık / Koyu / Sistem) */
+        /* Segmented button (light / dark / system) */
         .segmented-control {
             display: inline-flex;
             background: var(--card-bg);
@@ -682,7 +687,7 @@
             font-weight: 600;
         }
 
-        /* Renk Seçici */
+        /* Color picker */
         .color-picker-control {
             display: flex;
             align-items: center;
@@ -730,7 +735,7 @@
         }
 
         /* -------------------------------------------------------------
-           Ortalanmış Tam Pencere Görünümleri (Setup / Unlock)
+           Centered full-window views (setup / unlock)
            ------------------------------------------------------------- */
         .centered-view-wrapper {
             display: flex;
@@ -876,7 +881,7 @@
         }
 
         /* -------------------------------------------------------------
-           Animasyonlar & Yardımcılar
+           Animations and helpers
            ------------------------------------------------------------- */
         .spinner {
             display: inline-block;

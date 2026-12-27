@@ -1,6 +1,7 @@
 use crate::i18n::Language;
 use crate::tauri_bridge::{self, CloudProviderConfigRequest, CloudProviderStatusPayload};
 use leptos::*;
+use std::collections::BTreeMap;
 
 pub fn non_empty_opt(s: &str) -> Option<String> {
     let t = s.trim();
@@ -41,6 +42,8 @@ pub struct ProviderFormState {
     pub root_prefix: RwSignal<String>,
     pub client_id: RwSignal<String>,
     pub client_secret: RwSignal<String>,
+    /// OAuth credentials typed in for the providers that are not selected right now
+    other_oauth_credentials: RwSignal<BTreeMap<String, (String, String)>>,
     pub s3_provider: RwSignal<String>,
     pub s3_endpoint: RwSignal<String>,
     pub s3_region: RwSignal<String>,
@@ -68,6 +71,7 @@ impl ProviderFormState {
             root_prefix: create_rw_signal(String::new()),
             client_id: create_rw_signal(String::new()),
             client_secret: create_rw_signal(String::new()),
+            other_oauth_credentials: create_rw_signal(BTreeMap::new()),
             s3_provider: create_rw_signal("AWS".to_string()),
             s3_endpoint: create_rw_signal(String::new()),
             s3_region: create_rw_signal(String::new()),
@@ -82,6 +86,32 @@ impl ProviderFormState {
         }
     }
 
+    /// Selects a provider and swaps in its own OAuth credentials. A Google client ID must not be sent to
+    /// OneDrive or Dropbox, nor be lost when the user only looks at another provider.
+    pub fn select_provider(&self, provider: String) {
+        let previous = self.selected_provider.get_untracked();
+        if previous == provider {
+            return;
+        }
+        let (id, secret) = self
+            .other_oauth_credentials
+            .try_update(|others| {
+                others.insert(
+                    previous,
+                    (
+                        self.client_id.get_untracked(),
+                        self.client_secret.get_untracked(),
+                    ),
+                );
+                others.remove(&provider)
+            })
+            .flatten()
+            .unwrap_or_default();
+        self.client_id.set(id);
+        self.client_secret.set(secret);
+        self.selected_provider.set(provider);
+    }
+
     pub fn apply_status(&self, status: &CloudProviderStatusPayload) {
         self.available_remotes
             .set(status.available_rclone_remotes.clone());
@@ -92,9 +122,9 @@ impl ProviderFormState {
         }
         if status.configured {
             if is_known_managed_provider(&status.provider) {
-                self.selected_provider.set(status.provider.clone());
+                self.select_provider(status.provider.clone());
             } else {
-                self.selected_provider.set("existing".to_string());
+                self.select_provider("existing".to_string());
                 self.existing_remote.set(status.remote_name.clone());
             }
             self.root_prefix
@@ -226,7 +256,7 @@ pub fn ProviderConfigFields(
                     prop:value=move || form.selected_provider.get()
                     disabled=move || is_busy.get()
                     on:change=move |ev| {
-                        form.selected_provider.set(event_target_value(&ev));
+                        form.select_provider(event_target_value(&ev));
                     }
                 >
                     <option value="drive" selected=move || form.selected_provider.get() == "drive">"Google Drive"</option>
@@ -374,7 +404,7 @@ pub fn ProviderConfigFields(
                                 <input
                                     type="text"
                                     class=format!("{input_cls} selectable-text")
-                                    placeholder="username"
+                                    placeholder=move || lang.get().wizard_webdav_user_label()
                                     prop:value=form.webdav_user
                                     on:input=move |ev| form.webdav_user.set(event_target_value(&ev))
                                     disabled=move || is_busy.get()
@@ -566,7 +596,7 @@ pub fn ProviderConfigFields(
                                                                 <input
                                                                     type="text"
                                                                     class="wizard-input selectable-text"
-                                                                    placeholder="Optional OAuth Client ID"
+                                                                    placeholder=move || lang.get().optional_placeholder()
                                                                     prop:value=form.client_id
                                                                     on:input=move |ev| form.client_id.set(event_target_value(&ev))
                                                                     disabled=move || is_busy.get()
@@ -579,7 +609,7 @@ pub fn ProviderConfigFields(
                                                                 <input
                                                                     type="password"
                                                                     class="wizard-input"
-                                                                    placeholder="Optional OAuth Client Secret"
+                                                                    placeholder=move || lang.get().optional_placeholder()
                                                                     prop:value=form.client_secret
                                                                     on:input=move |ev| form.client_secret.set(event_target_value(&ev))
                                                                     disabled=move || is_busy.get()
@@ -670,8 +700,8 @@ fn copy_text_to_clipboard(text: &str) {
 #[component]
 pub fn SetupWizard<F>(
     lang: ReadSignal<Language>,
-    step1_done: ReadSignal<bool>,
-    set_step1_done: WriteSignal<bool>,
+    /// Set while the wizard must stay open because the user has not saved the recovery key yet
+    recovery_key_pending: RwSignal<bool>,
     password: ReadSignal<String>,
     set_password: WriteSignal<String>,
     confirm_password: ReadSignal<String>,
@@ -681,8 +711,6 @@ pub fn SetupWizard<F>(
 where
     F: Fn() + Copy + 'static,
 {
-    let _ = step1_done;
-
     // Active wizard step: 1 = Cloud Storage, 2 = Vault Setup, 3 = Recovery Key Backup
     let (current_step, set_current_step) = create_signal(1u8);
 
@@ -782,10 +810,10 @@ where
         });
     };
 
-    // Transition from Step 1 to Step 2: Scan Google Drive Aksync/ folder
+    // Transition from Step 1 to Step 2: look for existing vaults in the cloud
     let on_go_to_step2 = move |_| {
         set_scanning_vaults.set(true);
-        set_step1_done.set(true);
+        set_step2_create_error.set(None);
         set_current_step.set(2);
         leptos::spawn_local(async move {
             match tauri_bridge::list_remote_vaults().await {
@@ -795,8 +823,11 @@ where
                     }
                     set_remote_vaults.set(vaults);
                 }
-                Err(_) => {
+                Err(e) => {
+                    // "No vaults" would be wrong here and suggest creating a second one
                     set_remote_vaults.set(Vec::new());
+                    set_step1_error.set(Some(e));
+                    set_current_step.set(1);
                 }
             }
             set_scanning_vaults.set(false);
@@ -808,7 +839,9 @@ where
         let v_name = selected_vault.get_untracked();
         let key = recovery_key_input.get_untracked().trim().to_string();
         if key.is_empty() {
-            set_existing_vault_error.set(Some("Please enter the recovery key.".to_string()));
+            set_existing_vault_error.set(Some(
+                lang.get_untracked().wizard_recovery_key_empty().to_string(),
+            ));
             return;
         }
         set_recovery_verifying.set(true);
@@ -850,6 +883,9 @@ where
             match tauri_bridge::recover_cloud_vault(v_name, key, pw).await {
                 Ok(_) => {
                     set_linking_loading.set(false);
+                    set_recovery_key_input.set(String::new());
+                    set_existing_new_pw.set(String::new());
+                    set_existing_confirm_pw.set(String::new());
                     on_setup_finished();
                 }
                 Err(e) => {
@@ -894,6 +930,8 @@ where
 
         set_step2_create_loading.set(true);
         set_step2_create_error.set(None);
+        // Before the request: the status poll may see the finished vault first and close the wizard
+        recovery_key_pending.set(true);
         leptos::spawn_local(async move {
             match tauri_bridge::initialize_vault_named(v_name, pw).await {
                 Ok(msg) => {
@@ -915,6 +953,7 @@ where
                     });
                 }
                 Err(e) => {
+                    recovery_key_pending.set(false);
                     set_step2_create_loading.set(false);
                     set_step2_create_error.set(Some(lang.get_untracked().translate_error(&e)));
                 }
@@ -932,6 +971,11 @@ where
                 match tauri_bridge::unlock_vault(pw).await {
                     Ok(_) => {
                         set_step3_unlocking.set(false);
+                        // Do not keep the secrets in the page any longer
+                        set_generated_recovery_key.set(String::new());
+                        set_password.set(String::new());
+                        set_confirm_password.set(String::new());
+                        recovery_key_pending.set(false);
                         on_setup_finished();
                     }
                     Err(e) => {
@@ -972,9 +1016,9 @@ where
                         {move || lang.get().wizard_step1_badge()}
                     </span>
                     {move || if provider_connected.get() {
-                        view! { <span class="system-badge" style="color: var(--color-success);">"Connected"</span> }
+                        view! { <span class="system-badge" style="color: var(--color-success);">{lang.get().wizard_badge_connected()}</span> }
                     } else {
-                        view! { <span class="system-badge" style="color: var(--accent-color);">"Setup Needed"</span> }
+                        view! { <span class="system-badge" style="color: var(--accent-color);">{lang.get().state_setup_required()}</span> }
                     }}
                 </div>
                 <div class="wizard-step-desc">
@@ -1054,6 +1098,11 @@ where
                                     <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
                                 </svg>
                             </button>
+                            {move || step1_error.get().map(|err| view! {
+                                <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0;">
+                                    {lang.get().translate_error(&err)}
+                                </div>
+                            })}
                             <button
                                 type="button"
                                 class="btn"
@@ -1118,7 +1167,7 @@ where
                                     </span>
                                     {lang.get().wizard_existing_vault_title()}
                                 </span>
-                                <span class="system-badge" style="color: var(--color-success);">"Cloud Detected"</span>
+                                <span class="system-badge" style="color: var(--color-success);">{lang.get().wizard_badge_found_in_cloud()}</span>
                             </button>
 
                             // Body: Existing Vault (Mutually Exclusive Soft Accordion)

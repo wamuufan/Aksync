@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::{TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -225,7 +225,6 @@ pub struct TransferStats {
     pub download_speed: u64, // Bytes per second
     pub storage_used: u64,   // Bytes used
     pub storage_total: u64,  // Total quota bytes (e.g. 100 GB)
-    pub files_synced: u64,
 }
 
 /// Dynamic system desktop theme & color palette info extracted from KDE Plasma / GTK themes
@@ -292,12 +291,14 @@ impl GuiState {
         }
     }
 
-    /// Dynamically updates enabled/disabled state of tray actions based on vault lock status
-    pub fn update_tray_state(&self, state: &SyncState) {
-        let is_unlocked = matches!(
-            state,
-            SyncState::Idle | SyncState::Syncing | SyncState::Paused
-        );
+    /// Dynamically updates enabled/disabled state of tray actions. `mounted` tells whether the vault is still
+    /// mounted in the `Error` state, i.e. only a sync run failed and can be repeated.
+    pub fn update_tray_state(&self, state: &SyncState, mounted: bool) {
+        let is_unlocked = match state {
+            SyncState::Idle | SyncState::Syncing | SyncState::Paused => true,
+            SyncState::Error(_) => mounted,
+            _ => false,
+        };
         if let Ok(guard) = self.folder_item.lock() {
             if let Some(ref item) = *guard {
                 let _ = item.set_enabled(is_unlocked);
@@ -305,7 +306,7 @@ impl GuiState {
         }
         if let Ok(guard) = self.sync_item.lock() {
             if let Some(ref item) = *guard {
-                let _ = item.set_enabled(is_unlocked);
+                let _ = item.set_enabled(is_unlocked && !matches!(state, SyncState::Paused));
             }
         }
         if let Ok(guard) = self.pause_item.lock() {
@@ -328,13 +329,7 @@ impl GuiState {
             return Err("Daemon socket does not exist (offline)".to_string());
         }
 
-        let timeout_dur = if cmd.contains("ConfigureCloudProvider") {
-            std::time::Duration::from_secs(180)
-        } else {
-            std::time::Duration::from_secs(30)
-        };
-
-        tokio::time::timeout(timeout_dur, async {
+        tokio::time::timeout(ipc_timeout(cmd), async {
             let mut stream = UnixStream::connect(&self.socket_path)
                 .await
                 .map_err(|e| format!("Failed to connect to UDS: {e}"))?;
@@ -369,6 +364,42 @@ impl GuiState {
     }
 }
 
+/// How long to wait for the daemon's answer to a command.
+///
+/// Commands that wait for the cloud must outlast the daemon's own limits. For a new vault this is vital: the
+/// answer contains the recovery key, which is shown only once.
+fn ipc_timeout(cmd: &str) -> std::time::Duration {
+    const SLOW: [&str; 4] = [
+        "ListRemoteVaults",
+        "InitializeVaultWithConfig",
+        "VerifyCloudVaultRecoveryKey",
+        "RecoverCloudVault",
+    ];
+    // Only the command name counts, not text the user typed into the payload
+    let head = cmd.split("\"data\"").next().unwrap_or(cmd);
+    let secs = if head.contains("ConfigureCloudProvider") {
+        // Browser login, connection check and vault check
+        420
+    } else if SLOW.iter().any(|name| head.contains(name)) {
+        240
+    } else if head.contains("EmptyTrash") {
+        // One request per file
+        900
+    } else if head.contains("GetTrashStats") {
+        120
+    } else {
+        30
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+/// Starts a program without waiting for it, but reaps it so that it does not stay behind as a zombie.
+fn spawn_detached(program: &str, arg: &str) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(program).arg(arg).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 // ----------------- Tauri Commands -----------------
 
 pub mod commands {
@@ -387,14 +418,14 @@ pub mod commands {
                     DaemonIpcResponse::Status(status) => {
                         let is_paused = matches!(status.state, SyncState::Paused);
                         state.is_paused.store(is_paused, Ordering::SeqCst);
-                        state.update_tray_state(&status.state);
+                        state.update_tray_state(&status.state, status.fuse_pid.is_some());
                         Ok(status)
                     }
                     _ => Err("Unexpected response type from daemon".to_string()),
                 }
             }
             Err(_) => {
-                state.update_tray_state(&SyncState::Offline);
+                state.update_tray_state(&SyncState::Offline, false);
                 let home = std::env::var("HOME").unwrap_or_default();
                 Ok(DaemonStatusPayload {
                     state: SyncState::Offline,
@@ -528,7 +559,7 @@ pub mod commands {
                     .map_err(|e| format!("JSON parse error: {e}"))?;
                 match parsed {
                     DaemonIpcResponse::Ok(msg) => {
-                        state.update_tray_state(&SyncState::Idle);
+                        state.update_tray_state(&SyncState::Connecting, false);
                         Ok(msg)
                     }
                     DaemonIpcResponse::Err(e) => Err(e),
@@ -548,7 +579,7 @@ pub mod commands {
                     .map_err(|e| format!("JSON parse error: {e}"))?;
                 match parsed {
                     DaemonIpcResponse::Ok(msg) => {
-                        state.update_tray_state(&SyncState::Locked);
+                        state.update_tray_state(&SyncState::Locked, false);
                         Ok(msg)
                     }
                     DaemonIpcResponse::Err(e) => Err(e),
@@ -611,7 +642,7 @@ pub mod commands {
                     .map_err(|e| format!("JSON parse error: {e}"))?;
                 match parsed {
                     DaemonIpcResponse::Ok(msg) => {
-                        state.update_tray_state(&SyncState::Idle);
+                        state.update_tray_state(&SyncState::Connecting, false);
                         Ok(msg)
                     }
                     DaemonIpcResponse::Err(e) => Err(e),
@@ -663,7 +694,7 @@ pub mod commands {
                     .map_err(|e| format!("JSON parse error: {e}"))?;
                 match parsed {
                     DaemonIpcResponse::Ok(msg) => {
-                        state.update_tray_state(&SyncState::Locked);
+                        state.update_tray_state(&SyncState::Locked, false);
                         Ok(msg)
                     }
                     DaemonIpcResponse::Err(e) => Err(e),
@@ -728,7 +759,7 @@ pub mod commands {
                     .map_err(|e| format!("JSON parse error: {e}"))?;
                 match parsed {
                     DaemonIpcResponse::Ok(msg) => {
-                        state.update_tray_state(&SyncState::Idle);
+                        state.update_tray_state(&SyncState::Connecting, false);
                         Ok(msg)
                     }
                     DaemonIpcResponse::Err(e) => Err(e),
@@ -759,8 +790,16 @@ pub mod commands {
                 download_speed: 0,
                 storage_used: 0,
                 storage_total: 0,
-                files_synced: 0,
             }),
+        }
+    }
+
+    /// Reads the daemon's answer to a command that returns only a message
+    fn parse_ok_response(raw_json: &str) -> Result<String, String> {
+        match serde_json::from_str(raw_json).map_err(|e| format!("JSON parse error: {e}"))? {
+            DaemonIpcResponse::Ok(msg) => Ok(msg),
+            DaemonIpcResponse::Err(e) => Err(e),
+            _ => Err("Unexpected response type from daemon".to_string()),
         }
     }
 
@@ -770,6 +809,8 @@ pub mod commands {
         paused: bool,
         state: tauri::State<'_, Arc<GuiState>>,
     ) -> Result<String, String> {
+        let cmd = format!("{{\"cmd\":\"SetPaused\",\"data\":{paused}}}");
+        let msg = parse_ok_response(&state.query_daemon(&cmd).await?)?;
         state.is_paused.store(paused, Ordering::SeqCst);
         if let Ok(guard) = state.pause_item.lock() {
             if let Some(ref item) = *guard {
@@ -777,14 +818,13 @@ pub mod commands {
                 let _ = item.set_text(label);
             }
         }
-        let cmd = format!("{{\"cmd\":\"SetPaused\",\"data\":{paused}}}");
-        state.query_daemon(&cmd).await
+        Ok(msg)
     }
 
     /// Triggers a manual synchronization cycle via daemon IPC
     #[tauri::command]
     pub async fn trigger_sync(state: tauri::State<'_, Arc<GuiState>>) -> Result<String, String> {
-        state.query_daemon("{\"cmd\":\"TriggerSync\"}").await
+        parse_ok_response(&state.query_daemon("{\"cmd\":\"TriggerSync\"}").await?)
     }
 
     /// Unescapes octal sequences (e.g. \040, \011, \012, \134) in /proc/self/mountinfo paths.
@@ -870,11 +910,7 @@ pub mod commands {
             );
         }
 
-        std::process::Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {e}"))?;
-        Ok(())
+        spawn_detached("xdg-open", &path).map_err(|e| format!("Failed to open folder: {e}"))
     }
 
     /// Opens the user-facing decrypted target mount directory in the desktop file manager
@@ -1055,44 +1091,25 @@ pub mod commands {
             || desktop_raw.contains("PLASMA")
             || std::env::var("KDE_FULL_SESSION").is_ok();
 
-        let candidates: [(&str, [&str; 3]); 2] = if is_kde {
-            [
-                ("kdialog", ["--getexistingdirectory", &home, "--title"]),
-                (
-                    "zenity",
-                    [
-                        "--file-selection",
-                        "--directory",
-                        "--title=Select Folder to Sync",
-                    ],
-                ),
-            ]
-        } else {
-            [
-                (
-                    "zenity",
-                    [
-                        "--file-selection",
-                        "--directory",
-                        "--title=Select Folder to Sync",
-                    ],
-                ),
-                ("kdialog", ["--getexistingdirectory", &home, "--title"]),
-            ]
-        };
+        let kdialog_args = [
+            "--getexistingdirectory",
+            &home,
+            "--title",
+            "Select Folder to Sync",
+        ];
+        let zenity_args = [
+            "--file-selection",
+            "--directory",
+            "--title=Select Folder to Sync",
+        ];
+        let mut candidates: [(&str, &[&str]); 2] =
+            [("kdialog", &kdialog_args), ("zenity", &zenity_args)];
+        if !is_kde {
+            candidates.reverse();
+        }
 
-        for (bin, raw_args) in candidates {
-            let args: Vec<&str> = if bin == "kdialog" {
-                vec![
-                    "--getexistingdirectory",
-                    &home,
-                    "--title",
-                    "Select Folder to Sync",
-                ]
-            } else {
-                raw_args.to_vec()
-            };
-            if let Some(result) = try_folder_picker(bin, &args).await? {
+        for (bin, args) in candidates {
+            if let Some(result) = try_folder_picker(bin, args).await? {
                 return Ok(result);
             }
         }
@@ -1506,11 +1523,7 @@ pub mod commands {
     #[tauri::command]
     pub fn open_external_url(url: String) -> Result<(), String> {
         let validated = validate_external_url(&url)?;
-        std::process::Command::new("xdg-open")
-            .arg(&validated)
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
-        Ok(())
+        spawn_detached("xdg-open", &validated).map_err(|e| format!("Failed to open URL: {e}"))
     }
 
     fn parse_rgb_to_hex(val: &str) -> Option<String> {
@@ -2267,7 +2280,7 @@ pub fn generate_cloud_sync_icon(is_dark: bool) -> tauri::image::Image<'static> {
 
 pub fn run() {
     tracing_subscriber::fmt::init();
-    info!("Starting MyCloud GUI with System Tray");
+    info!("Starting AkSync GUI with System Tray");
 
     let gui_state = Arc::new(GuiState::new());
 
@@ -2291,7 +2304,7 @@ pub fn run() {
                 let folder_item = MenuItem::with_id(
                     app,
                     "open_folder",
-                    "Open MyCloud Folder",
+                    "Open Vault Folder",
                     false,
                     None::<&str>,
                 )?;
@@ -2299,7 +2312,7 @@ pub fn run() {
                     MenuItem::with_id(app, "trigger_sync", "Sync Now", false, None::<&str>)?;
                 let pause_item =
                     MenuItem::with_id(app, "toggle_pause", "Pause Sync", false, None::<&str>)?;
-                let quit_item = MenuItem::with_id(app, "quit", "Quit MyCloud", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "Quit AkSync", true, None::<&str>)?;
 
                 // Store menu item handles in GuiState for dynamic state synchronization
                 if let Ok(mut guard) = gui_state.dashboard_item.lock() {
@@ -2334,7 +2347,7 @@ pub fn run() {
                 let _tray = TrayIconBuilder::with_id("main-tray")
                     .icon(tray_icon)
                     .menu(&menu)
-                    .tooltip("MyCloud Files On-Demand")
+                    .tooltip("AkSync")
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "settings" => {
                             let state: tauri::State<'_, Arc<GuiState>> = app.state();
@@ -2375,18 +2388,12 @@ pub fn run() {
                         "toggle_pause" => {
                             let state: tauri::State<'_, Arc<GuiState>> = app.state();
                             let current = state.is_paused.load(Ordering::SeqCst);
-                            let next = !current;
-                            state.is_paused.store(next, Ordering::SeqCst);
-                            if let Ok(guard) = state.pause_item.lock() {
-                                if let Some(ref item) = *guard {
-                                    let label = if next { "Resume Sync" } else { "Pause Sync" };
-                                    let _ = item.set_text(label);
-                                }
-                            }
-                            let state_clone = Arc::clone(&state);
+                            let app = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                let cmd = format!("{{\"cmd\":\"SetPaused\",\"data\":{next}}}");
-                                let _ = state_clone.query_daemon(&cmd).await;
+                                if let Err(e) = commands::toggle_pause(!current, app.state()).await
+                                {
+                                    tracing::warn!("Failed to toggle pause from tray: {e}");
+                                }
                             });
                         }
                         "quit" => {
@@ -2395,7 +2402,13 @@ pub fn run() {
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click { .. } = event {
+                        // One click reports both the press and the release of the button
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
                             let app = tray.app_handle();
                             let state: tauri::State<'_, Arc<GuiState>> = app.state();
                             if let Some(window) = app
@@ -2534,6 +2547,16 @@ mod tests {
 
         println!("Successfully generated all cloudstatus icons in {:?}", base);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ipc_timeout_depends_on_the_command_only() {
+        let secs = |cmd: &str| ipc_timeout(cmd).as_secs();
+        assert_eq!(secs(r#"{"cmd":"GetStatus"}"#), 30);
+        // Longer than the daemon's own limits: 60s check + 90s upload + 30s cleanup
+        assert!(secs(r#"{"cmd":"InitializeVaultWithConfig","data":{}}"#) > 180);
+        assert!(secs(r#"{"cmd":"ConfigureCloudProvider","data":{}}"#) > 175 + 180);
+        assert_eq!(secs(r#"{"cmd":"UnlockVault","data":"EmptyTrash"}"#), 30);
     }
 
     #[test]

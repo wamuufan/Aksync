@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -32,23 +32,6 @@ pub enum ProcessError {
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
-}
-
-/// Recursively counts all files inside the specified directory
-fn count_files_in_dir(path: &Path) -> u64 {
-    let mut total = 0;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_file() || ft.is_symlink() {
-                    total += 1;
-                } else if ft.is_dir() {
-                    total += count_files_in_dir(&entry.path());
-                }
-            }
-        }
-    }
-    total
 }
 
 /// Lazily unmounts a path using fusermount3 / fusermount to cleanly release any stale FUSE mounts
@@ -183,7 +166,9 @@ pub fn prepare_empty_mountpoint(path: &Path) -> Result<(), std::io::Error> {
         return Ok(());
     }
 
-    // 4. Safe to clean stale unmounted files or quarantine unexpected leftover files
+    // 4. Safe to clean stale unmounted files or quarantine unexpected leftover files.
+    // The quarantine is a sibling of the mountpoint: a rename only works within one filesystem, and
+    // these may be the user's only copies, so they must not end up in a RAM-backed runtime directory.
     if let Ok(entries) = std::fs::read_dir(path) {
         let mut quarantine_dir_opt: Option<PathBuf> = None;
         for entry in entries.flatten() {
@@ -210,9 +195,21 @@ pub fn prepare_empty_mountpoint(path: &Path) -> Result<(), std::io::Error> {
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
                         let sub = format!("recovery_{}_{}", std::process::id(), sec);
-                        let q = expand_cache_dir("unmounted_recovery").join(sub);
-                        let _ = std::fs::create_dir_all(&q);
+                        let q = path
+                            .parent()
+                            .unwrap_or(Path::new("/"))
+                            .join("unmounted_recovery")
+                            .join(sub);
+                        std::fs::create_dir_all(&q)?;
                         quarantine_dir_opt = Some(q.clone());
+                        crate::home_sync::send_desktop_notification(
+                            "AkSync: Files Moved",
+                            &format!(
+                                "Files written to {} while the vault was not mounted were moved to {}",
+                                path.display(),
+                                q.display()
+                            ),
+                        );
                         q
                     }
                 };
@@ -221,9 +218,7 @@ pub fn prepare_empty_mountpoint(path: &Path) -> Result<(), std::io::Error> {
                     "Moving unexpected file/dir from unmounted mountpoint {:?} to quarantine {:?}",
                     child, dest
                 );
-                if std::fs::rename(&child, &dest).is_err() && child.is_dir() {
-                    let _ = std::fs::remove_dir(&child);
-                }
+                std::fs::rename(&child, &dest)?;
             }
         }
     }
@@ -414,8 +409,18 @@ pub fn is_mountpoint_ready(
     )
 }
 
-/// Awaits until target_path appears in /proc/self/mountinfo with a filesystem starting with fstype_prefix
-pub async fn wait_for_mount(
+/// Returns true if the process has exited. The caller clears its slot, so the supervisor sees it missing.
+fn has_exited(child: &mut Option<Child>) -> bool {
+    child
+        .as_mut()
+        .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+}
+
+/// Awaits until target_path appears in /proc/self/mountinfo with a filesystem starting with fstype_prefix.
+/// Gives up at once when the mounting process `child` exits.
+async fn wait_for_mount(
+    name: &'static str,
+    child: &mut Option<Child>,
     path: &Path,
     fstype_prefix: &str,
     timeout: Duration,
@@ -444,6 +449,10 @@ pub async fn wait_for_mount(
                 info!("Mount point at {:?} is confirmed ready", path);
                 return Ok(());
             }
+        }
+        if has_exited(child) {
+            *child = None;
+            return Err(ProcessError::ProcessExited(name));
         }
         sleep(retry_interval).await;
     }
@@ -480,12 +489,66 @@ pub fn expand_cache_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Atomically writes content to path with 0o600 permissions using a .tmp sibling file
-pub fn write_file_atomic_0600(path: &Path, content: &str) -> std::io::Result<()> {
-    crate::config::write_file_atomic_0600(path, content)
+/// Cache directory on disk that survives a logout, unlike the RAM-backed one from `expand_cache_dir`.
+/// Needed for caches that hold uploads rclone has not finished yet.
+fn persistent_cache_dir(name: &str) -> PathBuf {
+    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        Some(home) => {
+            let dir = PathBuf::from(home).join(".cache/mycloud").join(name);
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        }
+        None => expand_cache_dir(name),
+    }
 }
 
-fn remove_bookmarks_matching(content: &mut String, patterns: &[&str]) {
+pub use crate::config::write_file_atomic_0600;
+
+/// Reads an existing user file; a missing one is empty. Any other error must stop the caller from
+/// writing the file back, because that would discard its content.
+fn read_user_file(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        other => other,
+    }
+}
+
+/// Text that identifies the bookmarks AkSync created in `user-places.xbel`. Titles are deliberately not
+/// used: "Google Drive" or "MyCloud" may be the user's own bookmark.
+fn own_place_patterns(
+    home: &str,
+    webdav_user: &str,
+    webdav_addr: &str,
+    vault_webdav_addr: &str,
+) -> Vec<String> {
+    let mut patterns: Vec<String> = [
+        "mycloud-gdrive-webdav",
+        "mycloud-cloud-webdav",
+        "mycloud-vault-webdav",
+        "mycloud-vault-storage",
+    ]
+    .iter()
+    .map(|id| format!("<ID>{id}</ID>"))
+    .collect();
+    for addr in [webdav_addr, vault_webdav_addr] {
+        let bind = ensure_localhost_addr(addr);
+        patterns.push(format!("href=\"webdav://{bind}/\""));
+        for user in ["mycloud", webdav_user] {
+            if !user.is_empty() {
+                patterns.push(format!("href=\"webdav://{user}@{bind}/\""));
+            }
+        }
+    }
+    for dir in ["gdrive", "vault"] {
+        patterns.push(format!(
+            "href=\"file://{}/.local/share/mycloud/{dir}\"",
+            escape_xml(home)
+        ));
+    }
+    patterns
+}
+
+fn remove_bookmarks_matching<S: AsRef<str>>(content: &mut String, patterns: &[S]) {
     let mut i = 0;
     while let Some(start_rel) = content[i..].find("<bookmark") {
         let block_start = i + start_rel;
@@ -505,7 +568,7 @@ fn remove_bookmarks_matching(content: &mut String, patterns: &[&str]) {
                 block_end
             };
             let block = &content[block_start..final_end];
-            let should_remove = patterns.iter().any(|&p| block.contains(p));
+            let should_remove = patterns.iter().any(|p| block.contains(p.as_ref()));
             if should_remove {
                 content.drain(block_start..final_end);
                 continue;
@@ -513,60 +576,48 @@ fn remove_bookmarks_matching(content: &mut String, patterns: &[&str]) {
                 i = final_end;
             }
         } else {
-            if let Some(xbel_pos) = content[block_start..].find("</xbel>") {
-                content.drain(block_start..(block_start + xbel_pos));
-            }
+            // Unterminated bookmark: the file is damaged, so leave the rest alone
             break;
         }
     }
 }
 
 fn is_mycloud_gtk_bookmark(line: &str) -> bool {
-    line.contains("/.local/share/mycloud/vault")
-        || line.contains("127.0.0.1:8765")
-        || line.contains("127.0.0.1:8766")
+    let uri = line.split_whitespace().next().unwrap_or("");
+    uri.trim_end_matches('/')
+        .ends_with("/.local/share/mycloud/vault")
+        || uri.contains("127.0.0.1:8765")
+        || uri.contains("127.0.0.1:8766")
 }
 
-fn update_gtk_bookmarks() {
-    if let Ok(home) = std::env::var("HOME") {
-        let gtk_dir = PathBuf::from(&home).join(".config/gtk-3.0");
-        let bookmarks_path = gtk_dir.join("bookmarks");
-        let existing = std::fs::read_to_string(&bookmarks_path).unwrap_or_default();
-        let mut lines: Vec<String> = existing
-            .lines()
-            .filter(|line| !is_mycloud_gtk_bookmark(line))
-            .map(|s| s.to_string())
-            .collect();
-        lines.push(format!(
-            "file://{}/.local/share/mycloud/vault MyCloud",
-            home
-        ));
-        let new_content = lines.join("\n") + "\n";
+/// Drops AkSync's own entry from the GTK bookmarks and adds it again if `add` is set.
+fn rewrite_gtk_bookmarks(add: bool) {
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let bookmarks_path = PathBuf::from(&home).join(".config/gtk-3.0/bookmarks");
+    let existing = match read_user_file(&bookmarks_path) {
+        Ok(content) => content,
+        Err(e) => {
+            warn!("Leaving {:?} unchanged: {}", bookmarks_path, e);
+            return;
+        }
+    };
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| !is_mycloud_gtk_bookmark(line))
+        .map(str::to_string)
+        .collect();
+    if add {
+        lines.push(format!("file://{home}/.local/share/mycloud/vault MyCloud"));
+    }
+    let new_content: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    if new_content != existing {
         let _ = write_file_atomic_0600(&bookmarks_path, &new_content);
     }
 }
 
-fn remove_gtk_bookmarks() {
-    if let Ok(home) = std::env::var("HOME") {
-        let bookmarks_path = PathBuf::from(&home).join(".config/gtk-3.0/bookmarks");
-        if bookmarks_path.exists() {
-            if let Ok(existing) = std::fs::read_to_string(&bookmarks_path) {
-                let lines: Vec<&str> = existing
-                    .lines()
-                    .filter(|line| !is_mycloud_gtk_bookmark(line))
-                    .collect();
-                let new_content = if lines.is_empty() {
-                    String::new()
-                } else {
-                    lines.join("\n") + "\n"
-                };
-                let _ = write_file_atomic_0600(&bookmarks_path, &new_content);
-            }
-        }
-    }
-}
-
-/// Registers the WebDAV flat network drive and MyCloud Vault in KDE Dolphin Places cleanly under Uzak Konum
+/// Registers the cloud drive and the decrypted vault (both local WebDAV) in the Dolphin Places panel
 pub fn update_kde_places(
     webdav_user: &str,
     webdav_addr: &str,
@@ -585,64 +636,12 @@ pub fn update_kde_places(
         }
 
         if let Ok(content) = std::fs::read_to_string(&xbel_path) {
+            let original = content.clone();
             let mut cleaned = content;
-            let stale_udis = [
-                format!("{}/.cache/mycloud/Google Drive", home),
-                format!("{}/.cache/mycloud/raw_mount", home),
-                format!("{}/.cache/mycloud/raw_vault", home),
-                format!("{}/MyCloud", home),
-            ];
-            for stale in &stale_udis {
-                while let Some(pos) = cleaned.find(stale.as_str()) {
-                    if let Some(block_start) = cleaned[..pos].rfind("<separator>") {
-                        if let Some(block_end) = cleaned[pos..].find("</separator>") {
-                            let end_idx = pos + block_end + "</separator>".len();
-                            let block = &cleaned[block_start..end_idx];
-                            if block.contains("<IsHidden>true</IsHidden>") {
-                                break;
-                            }
-                            let final_end = if cleaned[end_idx..].starts_with('\n') {
-                                end_idx + 1
-                            } else {
-                                end_idx
-                            };
-                            cleaned.drain(block_start..final_end);
-                            continue;
-                        }
-                    }
-                    if let Some(block_start) = cleaned[..pos].rfind("<bookmark") {
-                        if let Some(block_end) = cleaned[pos..].find("</bookmark>") {
-                            let end_idx = pos + block_end + "</bookmark>".len();
-                            let final_end = if cleaned[end_idx..].starts_with('\n') {
-                                end_idx + 1
-                            } else {
-                                end_idx
-                            };
-                            cleaned.drain(block_start..final_end);
-                            continue;
-                        }
-                    }
-                    break;
-                }
-            }
-
-            let stale_webdav_patterns = [
-                "mycloud-gdrive-webdav",
-                "mycloud-cloud-webdav",
-                "mycloud-vault-webdav",
-                "mycloud-vault-storage",
-                "webdav://127.0.0.1:8765",
-                "webdav://127.0.0.1:8766",
-                "webdav://mycloud@127.0.0.1:8765",
-                "webdav://mycloud@127.0.0.1:8766",
-                "webdav://mycloud@",
-                "aksync_",
-                ".local/share/mycloud/gdrive",
-                ".local/share/mycloud/vault",
-                "<title>Google Drive</title>",
-                "<title>MyCloud</title>",
-            ];
-            remove_bookmarks_matching(&mut cleaned, &stale_webdav_patterns);
+            remove_bookmarks_matching(
+                &mut cleaned,
+                &own_place_patterns(&home, webdav_user, webdav_addr, vault_webdav_addr),
+            );
 
             let gdrive_bind = ensure_localhost_addr(webdav_addr);
             let vault_bind = ensure_localhost_addr(vault_webdav_addr);
@@ -713,7 +712,8 @@ pub fn update_kde_places(
             ];
 
             for target in &hide_targets {
-                if !cleaned.contains(target) {
+                let entry = format!("<UDI>{target}</UDI>");
+                if !cleaned.contains(&entry) && !additions.contains(&entry) {
                     additions.push_str(&format!(
                         " <separator>\n  <info>\n   <metadata owner=\"http://www.kde.org\">\n    <UDI>{}</UDI>\n    <isSystemItem>true</isSystemItem>\n    <IsHidden>true</IsHidden>\n   </metadata>\n  </info>\n </separator>\n",
                         target
@@ -730,11 +730,13 @@ pub fn update_kde_places(
 
             if let Some(pos) = cleaned.rfind("</xbel>") {
                 cleaned.insert_str(pos, &additions);
-                let _ = write_file_atomic_0600(&xbel_path, &cleaned);
+                if cleaned != original {
+                    let _ = write_file_atomic_0600(&xbel_path, &cleaned);
+                }
             }
         }
 
-        update_gtk_bookmarks();
+        rewrite_gtk_bookmarks(true);
     }
 }
 
@@ -742,91 +744,44 @@ pub fn update_kde_places(
 pub fn remove_kde_places(webdav_user: &str, webdav_addr: &str, vault_webdav_addr: &str) {
     if let Ok(home) = std::env::var("HOME") {
         let xbel_path = PathBuf::from(&home).join(".local/share/user-places.xbel");
-        if xbel_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&xbel_path) {
-                let mut cleaned = content;
-                let gdrive_bind = ensure_localhost_addr(webdav_addr);
-                let vault_bind = ensure_localhost_addr(vault_webdav_addr);
-                let gdrive_url = format!("webdav://{}@{}/", webdav_user, gdrive_bind);
-                let vault_url = format!("webdav://{}@{}/", webdav_user, vault_bind);
-                let old_gdrive_url = format!("webdav://{}/", gdrive_bind);
-                let old_vault_url = format!("webdav://{}/", vault_bind);
-                let gdrive_file_url = format!("file://{}/.local/share/mycloud/gdrive", home);
-                let vault_file_url = format!("file://{}/.local/share/mycloud/vault", home);
-
-                let stale_patterns = [
-                    gdrive_url.as_str(),
-                    vault_url.as_str(),
-                    old_gdrive_url.as_str(),
-                    old_vault_url.as_str(),
-                    gdrive_file_url.as_str(),
-                    vault_file_url.as_str(),
-                    "webdav://mycloud@127.0.0.1:8765/",
-                    "webdav://mycloud@127.0.0.1:8766/",
-                    "webdav://127.0.0.1:8765/",
-                    "webdav://127.0.0.1:8766/",
-                    "webdav://mycloud@",
-                    "aksync_",
-                    "mycloud-gdrive-webdav",
-                    "mycloud-cloud-webdav",
-                    "mycloud-vault-webdav",
-                    "mycloud-vault-storage",
-                    ".local/share/mycloud/gdrive",
-                    ".local/share/mycloud/vault",
-                    "<title>Google Drive</title>",
-                    "<title>MyCloud</title>",
-                ];
-
-                remove_bookmarks_matching(&mut cleaned, &stale_patterns);
+        if let Ok(content) = std::fs::read_to_string(&xbel_path) {
+            let mut cleaned = content.clone();
+            remove_bookmarks_matching(
+                &mut cleaned,
+                &own_place_patterns(&home, webdav_user, webdav_addr, vault_webdav_addr),
+            );
+            if cleaned != content {
                 let _ = write_file_atomic_0600(&xbel_path, &cleaned);
             }
         }
 
-        remove_gtk_bookmarks();
+        rewrite_gtk_bookmarks(false);
     }
 }
 
-/// Configures folder-level metadata rules (.nomedia, .directory, xattrs) so file managers like Dolphin
-/// never freeze or perform expensive background thumbnailing on cloud FUSE mounts.
-pub fn apply_folder_freeze_prevention_rules(mount_path: &Path) {
-    if !mount_path.exists() {
+/// Puts `.nomedia` and `.directory` into a vault folder so that file managers like Dolphin do not
+/// download its files in the background for thumbnails and folder sizes.
+pub fn apply_folder_freeze_prevention_rules(folder: &Path) {
+    if !folder.is_dir() {
         return;
     }
-
-    // 1. Write .nomedia so Linux thumbnailers (kioworker thumbnail.so) skip all media scanning
-    let nomedia = mount_path.join(".nomedia");
+    let nomedia = folder.join(".nomedia");
     if !nomedia.exists() {
         let _ = std::fs::File::create(&nomedia);
     }
-
-    // 2. Write .directory to instruct Dolphin to never calculate previews or folder sizes for this mount
-    let dot_directory = mount_path.join(".directory");
+    let dot_directory = folder.join(".directory");
     if !dot_directory.exists() {
         let content = "[Dolphin]\nPreviewsShown=false\nShowFolderSizes=false\n\n[Settings]\nHiddenFilesShown=false\n";
         let _ = std::fs::write(&dot_directory, content);
     }
+}
 
-    // 3. Set extended attribute for KDE Plasma 6
-    let _ = std::process::Command::new("setfattr")
-        .args(["-n", "user.dolphin.PreviewsShown", "-v", "false"])
-        .arg(mount_path)
-        .output();
-
-    let home_dir = mount_path.join("home");
-    if home_dir.is_dir() {
-        let h_nomedia = home_dir.join(".nomedia");
-        if !h_nomedia.exists() {
-            let _ = std::fs::File::create(&h_nomedia);
-        }
-        let h_dot_directory = home_dir.join(".directory");
-        if !h_dot_directory.exists() {
-            let content = "[Dolphin]\nPreviewsShown=false\nShowFolderSizes=false\n\n[Settings]\nHiddenFilesShown=false\n";
-            let _ = std::fs::write(&h_dot_directory, content);
-        }
-        let _ = std::process::Command::new("setfattr")
-            .args(["-n", "user.dolphin.PreviewsShown", "-v", "false"])
-            .arg(&home_dir)
-            .output();
+/// Removes a `.directory` file that older versions wrote unencrypted below the vault. It cannot be read
+/// through the vault, so Dolphin ignored it.
+fn remove_unreadable_folder_rules(mounted_vault: &Path) {
+    let dot_directory = mounted_vault.join(".directory");
+    if std::fs::read(&dot_directory).is_err_and(|e| e.raw_os_error() == Some(libc::EIO)) {
+        let _ = std::fs::remove_file(&dot_directory);
     }
 }
 
@@ -837,7 +792,6 @@ pub struct RcloneStats {
     pub download_speed: u64,
     pub storage_used: u64,
     pub storage_total: u64,
-    pub files_synced: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -846,9 +800,35 @@ struct RcloneAboutResponse {
     pub used: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RcloneCoreStatsResponse {
-    pub speed: Option<f64>,
+    /// Missing while nothing is being transferred
+    transferring: Option<Vec<RcloneTransfer>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RcloneTransfer {
+    speed: Option<f64>,
+    /// Only set for uploads: a download goes to the reading program, not to another remote
+    #[serde(rename = "dstFs")]
+    dst_fs: Option<String>,
+}
+
+impl RcloneCoreStatsResponse {
+    /// Current `(upload, download)` speed in bytes per second. The top-level `speed` field is no use here:
+    /// it is an average since the start and does not tell the directions apart.
+    fn speeds(&self) -> (u64, u64) {
+        let (mut up, mut down) = (0.0, 0.0);
+        for transfer in self.transferring.iter().flatten() {
+            let speed = transfer.speed.unwrap_or(0.0).max(0.0);
+            if transfer.dst_fs.is_some() {
+                up += speed;
+            } else {
+                down += speed;
+            }
+        }
+        (up as u64, down as u64)
+    }
 }
 
 /// Generates an Apache htpasswd SHA1 record: `username:{SHA}base64(sha1(password))`
@@ -863,38 +843,61 @@ pub fn generate_htpasswd_line(username: &str, password: &str) -> String {
     format!("{}:{{SHA}}{}\n", username, b64)
 }
 
-/// Creates or updates a secure htpasswd file with permissions 0600
-pub fn write_htpasswd_file(username: &str, password: &str) -> Result<PathBuf, std::io::Error> {
-    let htpasswd_dir = if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+/// Returns true if the local WebDAV servers use Basic Auth, i.e. `MYCLOUD_WEBDAV_PASS` is set. By default
+/// a random URL path protects them, which needs neither a password file nor KWallet.
+pub fn basic_auth_enabled() -> bool {
+    std::env::var("MYCLOUD_WEBDAV_PASS").is_ok_and(|v| !v.is_empty())
+}
+
+/// Location of the password file for the optional Basic Auth mode
+pub fn htpasswd_path() -> PathBuf {
+    let dir = if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         PathBuf::from(runtime_dir).join("mycloud")
     } else if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(".config/mycloud")
     } else {
         std::env::temp_dir().join("mycloud")
     };
+    dir.join("webdav.htpasswd")
+}
 
-    std::fs::create_dir_all(&htpasswd_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&htpasswd_dir, std::fs::Permissions::from_mode(0o700));
+/// Creates or updates a secure htpasswd file with permissions 0600
+pub fn write_htpasswd_file(path: &Path, username: &str, password: &str) -> std::io::Result<()> {
+    write_file_atomic_0600(path, &generate_htpasswd_line(username, password))
+}
+
+/// Runs a short command and returns its output if it succeeds within `timeout`.
+fn output_within(cmd: &mut std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+                return status.success().then_some(stdout);
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    let htpasswd_path = htpasswd_dir.join("webdav.htpasswd");
-    let content = generate_htpasswd_line(username, password);
-    std::fs::write(&htpasswd_path, content)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&htpasswd_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    Ok(htpasswd_path)
 }
 
 /// Attempts to read an existing WebDAV password saved by KDE's kpasswdserver in KWallet (`kdewallet`).
 /// This ensures that whatever password the user entered in Dolphin's KWallet prompt is honored by rclone's htpasswd.
-pub fn read_kwallet_webdav_password(
+fn read_kwallet_webdav_password(
     webdav_user: &str,
     webdav_addr: &str,
     vault_webdav_addr: &str,
@@ -906,24 +909,22 @@ pub fn read_kwallet_webdav_password(
         format!("webdav-{}@{}", webdav_user, webdav_addr),
     ];
 
-    for key in &candidate_keys {
-        if let Ok(out) = std::process::Command::new("kwallet-query")
-            .args(["-f", "Passwords", "-r", key, "kdewallet"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(pass) = json.get("password").and_then(|v| v.as_str()) {
-                        if !pass.is_empty() {
-                            return Some(pass.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    // A locked wallet asks for its password, so never wait for the answer indefinitely
+    candidate_keys.iter().find_map(|key| {
+        let stdout = output_within(
+            std::process::Command::new("kwallet-query").args([
+                "-f",
+                "Passwords",
+                "-r",
+                key,
+                "kdewallet",
+            ]),
+            Duration::from_secs(3),
+        )?;
+        let json: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
+        let pass = json.get("password")?.as_str()?;
+        (!pass.is_empty()).then(|| pass.to_string())
+    })
 }
 
 /// Formats upload and download limits in KiB/s into rclone's `--bwlimit` / `core/bwlimit` syntax.
@@ -937,10 +938,11 @@ pub fn format_rclone_bwlimit(upload_kbps: u64, download_kbps: u64) -> String {
     }
 }
 
-/// Applies a live bandwidth limit to active rclone RC endpoints via `POST /core/bwlimit`.
+/// Applies a live bandwidth limit to the two rclone processes that talk to the cloud (the vault mount and
+/// the cloud WebDAV server) via `POST /core/bwlimit`.
 pub async fn apply_rclone_bwlimit(
     rc_addr: &str,
-    vault_rc_addr: &str,
+    webdav_rc_addr: &str,
     rc_user: &str,
     rc_pass: &str,
     rate: &str,
@@ -957,16 +959,7 @@ pub async fn apply_rclone_bwlimit(
     };
 
     let payload = serde_json::json!({ "rate": rate });
-    let targets: Vec<&str> = if vault_rc_addr.is_empty() || vault_rc_addr == rc_addr {
-        vec![rc_addr]
-    } else {
-        vec![rc_addr, vault_rc_addr]
-    };
-
-    for addr in targets {
-        if addr.is_empty() {
-            continue;
-        }
+    for addr in [rc_addr, webdav_rc_addr] {
         let url = format!("http://{}/core/bwlimit", addr);
         match client
             .post(&url)
@@ -989,6 +982,27 @@ pub async fn apply_rclone_bwlimit(
                 // Mount or secondary RC endpoint may not be running yet
             }
         }
+    }
+}
+
+/// Starts a full recursive refresh of the raw mount. rclone runs it as a background job: on a large vault
+/// it takes minutes, and it would be cancelled as soon as an HTTP client gave up waiting.
+pub async fn start_raw_refresh(rc_addr: &str, rc_user: &str, rc_pass: &str) {
+    let result = async {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()?
+            .post(format!("http://{rc_addr}/vfs/refresh"))
+            .basic_auth(rc_user, Some(rc_pass))
+            .json(&serde_json::json!({ "recursive": "true", "_async": true }))
+            .send()
+            .await?
+            .error_for_status()
+    }
+    .await;
+    match result {
+        Ok(_) => info!("Refreshing the rclone directory cache in the background"),
+        Err(e) => warn!("Could not start the rclone directory refresh: {}", e),
     }
 }
 
@@ -1063,7 +1077,8 @@ pub struct ProcessConfig {
     pub cloud_provider: String,
     pub rclone_root_prefix: Option<String>,
     pub rc_addr: String,
-    pub vault_rc_addr: String,
+    /// Remote control address of the cloud WebDAV server
+    pub webdav_rc_addr: String,
     pub rc_user: String,
     pub rc_pass: String,
     pub raw_mount_path: PathBuf,
@@ -1093,61 +1108,83 @@ pub struct ProcessManager {
     about_unsupported: Arc<AtomicBool>,
     /// Last successfully fetched (used, total) storage quota in bytes
     cached_quota: Arc<tokio::sync::RwLock<(u64, u64)>>,
-    last_file_count_attempt: Arc<tokio::sync::RwLock<Option<tokio::time::Instant>>>,
-    /// Total count of monitored files inside the cloud vault
-    cached_files_count: Arc<AtomicU64>,
-    restart_attempts: u32,
-    next_restart_allowed: Option<tokio::time::Instant>,
-    last_healthy_since: Option<tokio::time::Instant>,
+    /// Backoff for the vault itself (rclone mount and mycloud-fuse)
+    pub core_backoff: RestartBackoff,
+    /// Backoff for the WebDAV servers, which the vault works without
+    pub webdav_backoff: RestartBackoff,
+}
+
+/// Exponential delay between restarts of a crashing service: 2s, 4s, 8s ... up to 60s
+#[derive(Debug, Default)]
+pub struct RestartBackoff {
+    attempts: u32,
+    next_allowed: Option<tokio::time::Instant>,
+    healthy_since: Option<tokio::time::Instant>,
+}
+
+impl RestartBackoff {
+    pub fn can_attempt(&self) -> bool {
+        self.next_allowed
+            .is_none_or(|t| tokio::time::Instant::now() >= t)
+    }
+
+    /// Records a restart and returns the delay before the next one is allowed
+    pub fn record_attempt(&mut self) -> Duration {
+        let shift = self.attempts.min(5);
+        let delay = Duration::from_secs(2u64 << shift).min(Duration::from_secs(60));
+        self.attempts = self.attempts.saturating_add(1);
+        self.next_allowed = Some(tokio::time::Instant::now() + delay);
+        self.healthy_since = None;
+        delay
+    }
+
+    /// Starts over once the services have stayed healthy for 60 seconds
+    pub fn record_healthy(&mut self) {
+        let now = tokio::time::Instant::now();
+        let since = *self.healthy_since.get_or_insert(now);
+        if now.duration_since(since) >= Duration::from_secs(60) {
+            self.attempts = 0;
+            self.next_allowed = None;
+        }
+    }
+}
+
+/// Sends SIGTERM and falls back to SIGKILL if the process is still running after `timeout`.
+async fn terminate_child(name: &str, child: &mut Option<Child>, timeout: Duration) {
+    let Some(mut child) = child.take() else {
+        return;
+    };
+    if let Some(pid) = child.id() {
+        info!("Sending SIGTERM to {} (PID {})", name, pid);
+        // SAFETY: plain signal to our own child, which has not been reaped yet.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+    }
+    if tokio::time::timeout(timeout, child.wait()).await.is_ok() {
+        info!("{} exited cleanly", name);
+    } else {
+        warn!("{} did not exit within timeout, sending SIGKILL", name);
+        let _ = child.kill().await;
+    }
 }
 
 impl ProcessManager {
-    pub fn set_remote(&mut self, remote: String) {
-        if self.config.rclone_remote != remote {
+    /// Takes over the user's current connection settings; they apply to services started from now on.
+    pub async fn apply_connection(&mut self, cfg: &crate::config::DaemonConfig) {
+        let changed = self.config.rclone_remote != cfg.rclone_remote
+            || self.config.cloud_provider != cfg.cloud_provider
+            || self.config.rclone_root_prefix != cfg.rclone_root_prefix;
+        if changed {
             self.about_unsupported.store(false, Ordering::Relaxed);
-            if let Ok(mut w) = self.last_about_attempt.try_write() {
-                *w = None;
-            }
-            if let Ok(mut q) = self.cached_quota.try_write() {
-                *q = (0, 0);
-            }
+            *self.last_about_attempt.write().await = None;
+            *self.cached_quota.write().await = (0, 0);
         }
-        self.config.rclone_remote = remote;
-    }
-
-    pub fn set_provider(&mut self, provider: String) {
-        if self.config.cloud_provider != provider {
-            self.about_unsupported.store(false, Ordering::Relaxed);
-            if let Ok(mut w) = self.last_about_attempt.try_write() {
-                *w = None;
-            }
-            if let Ok(mut q) = self.cached_quota.try_write() {
-                *q = (0, 0);
-            }
-        }
-        self.config.cloud_provider = provider;
-    }
-
-    pub fn set_root_prefix(&mut self, root_prefix: Option<String>) {
-        if self.config.rclone_root_prefix != root_prefix {
-            self.about_unsupported.store(false, Ordering::Relaxed);
-            if let Ok(mut w) = self.last_about_attempt.try_write() {
-                *w = None;
-            }
-        }
-        self.config.rclone_root_prefix = root_prefix;
-    }
-
-    pub fn set_vault_name(&mut self, vault_name: String) {
-        self.config.vault_name = vault_name;
-    }
-
-    pub fn set_bwlimit(&mut self, bwlimit: String) {
-        self.config.bwlimit = bwlimit;
-    }
-
-    pub fn raw_mount_path(&self) -> &std::path::Path {
-        &self.config.raw_mount_path
+        self.config.rclone_remote = cfg.rclone_remote.clone();
+        self.config.cloud_provider = cfg.cloud_provider.clone();
+        self.config.rclone_root_prefix = cfg.rclone_root_prefix.clone();
+        self.config.vault_name = cfg.vault_name.clone();
+        self.config.bwlimit = format_rclone_bwlimit(cfg.upload_limit_kbps, cfg.download_limit_kbps);
     }
 
     pub fn new(config: ProcessConfig) -> Self {
@@ -1174,48 +1211,12 @@ impl ProcessManager {
             last_about_attempt: Arc::new(tokio::sync::RwLock::new(None)),
             about_unsupported: Arc::new(AtomicBool::new(false)),
             cached_quota: Arc::new(tokio::sync::RwLock::new((0, 0))),
-            last_file_count_attempt: Arc::new(tokio::sync::RwLock::new(None)),
-            cached_files_count: Arc::new(AtomicU64::new(0)),
-            restart_attempts: 0,
-            next_restart_allowed: None,
-            last_healthy_since: None,
+            core_backoff: RestartBackoff::default(),
+            webdav_backoff: RestartBackoff::default(),
         }
     }
 
-    /// Checks if a self-healing restart attempt is permitted under the current exponential backoff
-    pub fn can_attempt_restart(&self) -> bool {
-        self.next_restart_allowed
-            .map(|t| tokio::time::Instant::now() >= t)
-            .unwrap_or(true)
-    }
-
-    /// Records a failed child process and computes the next exponential backoff delay (2s -> 4s -> 8s -> 16s -> 32s -> 60s)
-    pub fn record_restart_attempt(&mut self) -> Duration {
-        let shift = self.restart_attempts.min(5);
-        let delay = Duration::from_secs(2u64 << shift).min(Duration::from_secs(60));
-        self.restart_attempts = self.restart_attempts.saturating_add(1);
-        self.next_restart_allowed = Some(tokio::time::Instant::now() + delay);
-        self.last_healthy_since = None;
-        delay
-    }
-
-    /// Resets restart attempts back to 0 if all services remain healthy for at least 60 seconds
-    pub fn record_healthy_tick(&mut self) {
-        let now = tokio::time::Instant::now();
-        match self.last_healthy_since {
-            Some(since) => {
-                if now.duration_since(since) >= Duration::from_secs(60) {
-                    self.restart_attempts = 0;
-                    self.next_restart_allowed = None;
-                }
-            }
-            None => {
-                self.last_healthy_since = Some(now);
-            }
-        }
-    }
-
-    fn refresh_htpasswd_from_kwallet(&mut self) {
+    fn refresh_htpasswd_from_kwallet(&mut self) -> std::io::Result<()> {
         if let Some(kw_pass) = read_kwallet_webdav_password(
             &self.config.webdav_user,
             &self.config.webdav_addr,
@@ -1223,19 +1224,55 @@ impl ProcessManager {
         ) {
             self.config.webdav_pass = kw_pass;
         }
-        let _ = write_htpasswd_file(&self.config.webdav_user, &self.config.webdav_pass);
+        write_htpasswd_file(
+            &self.config.htpasswd_path,
+            &self.config.webdav_user,
+            &self.config.webdav_pass,
+        )
+    }
+
+    /// Adds the authenticated remote control server on `addr`.
+    fn add_rc_args(&self, cmd: &mut Command, addr: &str) {
+        cmd.arg("--rc")
+            .arg("--rc-addr")
+            .arg(addr)
+            .arg("--rc-user")
+            .arg(&self.config.rc_user)
+            .env("RCLONE_RC_PASS", &self.config.rc_pass);
+    }
+
+    /// Provider name shown in the Places panel
+    fn provider_title(&self) -> String {
+        if crate::config::get_rclone_remote_info(&self.config.rclone_remote).is_some() {
+            crate::config::get_provider_name(&self.config.rclone_remote)
+        } else {
+            crate::config::provider_display_name(&self.config.cloud_provider, None, None)
+        }
+    }
+
+    fn update_places(&self) {
+        let user = if basic_auth_enabled() {
+            self.config.webdav_user.as_str()
+        } else {
+            ""
+        };
+        update_kde_places(
+            user,
+            &self.config.webdav_addr,
+            &self.config.vault_webdav_addr,
+            &self.config.webdav_pass,
+            &self.provider_title(),
+        );
     }
 
     /// Spawns rclone WebDAV server providing flat network access to Google Drive for Dolphin
     pub async fn spawn_webdav(&mut self) -> Result<u32, ProcessError> {
         cleanup_stale_port_processes(&self.config.webdav_addr);
+        cleanup_stale_port_processes(&self.config.webdav_rc_addr);
 
-        let has_pass = std::env::var("MYCLOUD_WEBDAV_PASS")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-
+        let has_pass = basic_auth_enabled();
         if has_pass {
-            self.refresh_htpasswd_from_kwallet();
+            self.refresh_htpasswd_from_kwallet()?;
         }
 
         let remote_spec = format_remote_spec(
@@ -1251,7 +1288,8 @@ impl ProcessManager {
             remote_spec, bind_addr
         );
 
-        let webdav_cache = expand_cache_dir("rclone_webdav_gdrive");
+        // Dolphin reports a copy as finished once it is in this cache, so it must outlive a logout
+        let webdav_cache = persistent_cache_dir("rclone_webdav_gdrive");
         if self.config.webdav_pass.trim().is_empty() {
             use rand::Rng;
             self.config.webdav_pass = rand::thread_rng()
@@ -1333,6 +1371,7 @@ impl ProcessManager {
             cmd.arg("--bwlimit").arg(&self.config.bwlimit);
         }
 
+        self.add_rc_args(&mut cmd, &self.config.webdav_rc_addr);
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
 
         let mut child = cmd.spawn().map_err(|e| ProcessError::SpawnFailed {
@@ -1356,25 +1395,7 @@ impl ProcessManager {
         if !ready {
             warn!("WebDAV port {} not ready within 5s", bind_addr);
         }
-
-        let user = if has_pass {
-            self.config.webdav_user.as_str()
-        } else {
-            ""
-        };
-        let provider_title =
-            if crate::config::get_rclone_remote_info(&self.config.rclone_remote).is_some() {
-                crate::config::get_provider_name(&self.config.rclone_remote)
-            } else {
-                crate::config::provider_display_name(&self.config.cloud_provider, None, None)
-            };
-        update_kde_places(
-            user,
-            &self.config.webdav_addr,
-            &self.config.vault_webdav_addr,
-            &self.config.webdav_pass,
-            &provider_title,
-        );
+        self.update_places();
 
         Ok(pid)
     }
@@ -1394,11 +1415,19 @@ impl ProcessManager {
             "Ensuring remote vault folder '{}' exists via rclone mkdir...",
             vault_remote
         );
-        let _ = Command::new(&self.config.rclone_bin)
-            .arg("mkdir")
+        // Bounded, because the vault can also be mounted (from the cache) while the cloud is unreachable
+        let mkdir = Command::new(&self.config.rclone_bin)
+            .args(["mkdir", "--retries", "1"])
             .arg(&vault_remote)
-            .output()
-            .await;
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        if tokio::time::timeout(Duration::from_secs(20), mkdir)
+            .await
+            .is_err()
+        {
+            warn!("rclone mkdir for '{}' timed out", vault_remote);
+        }
 
         info!(
             "Spawning rclone mount subprocess for device vault '{}' to {:?}",
@@ -1417,12 +1446,7 @@ impl ProcessManager {
             unmount_path_lazy(&old_cache.join("raw_vault"));
         }
 
-        if let Err(e) = prepare_empty_mountpoint(&self.config.raw_mount_path) {
-            warn!(
-                "Failed to prepare empty raw mount point {:?}: {}",
-                self.config.raw_mount_path, e
-            );
-        }
+        prepare_empty_mountpoint(&self.config.raw_mount_path)?;
 
         let mut cmd = Command::new(&self.config.rclone_bin);
         cmd.arg("mount")
@@ -1489,13 +1513,8 @@ impl ProcessManager {
             cmd.arg("--bwlimit").arg(&self.config.bwlimit);
         }
 
-        cmd.arg("--rc")
-            .arg("--rc-addr")
-            .arg(&self.config.rc_addr)
-            .arg("--rc-user")
-            .arg(&self.config.rc_user)
-            .env("RCLONE_RC_PASS", &self.config.rc_pass)
-            .arg("--log-level")
+        self.add_rc_args(&mut cmd, &self.config.rc_addr);
+        cmd.arg("--log-level")
             .arg("NOTICE")
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -1512,8 +1531,68 @@ impl ProcessManager {
         Ok(pid)
     }
 
+    fn ready_timing(&self) -> (Duration, Duration) {
+        let network = &self.config.optimizations.network;
+        (
+            Duration::from_secs(network.rc_ready_timeout_secs),
+            Duration::from_millis(network.rc_ready_retry_ms),
+        )
+    }
+
+    /// Starts every service that is not running: cloud WebDAV, the rclone mount, mycloud-fuse on top of
+    /// it, and the vault WebDAV. Only a failing mount is an error; the vault works without WebDAV.
+    ///
+    /// Dropping the future is safe: started processes are already tracked for `terminate_all`.
+    pub async fn start_services(
+        &mut self,
+        key: &[u8; 32],
+        skip_rclone: bool,
+    ) -> Result<(), ProcessError> {
+        if !skip_rclone {
+            if self.webdav_pid().is_none() {
+                if let Err(e) = self.spawn_webdav().await {
+                    warn!("Failed to spawn rclone WebDAV: {}", e);
+                }
+            }
+            if self.rclone_pid().is_none() {
+                // A vault left over from the previous rclone would keep using its dead mount
+                self.stop_vault().await;
+                self.spawn_rclone().await?;
+                if let Err(e) = self.wait_rclone_ready().await {
+                    self.stop_rclone().await;
+                    return Err(e);
+                }
+                self.warm_vfs_cache();
+            }
+        }
+        if self.fuse_pid().is_none() {
+            self.spawn_fuse(key).await?;
+        } else if self.vault_webdav_pid().is_none() {
+            if let Err(e) = self.spawn_vault_webdav().await {
+                warn!("Failed to spawn Vault WebDAV server: {}", e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until the raw mount is in the kernel mount table and rclone answers on its RC API.
+    async fn wait_rclone_ready(&mut self) -> Result<(), ProcessError> {
+        let (timeout, retry_interval) = self.ready_timing();
+        wait_for_mount(
+            "rclone",
+            &mut self.rclone_child,
+            &self.config.raw_mount_path,
+            "fuse",
+            timeout,
+            retry_interval,
+        )
+        .await?;
+        // rclone starts the RC server before it mounts, so this does not take long
+        self.wait_rclone_rc_ready(Duration::from_secs(10)).await
+    }
+
     /// Performs HTTP readiness checks against the rclone Remote Control (RC) API
-    pub async fn wait_rclone_rc_ready(&self, timeout: Duration) -> Result<(), ProcessError> {
+    async fn wait_rclone_rc_ready(&self, timeout: Duration) -> Result<(), ProcessError> {
         let url = format!("http://{}/core/version", self.config.rc_addr);
         info!(
             "Awaiting rclone RC API readiness at {} (timeout: {:?})",
@@ -1553,41 +1632,21 @@ impl ProcessManager {
         Err(ProcessError::RcReadinessTimeout(timeout))
     }
 
-    /// Asynchronously pre-warms the rclone VFS directory caches for both mounts and WebDAV servers
-    /// so navigating folders in Dolphin is instant right from the start.
-    pub fn warm_vfs_cache(&self) {
+    /// Loads the directory tree of the raw mount into rclone's cache in the background, so that opening
+    /// folders is fast from the start.
+    fn warm_vfs_cache(&self) {
         if !self.config.optimizations.features.enable_vfs_prewarm {
             info!("VFS directory cache pre-warming disabled by optimizations config.");
             return;
         }
 
-        let refresh_url = format!("http://{}/vfs/refresh", self.config.rc_addr);
-        let vault_refresh_url = format!("http://{}/vfs/refresh", self.config.vault_rc_addr);
-        let client = self.http_client.clone();
-        let user = self.config.rc_user.clone();
-        let pass = self.config.rc_pass.clone();
-
+        let (addr, user, pass) = (
+            self.config.rc_addr.clone(),
+            self.config.rc_user.clone(),
+            self.config.rc_pass.clone(),
+        );
         tokio::spawn(async move {
-            info!("Pre-warming rclone VFS directory caches (vfs/refresh recursive=true)...");
-            let _ = client
-                .post(&refresh_url)
-                .basic_auth(&user, Some(&pass))
-                .json(&serde_json::json!({
-                    "recursive": "true"
-                }))
-                .send()
-                .await;
-
-            let _ = client
-                .post(&vault_refresh_url)
-                .basic_auth(&user, Some(&pass))
-                .json(&serde_json::json!({
-                    "recursive": "true"
-                }))
-                .send()
-                .await;
-
-            info!("Rclone VFS directory caches pre-warmed successfully!");
+            start_raw_refresh(&addr, &user, &pass).await;
         });
     }
 
@@ -1781,47 +1840,10 @@ impl ProcessManager {
         {
             if resp.status().is_success() {
                 if let Ok(core_data) = resp.json::<RcloneCoreStatsResponse>().await {
-                    let speed = core_data.speed.unwrap_or(0.0).max(0.0) as u64;
-                    stats.download_speed = speed;
+                    (stats.upload_speed, stats.download_speed) = core_data.speeds();
                 }
             }
         }
-
-        // 3. Monitored file count: cached from config, refreshed at most every 1 hour without hammering cloud mount
-        const FILE_COUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
-        let should_refresh_files = {
-            let mut last_attempt = self.last_file_count_attempt.write().await;
-            let due = match *last_attempt {
-                Some(inst) => inst.elapsed() >= FILE_COUNT_REFRESH_INTERVAL,
-                None => true,
-            };
-            if due {
-                *last_attempt = Some(tokio::time::Instant::now());
-            }
-            due
-        };
-
-        if should_refresh_files {
-            let raw_path = self.config.raw_mount_path.clone();
-            let target_path = self.config.target_mount_path.clone();
-            let cached_files = Arc::clone(&self.cached_files_count);
-
-            tokio::task::spawn_blocking(move || {
-                // Once counted, skip expensive traversal of the 150GB remote mount
-                if cached_files.load(Ordering::Relaxed) > 0 {
-                    return;
-                }
-                let count = count_files_in_dir(&raw_path);
-                let final_count = if count > 0 {
-                    count
-                } else {
-                    count_files_in_dir(&target_path)
-                };
-                cached_files.store(final_count, Ordering::Relaxed);
-            });
-        }
-
-        stats.files_synced = self.cached_files_count.load(Ordering::Relaxed);
 
         stats
     }
@@ -1836,12 +1858,7 @@ impl ProcessManager {
         // Lazily unmount any previous dangling mount before starting
         unmount_path_lazy(&self.config.target_mount_path);
 
-        if let Err(e) = prepare_empty_mountpoint(&self.config.target_mount_path) {
-            warn!(
-                "Failed to prepare empty target mount point {:?}: {}",
-                self.config.target_mount_path, e
-            );
-        }
+        prepare_empty_mountpoint(&self.config.target_mount_path)?;
 
         let mut cmd = Command::new(&self.config.fuse_bin);
         cmd.arg("--raw-path")
@@ -1871,11 +1888,10 @@ impl ProcessManager {
         self.fuse_child = Some(child);
 
         // Wait for target mount to be ready before Vault WebDAV and freeze prevention (1.4)
-        let mount_timeout =
-            Duration::from_secs(self.config.optimizations.network.rc_ready_timeout_secs);
-        let retry_interval =
-            Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
+        let (mount_timeout, retry_interval) = self.ready_timing();
         if let Err(e) = wait_for_mount(
+            "mycloud-fuse",
+            &mut self.fuse_child,
             &self.config.target_mount_path,
             "fuse",
             mount_timeout,
@@ -1891,7 +1907,13 @@ impl ProcessManager {
         }
 
         if self.config.optimizations.features.enable_freeze_prevention {
-            apply_folder_freeze_prevention_rules(&self.config.target_mount_path);
+            // Talks to the cloud, so it must not hold up the daemon
+            let vault = self.config.target_mount_path.clone();
+            tokio::task::spawn_blocking(move || {
+                remove_unreadable_folder_rules(&vault);
+                apply_folder_freeze_prevention_rules(&vault);
+                apply_folder_freeze_prevention_rules(&vault.join("home"));
+            });
         }
 
         if let Err(e) = self.spawn_vault_webdav().await {
@@ -1901,17 +1923,13 @@ impl ProcessManager {
         Ok(pid)
     }
 
-    /// Spawns rclone WebDAV server exposing decrypted MyCloud vault for Dolphin's Uzak Konum
+    /// Spawns the rclone WebDAV server that shows the decrypted vault under Remote in Dolphin
     pub async fn spawn_vault_webdav(&mut self) -> Result<u32, ProcessError> {
         cleanup_stale_port_processes(&self.config.vault_webdav_addr);
-        cleanup_stale_port_processes(&self.config.vault_rc_addr);
 
-        let has_pass = std::env::var("MYCLOUD_WEBDAV_PASS")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-
+        let has_pass = basic_auth_enabled();
         if has_pass {
-            self.refresh_htpasswd_from_kwallet();
+            self.refresh_htpasswd_from_kwallet()?;
         }
         let vault_bind_addr = ensure_localhost_addr(&self.config.vault_webdav_addr);
         let vault_cache = expand_cache_dir("rclone_webdav_vault");
@@ -1951,14 +1969,7 @@ impl ProcessManager {
             wcmd.arg("--no-checksum");
         }
 
-        wcmd.arg("--rc")
-            .arg("--rc-addr")
-            .arg(&self.config.vault_rc_addr)
-            .arg("--rc-user")
-            .arg(&self.config.rc_user)
-            .env("RCLONE_RC_PASS", &self.config.rc_pass)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+        wcmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
 
         let mut child = wcmd.spawn().map_err(|e| ProcessError::SpawnFailed {
             name: "vault-webdav",
@@ -1975,141 +1986,58 @@ impl ProcessManager {
         }
 
         self.vault_webdav_child = Some(child);
-        self.warm_vfs_cache();
 
         let ready = wait_tcp_port_ready(&vault_bind_addr, Duration::from_secs(5)).await;
         if !ready {
             warn!("Vault WebDAV port {} not ready within 5s", vault_bind_addr);
         }
-
-        let user = if has_pass {
-            self.config.webdav_user.as_str()
-        } else {
-            ""
-        };
-        let provider_title =
-            if crate::config::get_rclone_remote_info(&self.config.rclone_remote).is_some() {
-                crate::config::get_provider_name(&self.config.rclone_remote)
-            } else {
-                crate::config::provider_display_name(&self.config.cloud_provider, None, None)
-            };
-        update_kde_places(
-            user,
-            &self.config.webdav_addr,
-            &self.config.vault_webdav_addr,
-            &self.config.webdav_pass,
-            &provider_title,
-        );
+        self.update_places();
         Ok(pid)
     }
 
-    /// Automatically restarts crashed services with clean cleanup and reconnection
-    pub async fn respawn_crashed_services(
-        &mut self,
-        exited_name: &'static str,
-        key: &[u8; 32],
-        skip_rclone: bool,
-    ) -> Result<(), ProcessError> {
-        if exited_name == "rclone" && !skip_rclone {
-            self.spawn_rclone().await?;
-            let rc_timeout =
-                Duration::from_secs(self.config.optimizations.network.rc_ready_timeout_secs);
-            let retry_interval =
-                Duration::from_millis(self.config.optimizations.network.rc_ready_retry_ms);
-            self.wait_rclone_rc_ready(rc_timeout).await?;
-            wait_for_mount(
-                &self.config.raw_mount_path,
-                "fuse",
-                rc_timeout,
-                retry_interval,
-            )
-            .await?;
-            if self.config.optimizations.features.enable_freeze_prevention {
-                apply_folder_freeze_prevention_rules(&self.config.raw_mount_path);
+    /// Clears the slots of child processes that have exited
+    pub fn reap_exited(&mut self) {
+        for (name, child) in [
+            ("rclone", &mut self.rclone_child),
+            ("mycloud-fuse", &mut self.fuse_child),
+            ("rclone-webdav", &mut self.webdav_child),
+            ("vault-webdav", &mut self.vault_webdav_child),
+        ] {
+            if has_exited(child) {
+                warn!("{} exited unexpectedly", name);
+                *child = None;
             }
-            self.warm_vfs_cache();
-
-            if self.webdav_child.is_none() {
-                let _ = self.spawn_webdav().await;
-            }
-
-            if let Some(mut fuse) = self.fuse_child.take() {
-                let _ = fuse.kill().await;
-            }
-            unmount_path_lazy(&self.config.target_mount_path);
-            if let Some(mut v_webdav) = self.vault_webdav_child.take() {
-                let _ = v_webdav.kill().await;
-            }
-            self.spawn_fuse(key).await?;
-        } else if exited_name == "mycloud-fuse" {
-            self.spawn_fuse(key).await?;
-        } else if exited_name == "rclone-webdav" && !skip_rclone {
-            self.spawn_webdav().await?;
-        } else if exited_name == "vault-webdav" {
-            self.spawn_vault_webdav().await?;
         }
-        Ok(())
     }
 
-    /// Checks if any background child processes have exited prematurely
-    pub fn check_child_health(&mut self) -> Result<(), ProcessError> {
-        if let Some(ref mut rclone) = self.rclone_child {
-            match rclone.try_wait() {
-                Ok(Some(status)) => {
-                    warn!("rclone child process exited with status: {}", status);
-                    self.rclone_child = None;
-                    return Err(ProcessError::ProcessExited("rclone"));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!("Error polling rclone child: {}", e);
-                }
-            }
+    /// Returns the part of the vault itself that is not running, if any
+    pub fn missing_core_service(&self, skip_rclone: bool) -> Option<&'static str> {
+        if !skip_rclone && self.rclone_pid().is_none() {
+            Some("rclone")
+        } else if self.fuse_pid().is_none() {
+            Some("mycloud-fuse")
+        } else {
+            None
         }
+    }
 
-        if let Some(ref mut webdav) = self.webdav_child {
-            match webdav.try_wait() {
-                Ok(Some(status)) => {
-                    warn!("rclone-webdav child process exited with status: {}", status);
-                    self.webdav_child = None;
-                    return Err(ProcessError::ProcessExited("rclone-webdav"));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!("Error polling rclone-webdav child: {}", e);
-                }
-            }
+    /// Returns the WebDAV server that is not running, if any
+    pub fn missing_webdav(&self, skip_rclone: bool) -> Option<&'static str> {
+        if !skip_rclone && self.webdav_pid().is_none() {
+            Some("rclone-webdav")
+        } else if self.vault_webdav_pid().is_none() {
+            Some("vault-webdav")
+        } else {
+            None
         }
+    }
 
-        if let Some(ref mut v_webdav) = self.vault_webdav_child {
-            match v_webdav.try_wait() {
-                Ok(Some(status)) => {
-                    warn!("vault-webdav child process exited with status: {}", status);
-                    self.vault_webdav_child = None;
-                    return Err(ProcessError::ProcessExited("vault-webdav"));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!("Error polling vault-webdav child: {}", e);
-                }
-            }
-        }
-
-        if let Some(ref mut fuse) = self.fuse_child {
-            match fuse.try_wait() {
-                Ok(Some(status)) => {
-                    warn!("mycloud-fuse child process exited with status: {}", status);
-                    self.fuse_child = None;
-                    return Err(ProcessError::ProcessExited("mycloud-fuse"));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!("Error polling mycloud-fuse child: {}", e);
-                }
-            }
-        }
-
-        Ok(())
+    /// Returns true if any child process is still tracked
+    pub fn has_children(&self) -> bool {
+        self.rclone_child.is_some()
+            || self.fuse_child.is_some()
+            || self.webdav_child.is_some()
+            || self.vault_webdav_child.is_some()
     }
 
     /// Returns the active rclone PID if running
@@ -2132,107 +2060,43 @@ impl ProcessManager {
         self.vault_webdav_child.as_ref().and_then(|c| c.id())
     }
 
-    /// Sends SIGTERM to all child processes and cleans up mount points
-    pub async fn terminate_all(&mut self) -> Result<(), ProcessError> {
-        info!("Initiating graceful termination of child processes");
-        let sigterm_timeout =
-            Duration::from_secs(self.config.optimizations.process.sigterm_timeout_secs);
+    fn sigterm_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.optimizations.process.sigterm_timeout_secs)
+    }
 
-        // 0. Terminate WebDAV
-        if let Some(mut webdav) = self.webdav_child.take() {
-            if let Some(pid) = webdav.id() {
-                info!("Sending SIGTERM to rclone-webdav (PID {})", pid);
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
-            tokio::select! {
-                _ = webdav.wait() => {
-                    info!("rclone-webdav exited cleanly");
-                }
-                _ = sleep(sigterm_timeout) => {
-                    warn!("rclone-webdav did not exit within timeout, sending SIGKILL");
-                    let _ = webdav.kill().await;
-                }
-            }
-        }
-
-        // 0.1 Terminate Vault WebDAV
-        if let Some(mut v_webdav) = self.vault_webdav_child.take() {
-            if let Some(pid) = v_webdav.id() {
-                info!("Sending SIGTERM to vault-webdav (PID {})", pid);
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
-            tokio::select! {
-                _ = v_webdav.wait() => {
-                    info!("vault-webdav exited cleanly");
-                }
-                _ = sleep(sigterm_timeout) => {
-                    warn!("vault-webdav did not exit within timeout, sending SIGKILL");
-                    let _ = v_webdav.kill().await;
-                }
-            }
-        }
-
-        // 1. Terminate FUSE first so userspace unmounts cleanly
-        if let Some(mut fuse) = self.fuse_child.take() {
-            if let Some(pid) = fuse.id() {
-                info!("Sending SIGTERM to mycloud-fuse (PID {})", pid);
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
-            tokio::select! {
-                _ = fuse.wait() => {
-                    info!("mycloud-fuse exited cleanly");
-                }
-                _ = sleep(sigterm_timeout) => {
-                    warn!("mycloud-fuse did not exit within timeout, sending SIGKILL");
-                    let _ = fuse.kill().await;
-                }
-            }
-        }
-
-        // 2. Unmount target via fusermount3 / fusermount with -z (lazy unmount)
+    /// Stops the decrypted vault: its WebDAV server, then mycloud-fuse
+    async fn stop_vault(&mut self) {
+        let timeout = self.sigterm_timeout();
+        terminate_child("vault-webdav", &mut self.vault_webdav_child, timeout).await;
+        terminate_child("mycloud-fuse", &mut self.fuse_child, timeout).await;
         unmount_path_lazy(&self.config.target_mount_path);
+    }
 
-        // 3. Terminate rclone
-        if let Some(mut rclone) = self.rclone_child.take() {
-            if let Some(pid) = rclone.id() {
-                info!("Sending SIGTERM to rclone (PID {})", pid);
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGTERM);
-                }
-            }
-            let rclone_timeout = sigterm_timeout.max(Duration::from_secs(10));
-            tokio::select! {
-                _ = rclone.wait() => {
-                    info!("rclone exited cleanly");
-                }
-                _ = sleep(rclone_timeout) => {
-                    warn!("rclone did not exit within timeout, sending SIGKILL");
-                    let _ = rclone.kill().await;
-                }
-            }
-        }
-
-        // 4. Unmount raw mount via fusermount3 / fusermount with -z (lazy unmount)
+    /// Stops the raw cloud mount, giving rclone time to finish writing
+    async fn stop_rclone(&mut self) {
+        let timeout = self.sigterm_timeout().max(Duration::from_secs(10));
+        terminate_child("rclone", &mut self.rclone_child, timeout).await;
         unmount_path_lazy(&self.config.raw_mount_path);
+    }
 
-        // 5. Clean up WebDAV bookmarks from KDE Places so no stale links remain when stopped
+    /// Sends SIGTERM to all child processes and cleans up mount points
+    pub async fn terminate_all(&mut self) {
+        info!("Initiating graceful termination of child processes");
+        let timeout = self.sigterm_timeout();
+        terminate_child("rclone-webdav", &mut self.webdav_child, timeout).await;
+        // The vault first: it writes to the raw mount
+        self.stop_vault().await;
+        self.stop_rclone().await;
+
+        // Leave no dead links in the Places panel and no password file behind
         remove_kde_places(
             &self.config.webdav_user,
             &self.config.webdav_addr,
             &self.config.vault_webdav_addr,
         );
-
-        // 6. Clean up temporary htpasswd file
         let _ = std::fs::remove_file(&self.config.htpasswd_path);
 
         info!("All child processes and mounts successfully terminated");
-        Ok(())
     }
 }
 
@@ -2365,9 +2229,10 @@ mod tests {
 
     #[test]
     fn test_prepare_empty_mountpoint() {
-        let temp_dir =
+        let base =
             std::env::temp_dir().join(format!("mycloud_test_mountpoint_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::remove_dir_all(&base);
+        let temp_dir = base.join("vault");
         std::fs::create_dir_all(&temp_dir).expect("create temp dir failed");
 
         // Create stale files inside the directory (simulating unmounted leftovers)
@@ -2375,6 +2240,8 @@ mod tests {
         std::fs::write(&stale_file, b"").expect("write stale file failed");
         let stale_dir = temp_dir.join("old_subfolder");
         std::fs::create_dir_all(&stale_dir).expect("write stale dir failed");
+        std::fs::write(stale_dir.join("letter.odt"), "only copy").unwrap();
+        std::fs::write(temp_dir.join("note.txt"), "also only copy").unwrap();
 
         assert!(stale_file.exists());
         assert!(stale_dir.exists());
@@ -2390,7 +2257,75 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 0);
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        // User data moved next to the mountpoint with its content intact
+        let run = std::fs::read_dir(base.join("unmounted_recovery"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let read = |rel: &str| std::fs::read_to_string(run.join(rel)).unwrap();
+        assert_eq!(read("old_subfolder/letter.odt"), "only copy");
+        assert_eq!(read("note.txt"), "also only copy");
+        assert!(!run.join(".nomedia").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_transfer_speeds_are_split_by_direction() {
+        // Fields as returned by rclone v1.76: only an upload has a destination remote
+        let stats: RcloneCoreStatsResponse = serde_json::from_str(
+            r#"{"speed": 9e9, "transferring": [
+                {"name": "a", "speed": 1000.5, "srcFs": ":local:/c", "dstFs": "g:Aksync/V"},
+                {"name": "b", "speed": 200.0, "srcFs": "g:Aksync/V"},
+                {"name": "c", "speed": 50.0, "srcFs": "g:Aksync/V"},
+                {"name": "d", "srcFs": "g:Aksync/V"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(stats.speeds(), (1000, 250));
+
+        let idle: RcloneCoreStatsResponse =
+            serde_json::from_str(r#"{"speed": 3667881.3}"#).unwrap();
+        assert_eq!(idle.speeds(), (0, 0));
+    }
+
+    #[test]
+    fn test_places_cleanup_keeps_the_users_own_bookmarks() {
+        let mut xbel = r#"<xbel>
+ <bookmark href="gdrive:/me@example.com/">
+  <title>Google Drive</title>
+ </bookmark>
+ <bookmark href="file:///home/u/MyCloud">
+  <title>MyCloud</title>
+ </bookmark>
+ <bookmark href="file:///home/u/.local/share/mycloud/vault/home/Documents">
+  <title>My documents in the vault</title>
+ </bookmark>
+ <bookmark href="file:///home/u/.local/share/mycloud/vault">
+  <title>Old vault entry</title>
+ </bookmark>
+</xbel>
+"#
+        .to_string();
+        xbel.insert_str(
+            xbel.find("</xbel>").unwrap(),
+            &format_kde_cloud_bookmark("webdav://127.0.0.1:8765/aksync_token/", "Google Drive"),
+        );
+        let patterns = own_place_patterns("/home/u", "", "127.0.0.1:8765", "127.0.0.1:8766");
+        remove_bookmarks_matching(&mut xbel, &patterns);
+        assert_eq!(xbel.matches("</bookmark>").count(), 3);
+        for kept in ["gdrive:/me", "/home/u/MyCloud\"", "vault/home/Documents"] {
+            assert!(xbel.contains(kept), "{kept}");
+        }
+
+        assert!(is_mycloud_gtk_bookmark(
+            "file:///home/u/.local/share/mycloud/vault MyCloud"
+        ));
+        assert!(!is_mycloud_gtk_bookmark(
+            "file:///home/u/.local/share/mycloud/vault/home/Documents Docs"
+        ));
     }
 
     #[test]
@@ -2401,43 +2336,52 @@ mod tests {
 
     #[test]
     fn test_write_htpasswd_file() {
-        let existing_kw =
-            read_kwallet_webdav_password("mycloud", "127.0.0.1:8765", "127.0.0.1:8766");
-        let path = write_htpasswd_file("testuser", "testpass").expect("write htpasswd failed");
-        assert!(path.exists());
+        let path = std::env::temp_dir()
+            .join(format!("mycloud_test_htpasswd_{}", std::process::id()))
+            .join("webdav.htpasswd");
+        write_htpasswd_file(&path, "testuser", "testpass").expect("write htpasswd failed");
         let content = std::fs::read_to_string(&path).expect("read htpasswd failed");
         assert!(content.starts_with("testuser:{SHA}"));
-        if let Some(kw) = existing_kw {
-            let _ = write_htpasswd_file("mycloud", &kw);
-        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn test_output_within_enforces_the_timeout() {
+        let run = |script: &str| {
+            output_within(
+                std::process::Command::new("sh").args(["-c", script]),
+                Duration::from_millis(500),
+            )
+        };
+        assert_eq!(run("printf ok").as_deref(), Some(&b"ok"[..]));
+        assert_eq!(run("exit 3"), None);
+        let start = std::time::Instant::now();
+        assert_eq!(run("exec sleep 30"), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_mount_stops_when_the_process_exits() {
+        let mut child = Some(Command::new("false").spawn().unwrap());
+        let start = std::time::Instant::now();
+        let res = wait_for_mount(
+            "rclone",
+            &mut child,
+            Path::new("/nonexistent/mountpoint"),
+            "fuse",
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(matches!(res, Err(ProcessError::ProcessExited("rclone"))));
+        assert!(child.is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
     async fn test_restart_backoff_calculation() {
-        let opt = crate::config::OptimizationConfig::load_embedded();
-        let cfg = ProcessConfig {
-            vault_name: "Vault".to_string(),
-            rclone_bin: "true".to_string(),
-            rclone_remote: "drive:".to_string(),
-            cloud_provider: "drive".to_string(),
-            rclone_root_prefix: None,
-            rc_addr: "127.0.0.1:5572".to_string(),
-            vault_rc_addr: "127.0.0.1:5574".to_string(),
-            rc_user: "u".to_string(),
-            rc_pass: "p".to_string(),
-            raw_mount_path: PathBuf::from("/tmp/raw"),
-            target_mount_path: PathBuf::from("/tmp/target"),
-            fuse_bin: PathBuf::from("mycloud-fuse"),
-            webdav_addr: "127.0.0.1:8765".to_string(),
-            vault_webdav_addr: "127.0.0.1:8766".to_string(),
-            webdav_user: "u".to_string(),
-            webdav_pass: "p".to_string(),
-            htpasswd_path: PathBuf::from("/tmp/htpasswd"),
-            bwlimit: "off".to_string(),
-            optimizations: opt,
-        };
-        let mut pm = ProcessManager::new(cfg);
-        assert!(pm.can_attempt_restart());
+        let mut backoff = RestartBackoff::default();
+        assert!(backoff.can_attempt());
 
         let expected_delays = [
             Duration::from_secs(2),
@@ -2450,9 +2394,9 @@ mod tests {
         ];
 
         for expected in expected_delays {
-            let delay = pm.record_restart_attempt();
+            let delay = backoff.record_attempt();
             assert_eq!(delay, expected);
-            assert!(!pm.can_attempt_restart());
+            assert!(!backoff.can_attempt());
         }
     }
 

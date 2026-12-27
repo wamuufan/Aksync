@@ -160,7 +160,6 @@ pub struct TransferStatsPayload {
     pub download_speed: u64,
     pub storage_used: u64,
     pub storage_total: u64,
-    pub files_synced: u64,
 }
 
 /// Custom Google Drive API credentials for rclone
@@ -357,12 +356,57 @@ pub fn munlock_key_slice(key: &[u8; 32]) {
 #[cfg(not(unix))]
 pub fn munlock_key_slice(_key: &[u8; 32]) {}
 
-async fn save_config_snapshot(cfg: DaemonConfig, path: PathBuf) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || cfg.save_to(&path))
-        .await
-        .map_err(|e| format!("Config save task failed: {e}"))?
-        .map_err(|e| format!("Failed to save config: {e}"))
+impl DaemonSharedState {
+    /// Replaces the vault key in memory, keeping the current one out of swap and wiping the old one.
+    pub async fn set_master_key(&self, key: Option<zeroize::Zeroizing<[u8; 32]>>) {
+        let mut guard = self.master_key.write().await;
+        if let Some(ref old) = *guard {
+            munlock_key_slice(old);
+        }
+        *guard = key;
+        if let Some(ref new) = *guard {
+            mlock_key_slice(new);
+        }
+    }
+
+    /// Changes the configuration and saves it. If `change` or saving fails, nothing changes in memory
+    /// either. The lock is held throughout, so that concurrent commands cannot overwrite each other.
+    async fn update_config<T>(
+        &self,
+        change: impl FnOnce(&mut DaemonConfig) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut cfg = self.daemon_config.write().await;
+        let mut next = cfg.clone();
+        let value = change(&mut next)?;
+        let (to_save, path) = (next.clone(), self.config_path.clone());
+        tokio::task::spawn_blocking(move || to_save.save_to(&path))
+            .await
+            .map_err(|e| format!("Config save task failed: {e}"))?
+            .map_err(|e| format!("Failed to save config: {e}"))?;
+        *cfg = next;
+        Ok(value)
+    }
 }
+
+/// Runs a non-interactive rclone command and gives up after `timeout_secs`.
+async fn run_rclone(
+    rclone_bin: &str,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    let output = Command::new(rclone_bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), output)
+        .await
+        .map_err(|_| format!("Cloud storage did not answer within {timeout_secs} seconds"))?
+        .map_err(|e| format!("Failed to execute rclone binary: {e}"))
+}
+
+/// rclone's exit code for "directory not found"
+const RCLONE_EXIT_DIR_NOT_FOUND: i32 = 3;
 
 async fn is_vault_unlocked(state: &Arc<DaemonSharedState>) -> bool {
     let current = state.sync_state.borrow().clone();
@@ -370,7 +414,9 @@ async fn is_vault_unlocked(state: &Arc<DaemonSharedState>) -> bool {
         && !matches!(current, SyncState::Locked | SyncState::SetupRequired)
 }
 
-async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
+/// Starts a sync cycle with the current settings in the background. It ends at once if another one is
+/// running or the vault is locked or paused.
+pub async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
     let (selected, custom_folders, sync_hidden, safety_policy) = {
         let cfg = state.daemon_config.read().await;
         (
@@ -389,6 +435,7 @@ async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
     }
     let rclone_bin = state.rclone_bin.clone();
     let target_mount_path = state.target_mount_path.clone();
+    let raw_mount_path = state.raw_mount_path.read().await.clone();
     let sync_state = state.sync_state.clone();
     let rc_addr = state.rc_addr.clone();
     let rc_user = state.rc_user.clone();
@@ -398,6 +445,7 @@ async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
             &sync_state,
             &rclone_bin,
             &target_mount_path,
+            &raw_mount_path,
             &selected,
             &custom_folders,
             sync_hidden,
@@ -410,13 +458,117 @@ async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
     });
 }
 
-fn generate_random_webdav_password() -> String {
+/// Generates a random 32-character alphanumeric secret
+pub fn generate_random_token() -> String {
     use rand::Rng;
-    rand::thread_rng()
+    rand::rngs::OsRng
         .sample_iter(&rand::distributions::Alphanumeric)
         .take(32)
         .map(char::from)
         .collect()
+}
+
+const VAULT_METADATA_FILENAME: &str = ".aksync_vault.json";
+
+/// Access to the vault folders on an rclone remote
+struct CloudStorage {
+    rclone_bin: String,
+    remote: String,
+    root_prefix: Option<String>,
+}
+
+impl CloudStorage {
+    fn spec(&self, subpath: &str) -> String {
+        crate::process::format_remote_spec(&self.remote, self.root_prefix.as_deref(), Some(subpath))
+    }
+
+    fn metadata_spec(&self, vault_name: &str) -> String {
+        let vault_path = crate::process::get_remote_vault_path(vault_name);
+        self.spec(&format!("{vault_path}/{VAULT_METADATA_FILENAME}"))
+    }
+
+    /// Lists the entries of a folder. A folder that does not exist is empty; any other failure is an error.
+    async fn list(&self, subpath: &str, dirs_only: bool) -> Result<Vec<String>, String> {
+        let spec = self.spec(subpath);
+        let mut args = vec!["lsf", "--max-depth", "1", &spec];
+        if dirs_only {
+            args.push("--dirs-only");
+        }
+        let out = run_rclone(&self.rclone_bin, &args, 60).await?;
+        if out.status.code() == Some(RCLONE_EXIT_DIR_NOT_FOUND) {
+            return Ok(Vec::new());
+        }
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().trim_end_matches('/').to_string())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+
+    async fn fetch_metadata(&self, vault_name: &str) -> Result<CloudVaultMetadata, String> {
+        let spec = self.metadata_spec(vault_name);
+        let out = run_rclone(&self.rclone_bin, &["cat", &spec], 60).await?;
+        if !out.status.success() {
+            return Err(format!(
+                "Cloud vault metadata not found or inaccessible: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("Invalid cloud vault metadata format: {e}"))
+    }
+
+    /// Looks for a vault. `None` is only returned if the folder is certainly free: writing new metadata over
+    /// an existing vault would destroy the only cloud copy of its key.
+    async fn find_vault(&self, vault_name: &str) -> Result<Option<CloudVaultMetadata>, String> {
+        let entries = self
+            .list(&crate::process::get_remote_vault_path(vault_name), false)
+            .await
+            .map_err(|e| format!("Could not check cloud storage for an existing vault: {e}"))?;
+        if entries.iter().any(|e| e == VAULT_METADATA_FILENAME) {
+            return self.fetch_metadata(vault_name).await.map(Some);
+        }
+        if entries.iter().any(|e| e != ".nomedia" && e != ".directory") {
+            return Err(format!(
+                "The cloud folder 'Aksync/{vault_name}' already contains files that belong to no known vault. Please choose a different name."
+            ));
+        }
+        Ok(None)
+    }
+
+    async fn upload_metadata(&self, meta: &CloudVaultMetadata) -> Result<(), String> {
+        let spec = self.metadata_spec(&meta.vault_name);
+        let tmp_path = crate::process::expand_cache_dir("meta_tmp")
+            .join(format!("vault_{}.json", generate_random_token()));
+        let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+        crate::process::write_file_atomic_0600(&tmp_path, &json).map_err(|e| e.to_string())?;
+
+        info!("Uploading cloud vault metadata to '{}'", spec);
+        let result = run_rclone(
+            &self.rclone_bin,
+            &["copyto", &tmp_path.to_string_lossy(), &spec],
+            90,
+        )
+        .await;
+        let _ = std::fs::remove_file(&tmp_path);
+        let out = result?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    /// Takes back the metadata of a vault whose creation failed, so that its name can be used again.
+    async fn discard_metadata(&self, vault_name: &str) {
+        let spec = self.metadata_spec(vault_name);
+        if let Err(e) = run_rclone(&self.rclone_bin, &["deletefile", &spec], 30).await {
+            warn!("Could not remove unused vault metadata '{}': {}", spec, e);
+        }
+    }
 }
 
 /// Unix Domain Socket (UDS) Server for IPC communication
@@ -456,14 +608,21 @@ impl IpcServer {
 
         loop {
             tokio::select! {
-                Ok((stream, _)) = listener.accept() => {
-                    let state = Arc::clone(&self.shared_state);
-                    tokio::spawn(async move {
-                        if let Err(e) = Self::handle_connection(stream, state).await {
-                            warn!("IPC client connection error: {}", e);
-                        }
-                    });
-                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        let state = Arc::clone(&self.shared_state);
+                        tokio::spawn(async move {
+                            if let Err(e) = Self::handle_connection(stream, state).await {
+                                warn!("IPC client connection error: {}", e);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        // For example out of file descriptors: keep serving once that is over
+                        warn!("Failed to accept an IPC connection: {}", e);
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                },
                 _ = shutdown_rx.recv() => {
                     info!("UDS IPC Server received shutdown signal");
                     break;
@@ -573,30 +732,34 @@ impl IpcServer {
                         .into_iter()
                         .filter(|f| crate::home_sync::is_valid_sync_folder_rel_path(f))
                         .collect();
-                    let cfg_snapshot = {
-                        let mut cfg = state.daemon_config.write().await;
-                        cfg.selected_sync_folders = sanitized_folders.clone();
-                        cfg.clone()
-                    };
-                    if let Err(e) =
-                        save_config_snapshot(cfg_snapshot, state.config_path.clone()).await
-                    {
-                        warn!("Failed to persist selected sync folders: {}", e);
+                    let saved = state
+                        .update_config(|cfg| {
+                            for folder in &sanitized_folders {
+                                if !cfg.selected_sync_folders.contains(folder) {
+                                    crate::home_sync::check_home_folder_overlap(
+                                        folder,
+                                        &sanitized_folders,
+                                        &cfg.custom_sync_folders,
+                                    )?;
+                                }
+                            }
+                            cfg.selected_sync_folders = sanitized_folders.clone();
+                            Ok(())
+                        })
+                        .await;
+                    match saved {
+                        Ok(()) => {
+                            info!("Updated home sync folders: {:?}", sanitized_folders);
+                            if is_vault_unlocked(&state).await {
+                                spawn_sync_from_state(&state).await;
+                            }
+                            IpcResponse::Ok(format!(
+                                "Configured {} sync folders",
+                                sanitized_folders.len()
+                            ))
+                        }
+                        Err(e) => IpcResponse::Err(e),
                     }
-
-                    info!(
-                        "Updated selected home sync folders: {:?}",
-                        sanitized_folders
-                    );
-
-                    if is_vault_unlocked(&state).await {
-                        spawn_sync_from_state(&state).await;
-                    }
-
-                    IpcResponse::Ok(format!(
-                        "Configured {} sync folders",
-                        sanitized_folders.len()
-                    ))
                 }
                 Ok(IpcCommand::GetCustomSyncFolders) => {
                     let custom = {
@@ -629,38 +792,31 @@ impl IpcServer {
 
                     match validation_res {
                         Ok(Ok(validated)) => {
-                            let add_res = {
-                                let mut cfg = state.daemon_config.write().await;
-                                if cfg.custom_sync_folders.iter().any(|c| {
-                                    c.alias.eq_ignore_ascii_case(&validated.alias)
-                                        || c.local_path == validated.local_path
-                                }) {
-                                    Err("A custom folder with this path or alias already exists"
-                                        .to_string())
-                                } else {
-                                    cfg.custom_sync_folders.push(validated);
-                                    Ok((cfg.clone(), cfg.custom_sync_folders.clone()))
-                                }
-                            };
-                            match add_res {
-                                Ok((cfg_snapshot, updated_list)) => {
-                                    if let Err(e) = save_config_snapshot(
-                                        cfg_snapshot,
-                                        state.config_path.clone(),
-                                    )
-                                    .await
-                                    {
-                                        IpcResponse::Err(e)
-                                    } else {
-                                        info!(
-                                            "Added custom sync folder (total: {})",
-                                            updated_list.len()
+                            let add_res = state
+                                .update_config(|cfg| {
+                                    if cfg.custom_sync_folders.iter().any(|c| {
+                                        c.alias.eq_ignore_ascii_case(&validated.alias)
+                                            || c.local_path == validated.local_path
+                                    }) {
+                                        return Err(
+                                            "A custom folder with this path or alias already exists"
+                                                .to_string(),
                                         );
-                                        if is_vault_unlocked(&state).await {
-                                            spawn_sync_from_state(&state).await;
-                                        }
-                                        IpcResponse::CustomSyncFolders(updated_list)
                                     }
+                                    cfg.custom_sync_folders.push(validated);
+                                    Ok(cfg.custom_sync_folders.clone())
+                                })
+                                .await;
+                            match add_res {
+                                Ok(updated_list) => {
+                                    info!(
+                                        "Added custom sync folder (total: {})",
+                                        updated_list.len()
+                                    );
+                                    if is_vault_unlocked(&state).await {
+                                        spawn_sync_from_state(&state).await;
+                                    }
+                                    IpcResponse::CustomSyncFolders(updated_list)
                                 }
                                 Err(e) => IpcResponse::Err(e),
                             }
@@ -670,67 +826,47 @@ impl IpcServer {
                     }
                 }
                 Ok(IpcCommand::ToggleCustomSyncFolder { alias, enabled }) => {
-                    let toggle_res = {
-                        let mut cfg = state.daemon_config.write().await;
-                        if let Some(entry) = cfg
-                            .custom_sync_folders
-                            .iter_mut()
-                            .find(|c| c.alias == alias)
-                        {
-                            entry.enabled = enabled;
-                            Ok((cfg.clone(), cfg.custom_sync_folders.clone()))
-                        } else {
-                            Err(format!("Custom sync folder '{}' not found", alias))
-                        }
-                    };
+                    let toggle_res = state
+                        .update_config(|cfg| {
+                            cfg.custom_sync_folders
+                                .iter_mut()
+                                .find(|c| c.alias == alias)
+                                .ok_or_else(|| format!("Custom sync folder '{alias}' not found"))?
+                                .enabled = enabled;
+                            Ok(cfg.custom_sync_folders.clone())
+                        })
+                        .await;
                     match toggle_res {
-                        Ok((cfg_snapshot, updated_list)) => {
-                            if let Err(e) =
-                                save_config_snapshot(cfg_snapshot, state.config_path.clone()).await
-                            {
-                                IpcResponse::Err(e)
-                            } else {
-                                info!("Toggled custom sync folder '{}' to {}", alias, enabled);
-                                if enabled && is_vault_unlocked(&state).await {
-                                    spawn_sync_from_state(&state).await;
-                                }
-                                IpcResponse::CustomSyncFolders(updated_list)
+                        Ok(updated_list) => {
+                            info!("Toggled custom sync folder '{}' to {}", alias, enabled);
+                            if enabled && is_vault_unlocked(&state).await {
+                                spawn_sync_from_state(&state).await;
                             }
+                            IpcResponse::CustomSyncFolders(updated_list)
                         }
                         Err(e) => IpcResponse::Err(e),
                     }
                 }
                 Ok(IpcCommand::RemoveCustomSyncFolder { alias }) => {
-                    let remove_res = {
-                        let mut cfg = state.daemon_config.write().await;
-                        let before_len = cfg.custom_sync_folders.len();
-                        cfg.custom_sync_folders.retain(|c| c.alias != alias);
-                        if cfg.custom_sync_folders.len() == before_len {
-                            Err(format!("Custom sync folder '{}' not found", alias))
-                        } else {
-                            Ok((cfg.clone(), cfg.custom_sync_folders.clone()))
-                        }
-                    };
-                    match remove_res {
-                        Ok((cfg_snapshot, updated_list)) => {
-                            if let Err(e) =
-                                save_config_snapshot(cfg_snapshot, state.config_path.clone()).await
-                            {
-                                IpcResponse::Err(e)
-                            } else {
-                                let target_mount = state.target_mount_path.clone();
-                                let alias_owned = alias.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let manifest_path = crate::home_sync::get_custom_manifest_path(
-                                        &target_mount,
-                                        &alias_owned,
-                                    );
-                                    let _ = std::fs::remove_file(manifest_path);
-                                })
-                                .await;
-                                info!("Removed custom sync folder '{}'", alias);
-                                IpcResponse::CustomSyncFolders(updated_list)
+                    let remove_res = state
+                        .update_config(|cfg| {
+                            let before_len = cfg.custom_sync_folders.len();
+                            cfg.custom_sync_folders.retain(|c| c.alias != alias);
+                            if cfg.custom_sync_folders.len() == before_len {
+                                return Err(format!("Custom sync folder '{alias}' not found"));
                             }
+                            Ok(cfg.custom_sync_folders.clone())
+                        })
+                        .await;
+                    match remove_res {
+                        Ok(updated_list) => {
+                            let _ =
+                                std::fs::remove_file(crate::home_sync::get_custom_manifest_path(
+                                    &state.target_mount_path,
+                                    &alias,
+                                ));
+                            info!("Removed custom sync folder '{}'", alias);
+                            IpcResponse::CustomSyncFolders(updated_list)
                         }
                         Err(e) => IpcResponse::Err(e),
                     }
@@ -743,46 +879,43 @@ impl IpcServer {
                     IpcResponse::SyncHiddenFiles(sync_hidden)
                 }
                 Ok(IpcCommand::SetSyncHiddenFiles(enabled)) => {
-                    let cfg_snapshot = {
-                        let mut cfg = state.daemon_config.write().await;
-                        cfg.sync_hidden_files = enabled;
-                        cfg.clone()
-                    };
-                    if let Err(e) =
-                        save_config_snapshot(cfg_snapshot, state.config_path.clone()).await
-                    {
-                        warn!("Failed to persist sync_hidden_files: {}", e);
+                    let saved = state
+                        .update_config(|cfg| {
+                            cfg.sync_hidden_files = enabled;
+                            Ok(())
+                        })
+                        .await;
+                    match saved {
+                        Ok(()) => {
+                            info!("Updated sync_hidden_files setting to: {}", enabled);
+                            if is_vault_unlocked(&state).await {
+                                spawn_sync_from_state(&state).await;
+                            }
+                            IpcResponse::Ok(format!("Sync hidden files set to {enabled}"))
+                        }
+                        Err(e) => IpcResponse::Err(e),
                     }
-
-                    info!("Updated sync_hidden_files setting to: {}", enabled);
-
-                    if is_vault_unlocked(&state).await {
-                        spawn_sync_from_state(&state).await;
-                    }
-
-                    IpcResponse::Ok(format!("Sync hidden files set to {enabled}"))
                 }
                 Ok(IpcCommand::GetDriveApiCredentials) => {
-                    let (cfg_client_id, cfg_client_secret, remote_name) = {
+                    let (mut client_id, mut client_secret, remote_name) = {
                         let cfg = state.daemon_config.read().await;
+                        // The stored credentials belong to Google Drive, not to the other OAuth providers
+                        let is_drive = cfg.cloud_provider.eq_ignore_ascii_case("drive");
+                        let stored = |value: &Option<String>| {
+                            value.clone().filter(|_| is_drive).unwrap_or_default()
+                        };
                         (
-                            cfg.custom_client_id.clone(),
-                            cfg.custom_client_secret.clone(),
+                            stored(&cfg.custom_client_id),
+                            stored(&cfg.custom_client_secret),
                             cfg.rclone_remote.clone(),
                         )
                     };
 
-                    let mut client_id = cfg_client_id.unwrap_or_default();
-                    let mut client_secret = cfg_client_secret.unwrap_or_default();
-
                     // If not found in DaemonConfig, attempt to read from rclone config show
                     if client_id.is_empty() && client_secret.is_empty() {
-                        if let Ok(output) = Command::new(&state.rclone_bin)
-                            .arg("config")
-                            .arg("show")
-                            .arg(&remote_name)
-                            .output()
-                            .await
+                        if let Ok(output) =
+                            run_rclone(&state.rclone_bin, &["config", "show", &remote_name], 10)
+                                .await
                         {
                             if output.status.success() {
                                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -830,25 +963,21 @@ impl IpcServer {
                             "Max delete threshold must be between 0 and 1000000".to_string(),
                         )
                     } else {
-                        let cfg_snapshot = {
-                            let mut cfg = state.daemon_config.write().await;
-                            cfg.trash_retention_days = payload.trash_retention_days;
-                            cfg.trash_max_size_mb = payload.trash_max_size_mb;
-                            cfg.max_delete_threshold = payload.max_delete_threshold;
-                            cfg.clone()
-                        };
-                        if let Err(e) =
-                            save_config_snapshot(cfg_snapshot, state.config_path.clone()).await
-                        {
+                        let saved = state
+                            .update_config(|cfg| {
+                                cfg.trash_retention_days = payload.trash_retention_days;
+                                cfg.trash_max_size_mb = payload.trash_max_size_mb;
+                                cfg.max_delete_threshold = payload.max_delete_threshold;
+                                Ok(())
+                            })
+                            .await;
+                        if let Err(e) = saved {
                             IpcResponse::Err(e)
                         } else {
                             crate::home_sync::reset_trash_prune_throttle();
 
                             let current = state.sync_state.borrow().clone();
-                            let is_unlocked = state.fuse_pid.read().await.is_some()
-                                && !matches!(current, SyncState::Locked | SyncState::SetupRequired);
-
-                            if is_unlocked {
+                            if is_vault_unlocked(&state).await {
                                 if matches!(&current, SyncState::Error(msg) if msg.starts_with("Mass deletion blocked"))
                                 {
                                     let _ = state.sync_state.send(SyncState::Idle);
@@ -860,11 +989,6 @@ impl IpcServer {
                                     let require_fuse = state.rclone_bin != "true";
                                     let retention_days = payload.trash_retention_days;
                                     let max_size_mb = payload.trash_max_size_mb;
-                                    let rc_addr = state.rc_addr.clone();
-                                    let vault_rc_addr =
-                                        state.optimizations.process.vault_rc_bind_addr.clone();
-                                    let rc_user = state.rc_user.clone();
-                                    let rc_pass = state.rc_pass.clone();
 
                                     tokio::spawn(async move {
                                         let prune_res = tokio::task::spawn_blocking(move || {
@@ -890,13 +1014,6 @@ impl IpcServer {
                                                         "Immediate trash policy enforcement purged {} file(s)",
                                                         purged
                                                     );
-                                                    crate::home_sync::refresh_vfs_caches(
-                                                        &rc_addr,
-                                                        &vault_rc_addr,
-                                                        &rc_user,
-                                                        &rc_pass,
-                                                    )
-                                                    .await;
                                                 }
                                             }
                                             Ok(Err(e)) => {
@@ -944,16 +1061,15 @@ impl IpcServer {
                             "Bandwidth limit must be between 0 and 10485760 KB/s".to_string(),
                         )
                     } else {
-                        let cfg_snapshot = {
-                            let mut cfg = state.daemon_config.write().await;
-                            cfg.upload_limit_kbps = upload_limit_kbps;
-                            cfg.download_limit_kbps = download_limit_kbps;
-                            cfg.pause_on_metered = pause_on_metered;
-                            cfg.clone()
-                        };
-                        if let Err(e) =
-                            save_config_snapshot(cfg_snapshot, state.config_path.clone()).await
-                        {
+                        let saved = state
+                            .update_config(|cfg| {
+                                cfg.upload_limit_kbps = upload_limit_kbps;
+                                cfg.download_limit_kbps = download_limit_kbps;
+                                cfg.pause_on_metered = pause_on_metered;
+                                Ok(())
+                            })
+                            .await;
+                        if let Err(e) = saved {
                             IpcResponse::Err(e)
                         } else {
                             let rate = crate::process::format_rclone_bwlimit(
@@ -966,14 +1082,14 @@ impl IpcServer {
                             );
                             if state.rclone_bin != "true" {
                                 let rc_addr = state.rc_addr.clone();
-                                let vault_rc_addr =
-                                    state.optimizations.process.vault_rc_bind_addr.clone();
+                                let webdav_rc_addr =
+                                    state.optimizations.process.webdav_rc_bind_addr.clone();
                                 let rc_user = state.rc_user.clone();
                                 let rc_pass = state.rc_pass.clone();
                                 tokio::spawn(async move {
                                     crate::process::apply_rclone_bwlimit(
                                         &rc_addr,
-                                        &vault_rc_addr,
+                                        &webdav_rc_addr,
                                         &rc_user,
                                         &rc_pass,
                                         &rate,
@@ -986,11 +1102,7 @@ impl IpcServer {
                     }
                 }
                 Ok(IpcCommand::GetTrashStats) => {
-                    let current = state.sync_state.borrow().clone();
-                    let is_unlocked = state.fuse_pid.read().await.is_some()
-                        && !matches!(current, SyncState::Locked | SyncState::SetupRequired);
-
-                    if !is_unlocked {
+                    if !is_vault_unlocked(&state).await {
                         IpcResponse::TrashStats(TrashStatsPayload::default())
                     } else {
                         let target_mount = state.target_mount_path.clone();
@@ -1009,11 +1121,7 @@ impl IpcServer {
                     }
                 }
                 Ok(IpcCommand::EmptyTrash) => {
-                    let current = state.sync_state.borrow().clone();
-                    let is_unlocked = state.fuse_pid.read().await.is_some()
-                        && !matches!(current, SyncState::Locked | SyncState::SetupRequired);
-
-                    if !is_unlocked {
+                    if !is_vault_unlocked(&state).await {
                         IpcResponse::Err(
                             "Cannot empty trash while vault is locked or unmounted".to_string(),
                         )
@@ -1030,19 +1138,14 @@ impl IpcServer {
                                     "Emptied vault trash: {} file(s), {} bytes removed",
                                     purged.file_count, purged.total_bytes
                                 );
-                                if state.rclone_bin != "true" {
-                                    crate::home_sync::refresh_vfs_caches(
-                                        &state.rc_addr,
-                                        &state.optimizations.process.vault_rc_bind_addr,
-                                        &state.rc_user,
-                                        &state.rc_pass,
-                                    )
-                                    .await;
+                                if purged.failed_count > 0 {
+                                    IpcResponse::Err(format!(
+                                        "{} file(s) could not be removed from the trash",
+                                        purged.failed_count
+                                    ))
+                                } else {
+                                    IpcResponse::TrashStats(TrashStatsPayload::default())
                                 }
-                                IpcResponse::TrashStats(TrashStatsPayload {
-                                    file_count: 0,
-                                    total_bytes: 0,
-                                })
                             }
                             Ok(Err(e)) => IpcResponse::Err(e),
                             Err(e) => IpcResponse::Err(format!("Empty trash task failed: {e}")),
@@ -1104,15 +1207,9 @@ impl IpcServer {
                     if current == SyncState::SetupRequired {
                         IpcResponse::Err("Cannot lock vault before setup is complete".to_string())
                     } else {
-                        crate::home_sync::cancel_active_home_sync();
-                        {
-                            let mut guard = state.master_key.write().await;
-                            if let Some(ref k) = *guard {
-                                munlock_key_slice(k);
-                            }
-                            *guard = None;
-                        }
+                        state.set_master_key(None).await;
                         let _ = state.sync_state.send(SyncState::Locked);
+                        crate::home_sync::cancel_active_home_sync();
                         IpcResponse::Ok("Vault locked successfully".to_string())
                     }
                 }
@@ -1129,12 +1226,12 @@ impl IpcServer {
                             ))
                         }
                         _ => {
-                            let next = if paused {
-                                SyncState::Paused
-                            } else {
-                                SyncState::Idle
-                            };
-                            let _ = state.sync_state.send(next);
+                            if paused {
+                                let _ = state.sync_state.send(SyncState::Paused);
+                                crate::home_sync::cancel_active_home_sync();
+                            } else if current == SyncState::Paused {
+                                let _ = state.sync_state.send(SyncState::Idle);
+                            }
                             IpcResponse::Ok(format!("Sync paused set to {paused}"))
                         }
                     }
@@ -1146,6 +1243,9 @@ impl IpcServer {
                             "Cannot trigger sync while vault is locked or setup is required"
                                 .to_string(),
                         ),
+                        SyncState::Paused => {
+                            IpcResponse::Err("Cannot trigger sync while it is paused".to_string())
+                        }
                         // With the vault still mounted the error came from a sync run, so allow a retry
                         SyncState::Error(err) if state.fuse_pid.read().await.is_none() => {
                             IpcResponse::Err(format!(
@@ -1168,159 +1268,38 @@ impl IpcServer {
 
             let mut resp_json = serde_json::to_string(&response)?;
             resp_json.push('\n');
-            if let Err(e) = writer.write_all(resp_json.as_bytes()).await {
-                line.zeroize();
-                return Err(e.into());
-            }
-            if let Err(e) = writer.flush().await {
-                line.zeroize();
-                return Err(e.into());
-            }
+            let sent = writer.write_all(resp_json.as_bytes()).await;
+            // The response to a vault creation contains the recovery key
+            resp_json.zeroize();
+            sent?;
+            writer.flush().await?;
         }
 
         line.zeroize();
         Ok(())
     }
 
-    async fn upload_vault_metadata(
-        state: &Arc<DaemonSharedState>,
-        vault_name: &str,
-        meta: &CloudVaultMetadata,
-    ) -> Result<(), String> {
-        if state.rclone_bin == "true" {
-            return Ok(());
+    /// Storage location of the configured vaults
+    async fn current_storage(state: &Arc<DaemonSharedState>) -> CloudStorage {
+        let cfg = state.daemon_config.read().await;
+        CloudStorage {
+            rclone_bin: state.rclone_bin.clone(),
+            remote: cfg.rclone_remote.clone(),
+            root_prefix: cfg.rclone_root_prefix.clone(),
         }
-
-        let (remote_name, root_prefix) = {
-            let cfg = state.daemon_config.read().await;
-            (cfg.rclone_remote.clone(), cfg.rclone_root_prefix.clone())
-        };
-        let vault_subpath = crate::process::get_remote_vault_path(vault_name);
-        let target_remote = crate::process::format_remote_spec(
-            &remote_name,
-            root_prefix.as_deref(),
-            Some(&format!("{vault_subpath}/.aksync_vault.json")),
-        );
-
-        let pid = std::process::id();
-        let rand_val = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let meta_tmp_dir = crate::process::expand_cache_dir("meta_tmp");
-        let _ = std::fs::create_dir_all(&meta_tmp_dir);
-        let tmp_path = meta_tmp_dir.join(format!(".aksync_vault_{}_{}.json", pid, rand_val));
-
-        let json_str = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
-        crate::process::write_file_atomic_0600(&tmp_path, &json_str).map_err(|e| e.to_string())?;
-
-        info!("Uploading cloud vault metadata to '{}'", target_remote);
-        let mut cmd = Command::new(&state.rclone_bin);
-        cmd.arg("copyto").arg(&tmp_path).arg(&target_remote);
-
-        let output_res = cmd.output().await;
-        let _ = std::fs::remove_file(&tmp_path);
-
-        match output_res {
-            Ok(out) if out.status.success() => Ok(()),
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr);
-                warn!("rclone copyto metadata failed: {}", err);
-                Err(err.trim().to_string())
-            }
-            Err(e) => {
-                warn!("Failed to execute rclone for metadata copy: {}", e);
-                Err(e.to_string())
-            }
-        }
-    }
-
-    async fn fetch_cloud_vault_metadata(
-        state: &Arc<DaemonSharedState>,
-        vault_name: &str,
-    ) -> Result<CloudVaultMetadata, String> {
-        if state.rclone_bin == "true" {
-            return Err("Mock rclone environment: cannot fetch cloud vault metadata".to_string());
-        }
-
-        let (remote_name, root_prefix) = {
-            let cfg = state.daemon_config.read().await;
-            (cfg.rclone_remote.clone(), cfg.rclone_root_prefix.clone())
-        };
-        let vault_subpath = crate::process::get_remote_vault_path(vault_name);
-        let meta_remote = crate::process::format_remote_spec(
-            &remote_name,
-            root_prefix.as_deref(),
-            Some(&format!("{vault_subpath}/.aksync_vault.json")),
-        );
-
-        let output = Command::new(&state.rclone_bin)
-            .arg("cat")
-            .arg(&meta_remote)
-            .output()
-            .await
-            .map_err(|e| format!("Failed to execute rclone cat: {}", e))?;
-
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "Cloud vault metadata not found or inaccessible: {}",
-                err.trim()
-            ));
-        }
-
-        serde_json::from_slice::<CloudVaultMetadata>(&output.stdout)
-            .map_err(|e| format!("Invalid cloud vault metadata format: {}", e))
     }
 
     async fn handle_list_remote_vaults(state: &Arc<DaemonSharedState>) -> IpcResponse {
-        if state.rclone_bin == "true" {
-            return IpcResponse::RemoteVaults(vec![]);
-        }
-
-        let (remote_name, root_prefix) = {
-            let cfg = state.daemon_config.read().await;
-            (cfg.rclone_remote.clone(), cfg.rclone_root_prefix.clone())
-        };
-        let aksync_remote = crate::process::format_remote_spec(
-            &remote_name,
-            root_prefix.as_deref(),
-            Some("Aksync"),
-        );
-
-        // 1. Ensure remote Aksync directory exists
-        let _ = Command::new(&state.rclone_bin)
-            .arg("mkdir")
-            .arg(&aksync_remote)
-            .output()
-            .await;
-
-        // 2. List directories inside Aksync/
-        let output = Command::new(&state.rclone_bin)
-            .arg("lsf")
-            .arg("--dirs-only")
-            .arg(&aksync_remote)
-            .output()
-            .await;
-
-        match output {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let vaults: Vec<String> = text
-                    .lines()
-                    .map(|l| l.trim().trim_end_matches('/').to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                IpcResponse::RemoteVaults(vaults)
-            }
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr);
-                warn!("rclone lsf failed: {}", err);
-                IpcResponse::RemoteVaults(vec![])
-            }
+        // A failure must be visible: "no vaults" would suggest creating a new one
+        match Self::current_storage(state)
+            .await
+            .list("Aksync", true)
+            .await
+        {
+            Ok(vaults) => IpcResponse::RemoteVaults(vaults),
             Err(e) => {
-                warn!("Failed to execute rclone lsf: {}", e);
-                IpcResponse::RemoteVaults(vec![])
+                warn!("Listing cloud vaults failed: {}", e);
+                IpcResponse::Err(format!("Could not list the vaults in cloud storage: {e}"))
             }
         }
     }
@@ -1329,7 +1308,8 @@ impl IpcServer {
         state: &Arc<DaemonSharedState>,
         mut payload: VerifyRecoveryKeyPayload,
     ) -> IpcResponse {
-        let meta = match Self::fetch_cloud_vault_metadata(state, &payload.vault_name).await {
+        let storage = Self::current_storage(state).await;
+        let meta = match storage.fetch_metadata(&payload.vault_name).await {
             Ok(m) => m,
             Err(e) => {
                 payload.recovery_key.zeroize();
@@ -1375,7 +1355,8 @@ impl IpcServer {
             );
         }
 
-        let meta = match Self::fetch_cloud_vault_metadata(state, &payload.vault_name).await {
+        let storage = Self::current_storage(state).await;
+        let meta = match storage.fetch_metadata(&payload.vault_name).await {
             Ok(m) => m,
             Err(e) => {
                 payload.recovery_key.zeroize();
@@ -1436,51 +1417,25 @@ impl IpcServer {
         let clean_subpath = crate::process::get_remote_vault_path(&payload.vault_name);
         let vault_folder_name = clean_subpath.trim_start_matches("Aksync/").to_string();
 
-        let effective_webdav_pass = {
-            let existing = state.daemon_config.read().await.webdav_password.clone();
-            if let Some(pass) = existing {
-                pass
-            } else if state.rclone_bin != "true" {
-                crate::process::read_kwallet_webdav_password(
-                    "mycloud",
-                    &state.optimizations.process.webdav_bind_addr,
-                    &state.optimizations.process.vault_webdav_bind_addr,
-                )
-                .unwrap_or_else(generate_random_webdav_password)
-            } else {
-                generate_random_webdav_password()
-            }
-        };
-        if state.rclone_bin != "true" {
-            let _ = crate::process::write_htpasswd_file("mycloud", &effective_webdav_pass);
+        if let Err(e) = Self::forget_previous_sync(state).await {
+            return IpcResponse::Err(e);
         }
-
-        let cfg_snapshot = {
-            let mut cfg = state.daemon_config.write().await;
-            cfg.vault_name = vault_folder_name;
-            cfg.vault_initialized = true;
-            cfg.vault_salt_base64 = Some(new_salt_b64);
-            cfg.vault_verification_tag = Some(meta.vault_verification_tag.clone());
-            cfg.wrapped_dmk = Some(new_wrapped);
-            cfg.wrapped_dmk_recovery = Some(meta.wrapped_dmk_recovery.clone());
-            cfg.webdav_password = Some(effective_webdav_pass);
-            cfg.clone()
-        };
-        if let Err(e) = save_config_snapshot(cfg_snapshot, state.config_path.clone()).await {
+        let saved = state
+            .update_config(|cfg| {
+                cfg.vault_name = vault_folder_name;
+                cfg.vault_initialized = true;
+                cfg.vault_salt_base64 = Some(new_salt_b64);
+                cfg.vault_verification_tag = Some(meta.vault_verification_tag);
+                cfg.wrapped_dmk = Some(new_wrapped);
+                cfg.wrapped_dmk_recovery = Some(meta.wrapped_dmk_recovery);
+                Ok(())
+            })
+            .await;
+        if let Err(e) = saved {
             return IpcResponse::Err(e);
         }
 
-        {
-            let mut guard = state.master_key.write().await;
-            if let Some(ref old_k) = *guard {
-                munlock_key_slice(old_k);
-            }
-            *guard = Some(dmk);
-            if let Some(ref k) = *guard {
-                mlock_key_slice(k);
-            }
-        }
-
+        state.set_master_key(Some(dmk)).await;
         let _ = state.sync_state.send(SyncState::Connecting);
         IpcResponse::Ok("Vault recovered and unlocked successfully".to_string())
     }
@@ -1491,25 +1446,7 @@ impl IpcServer {
     ) -> IpcResponse {
         let _init_guard = state.vault_init_lock.lock().await;
 
-        let clean_subpath = crate::process::get_remote_vault_path(&req.vault_name);
-        let v_name = clean_subpath.trim_start_matches("Aksync/").to_string();
-
-        if state.rclone_bin != "true"
-            && Self::fetch_cloud_vault_metadata(state, &v_name)
-                .await
-                .is_ok()
-        {
-            req.password.zeroize();
-            return IpcResponse::Err(
-                "A vault with this name already exists in cloud storage. Please choose a different name or recover the existing vault.".to_string(),
-            );
-        }
-
-        let is_already_init = {
-            let cfg = state.daemon_config.read().await;
-            cfg.vault_initialized
-        };
-        if is_already_init {
+        if state.daemon_config.read().await.vault_initialized {
             req.password.zeroize();
             return IpcResponse::Err("Vault is already initialized".to_string());
         }
@@ -1519,6 +1456,23 @@ impl IpcServer {
             return IpcResponse::Err(
                 "Master password must be at least 8 characters long".to_string(),
             );
+        }
+
+        let clean_subpath = crate::process::get_remote_vault_path(&req.vault_name);
+        let v_name = clean_subpath.trim_start_matches("Aksync/").to_string();
+        let storage = Self::current_storage(state).await;
+        match storage.find_vault(&v_name).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                req.password.zeroize();
+                return IpcResponse::Err(
+                    "A vault with this name already exists in cloud storage. Please choose a different name or recover the existing vault.".to_string(),
+                );
+            }
+            Err(e) => {
+                req.password.zeroize();
+                return IpcResponse::Err(e);
+            }
         }
 
         let salt_bytes = KeyDerivation::generate_salt();
@@ -1531,26 +1485,6 @@ impl IpcServer {
             res
         })
         .await;
-
-        let effective_webdav_pass = {
-            let existing = state.daemon_config.read().await.webdav_password.clone();
-            if let Some(pass) = existing {
-                pass
-            } else if state.rclone_bin != "true" {
-                crate::process::read_kwallet_webdav_password(
-                    "mycloud",
-                    &state.optimizations.process.webdav_bind_addr,
-                    &state.optimizations.process.vault_webdav_bind_addr,
-                )
-                .unwrap_or_else(generate_random_webdav_password)
-            } else {
-                generate_random_webdav_password()
-            }
-        };
-        if state.rclone_bin != "true" {
-            let _ = crate::process::write_htpasswd_file("mycloud", &effective_webdav_pass);
-        }
-
         req.password.zeroize();
 
         let kek = match kek_res {
@@ -1587,50 +1521,56 @@ impl IpcServer {
             Err(e) => return IpcResponse::Err(format!("Failed to generate vault token: {e}")),
         };
 
-        // Upload cloud vault metadata
+        if let Err(e) = Self::forget_previous_sync(state).await {
+            return IpcResponse::Err(e);
+        }
+
+        // From here on a failure must take the metadata back: the recovery key was never shown, so the vault
+        // could not be recovered and would only block its name.
         let meta = CloudVaultMetadata {
             vault_name: v_name.clone(),
             wrapped_dmk_recovery: wrapped_dmk_recovery.clone(),
             vault_verification_tag: v_token.clone(),
         };
-        if let Err(e) = Self::upload_vault_metadata(state, &v_name, &meta).await {
+        if let Err(e) = storage.upload_metadata(&meta).await {
+            storage.discard_metadata(&v_name).await;
             return IpcResponse::Err(format!("Failed to upload cloud vault metadata: {e}"));
         }
 
         let salt_b64 = base64::engine::general_purpose::STANDARD.encode(salt_bytes);
-        let cfg_snapshot = {
-            let mut cfg = state.daemon_config.write().await;
-            if cfg.vault_initialized {
-                return IpcResponse::Err("Vault is already initialized".to_string());
-            }
-            cfg.vault_name = v_name;
-            cfg.vault_initialized = true;
-            cfg.vault_salt_base64 = Some(salt_b64);
-            cfg.vault_verification_tag = Some(v_token);
-            cfg.wrapped_dmk = Some(wrapped_dmk);
-            cfg.wrapped_dmk_recovery = Some(wrapped_dmk_recovery);
-            cfg.webdav_password = Some(effective_webdav_pass);
-            cfg.sync_hidden_files = state.optimizations.sync.default_sync_hidden_files;
-            cfg.clone()
-        };
-        if let Err(e) = save_config_snapshot(cfg_snapshot, state.config_path.clone()).await {
+        let saved = state
+            .update_config(|cfg| {
+                cfg.vault_name = v_name.clone();
+                cfg.vault_initialized = true;
+                cfg.vault_salt_base64 = Some(salt_b64);
+                cfg.vault_verification_tag = Some(v_token);
+                cfg.wrapped_dmk = Some(wrapped_dmk);
+                cfg.wrapped_dmk_recovery = Some(wrapped_dmk_recovery);
+                cfg.sync_hidden_files = state.optimizations.sync.default_sync_hidden_files;
+                Ok(())
+            })
+            .await;
+        if let Err(e) = saved {
+            storage.discard_metadata(&v_name).await;
             return IpcResponse::Err(e);
         }
 
-        {
-            let mut guard = state.master_key.write().await;
-            if let Some(ref old_k) = *guard {
-                munlock_key_slice(old_k);
-            }
-            *guard = None;
-        }
-
+        state.set_master_key(None).await;
         let _ = state.sync_state.send(SyncState::Locked);
 
         IpcResponse::Ok(format!(
             "Vault initialized successfully. Recovery Key: {}",
             *recovery_key
         ))
+    }
+
+    /// Drops the sync state of a vault used before on this computer, whose files must not look deleted
+    async fn forget_previous_sync(state: &Arc<DaemonSharedState>) -> Result<(), String> {
+        let target_mount = state.target_mount_path.clone();
+        tokio::task::spawn_blocking(move || crate::home_sync::reset_sync_state(&target_mount))
+            .await
+            .map_err(|e| format!("Sync state reset task failed: {e}"))?
+            .map_err(|e| format!("Failed to reset the previous sync state: {e}"))
     }
 
     async fn handle_unlock_vault(
@@ -1719,53 +1659,20 @@ impl IpcServer {
             }
             let dmk = kek.clone();
             if let Ok(wrapped) = KeyDerivation::wrap_key(&kek, &dmk) {
-                let cfg_snapshot = {
-                    let mut cfg = state.daemon_config.write().await;
-                    cfg.wrapped_dmk = Some(wrapped);
-                    cfg.clone()
-                };
-                let _ = save_config_snapshot(cfg_snapshot, state.config_path.clone()).await;
+                let saved = state
+                    .update_config(|cfg| {
+                        cfg.wrapped_dmk = Some(wrapped);
+                        Ok(())
+                    })
+                    .await;
+                if let Err(e) = saved {
+                    warn!("Could not store the wrapped vault key yet: {}", e);
+                }
             }
             dmk
         };
 
-        let effective_webdav_pass = {
-            let existing = state.daemon_config.read().await.webdav_password.clone();
-            if let Some(pass) = existing {
-                pass
-            } else if state.rclone_bin != "true" {
-                crate::process::read_kwallet_webdav_password(
-                    "mycloud",
-                    &state.optimizations.process.webdav_bind_addr,
-                    &state.optimizations.process.vault_webdav_bind_addr,
-                )
-                .unwrap_or_else(generate_random_webdav_password)
-            } else {
-                generate_random_webdav_password()
-            }
-        };
-
-        if state.rclone_bin != "true" {
-            let _ = crate::process::write_htpasswd_file("mycloud", &effective_webdav_pass);
-        }
-
-        let cfg_snapshot = {
-            let mut cfg = state.daemon_config.write().await;
-            cfg.webdav_password = Some(effective_webdav_pass);
-            cfg.clone()
-        };
-        let _ = save_config_snapshot(cfg_snapshot, state.config_path.clone()).await;
-
-        {
-            let mut guard = state.master_key.write().await;
-            if let Some(ref old_k) = *guard {
-                munlock_key_slice(old_k);
-            }
-            *guard = Some(dmk);
-            if let Some(ref k) = *guard {
-                mlock_key_slice(k);
-            }
-        }
+        state.set_master_key(Some(dmk)).await;
 
         let current_sync = state.sync_state.borrow().clone();
         if current_sync == SyncState::Locked {
@@ -1898,43 +1805,16 @@ impl IpcServer {
         };
 
         let new_salt_b64 = base64::engine::general_purpose::STANDARD.encode(new_salt_bytes);
-        let cfg_snapshot = {
-            let mut cfg = state.daemon_config.write().await;
-            cfg.vault_salt_base64 = Some(new_salt_b64);
-            cfg.wrapped_dmk = Some(new_wrapped);
-            cfg.clone()
-        };
-        if let Err(e) = save_config_snapshot(cfg_snapshot, state.config_path.clone()).await {
+        // The key itself and the copy in the cloud, which only the recovery key opens, stay the same
+        let saved = state
+            .update_config(|cfg| {
+                cfg.vault_salt_base64 = Some(new_salt_b64);
+                cfg.wrapped_dmk = Some(new_wrapped);
+                Ok(())
+            })
+            .await;
+        if let Err(e) = saved {
             return IpcResponse::Err(e);
-        }
-
-        let current_sync = state.sync_state.borrow().clone();
-        if !matches!(current_sync, SyncState::Locked | SyncState::SetupRequired) {
-            let mut guard = state.master_key.write().await;
-            if let Some(ref old_k) = *guard {
-                munlock_key_slice(old_k);
-            }
-            *guard = Some(dmk);
-            if let Some(ref k) = *guard {
-                mlock_key_slice(k);
-            }
-        }
-
-        let (vault_name, rec_wrap, v_tok) = {
-            let cfg = state.daemon_config.read().await;
-            (
-                cfg.vault_name.clone(),
-                cfg.wrapped_dmk_recovery.clone().unwrap_or_default(),
-                cfg.vault_verification_tag.clone().unwrap_or_default(),
-            )
-        };
-        let meta = CloudVaultMetadata {
-            vault_name: vault_name.clone(),
-            wrapped_dmk_recovery: rec_wrap,
-            vault_verification_tag: v_tok,
-        };
-        if let Err(e) = Self::upload_vault_metadata(state, &vault_name, &meta).await {
-            warn!("Failed to upload cloud vault metadata: {}", e);
         }
 
         IpcResponse::Ok("Master passphrase changed successfully".to_string())
@@ -2034,47 +1914,22 @@ impl IpcServer {
         };
 
         let new_salt_b64 = base64::engine::general_purpose::STANDARD.encode(new_salt_bytes);
-        let cfg_snapshot = {
-            let mut cfg = state.daemon_config.write().await;
-            cfg.vault_salt_base64 = Some(new_salt_b64);
-            cfg.wrapped_dmk = Some(new_wrapped);
-            cfg.clone()
-        };
-        if let Err(e) = save_config_snapshot(cfg_snapshot, state.config_path.clone()).await {
+        let saved = state
+            .update_config(|cfg| {
+                cfg.vault_salt_base64 = Some(new_salt_b64);
+                cfg.wrapped_dmk = Some(new_wrapped);
+                Ok(())
+            })
+            .await;
+        if let Err(e) = saved {
             return IpcResponse::Err(e);
         }
 
-        {
-            let mut guard = state.master_key.write().await;
-            if let Some(ref old_k) = *guard {
-                munlock_key_slice(old_k);
-            }
-            *guard = Some(dmk);
-            if let Some(ref k) = *guard {
-                mlock_key_slice(k);
-            }
-        }
+        state.set_master_key(Some(dmk)).await;
 
         let current_sync = state.sync_state.borrow().clone();
         if current_sync == SyncState::Locked {
             let _ = state.sync_state.send(SyncState::Connecting);
-        }
-
-        let (vault_name, rec_wrap, v_tok) = {
-            let cfg = state.daemon_config.read().await;
-            (
-                cfg.vault_name.clone(),
-                cfg.wrapped_dmk_recovery.clone().unwrap_or_default(),
-                cfg.vault_verification_tag.clone().unwrap_or_default(),
-            )
-        };
-        let meta = CloudVaultMetadata {
-            vault_name: vault_name.clone(),
-            wrapped_dmk_recovery: rec_wrap,
-            vault_verification_tag: v_tok,
-        };
-        if let Err(e) = Self::upload_vault_metadata(state, &vault_name, &meta).await {
-            warn!("Failed to upload cloud vault metadata: {}", e);
         }
 
         IpcResponse::Ok("Vault recovered and passphrase updated successfully".to_string())
@@ -2218,18 +2073,82 @@ impl IpcServer {
         state: &Arc<DaemonSharedState>,
         req: &mut CloudProviderConfigRequest,
     ) -> IpcResponse {
-        let result = Self::configure_cloud_provider_inner(state, req).await;
+        // Only one at a time: it replaces rclone's configuration and may move the vault
+        let _guard = state.vault_init_lock.lock().await;
+        let conf_path = crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
+        let original = std::fs::read_to_string(&conf_path).unwrap_or_default();
+        let remote_name = Self::requested_remote_name(req);
+
+        let result = match remote_name {
+            Ok(ref remote) => Self::configure_cloud_provider_inner(state, req, remote).await,
+            Err(ref e) => Err(e.clone()),
+        };
         req.scrub_secrets();
+        if let (Err(_), Ok(remote)) = (&result, &remote_name) {
+            // Leave a remote that worked before in working order
+            if let Err(e) =
+                crate::config::restore_rclone_conf_section(&conf_path, &original, remote)
+            {
+                warn!("Could not restore remote '{}': {}", remote, e);
+            }
+        }
         match result {
             Ok(msg) => IpcResponse::Ok(msg),
             Err(err) => IpcResponse::Err(err),
         }
     }
 
+    /// Returns the rclone remote to use for a provider: the requested one, or AkSync's own by default
+    fn requested_remote_name(req: &CloudProviderConfigRequest) -> Result<String, String> {
+        let requested = req
+            .remote_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let provider = req.provider.trim().to_ascii_lowercase();
+        match requested {
+            Some(name) => crate::config::validate_remote_name(name),
+            None if provider == "existing" => {
+                Err("Please select an existing rclone remote".to_string())
+            }
+            None => crate::config::validate_remote_name(&format!("aksync_{provider}")),
+        }
+    }
+
+    /// Makes sure the configured vault can be used on another storage location before switching to it
+    async fn prepare_vault_on(storage: &CloudStorage, cfg: &DaemonConfig) -> Result<(), String> {
+        match storage.find_vault(&cfg.vault_name).await? {
+            Some(meta)
+                if Some(&meta.vault_verification_tag) == cfg.vault_verification_tag.as_ref() =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(format!(
+                "The new storage already contains a different vault named '{}'",
+                cfg.vault_name
+            )),
+            // An empty location: without the metadata the recovery key could not open the vault there
+            None => match (&cfg.wrapped_dmk_recovery, &cfg.vault_verification_tag) {
+                (Some(wrapped), Some(tag)) => {
+                    storage
+                        .upload_metadata(&CloudVaultMetadata {
+                            vault_name: cfg.vault_name.clone(),
+                            wrapped_dmk_recovery: wrapped.clone(),
+                            vault_verification_tag: tag.clone(),
+                        })
+                        .await
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
     async fn configure_cloud_provider_inner(
         state: &Arc<DaemonSharedState>,
         req: &CloudProviderConfigRequest,
+        remote_name: &str,
     ) -> Result<String, String> {
+        let remote_name = remote_name.to_string();
         let provider = req.provider.trim().to_ascii_lowercase();
         let is_oauth = matches!(
             provider.as_str(),
@@ -2241,25 +2160,6 @@ impl IpcServer {
                 req.provider.trim()
             ));
         }
-
-        let remote_name = if provider == "existing" {
-            let raw = req
-                .remote_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Please select an existing rclone remote".to_string())?;
-            crate::config::validate_remote_name(raw)?
-        } else if let Some(raw) = req
-            .remote_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            crate::config::validate_remote_name(raw)?
-        } else {
-            format!("aksync_{provider}")
-        };
 
         let root_prefix =
             crate::config::validate_root_prefix(req.root_prefix.as_deref(), provider == "s3")?;
@@ -2274,27 +2174,6 @@ impl IpcServer {
                 cfg.custom_client_secret.clone(),
             )
         };
-
-        struct RcloneConfBackup {
-            path: PathBuf,
-            original: Option<String>,
-        }
-        impl RcloneConfBackup {
-            fn capture(path: PathBuf) -> Self {
-                let original = std::fs::read_to_string(&path).ok();
-                Self { path, original }
-            }
-            fn restore(&self) {
-                match self.original {
-                    Some(ref content) => {
-                        let _ = crate::config::write_file_atomic_0600(&self.path, content);
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(&self.path);
-                    }
-                }
-            }
-        }
 
         let effective_provider: String;
 
@@ -2379,11 +2258,11 @@ impl IpcServer {
                     } else {
                         Some(cs.as_str())
                     };
-                    let _ = crate::config::update_rclone_conf_keys(
+                    crate::config::update_rclone_conf_keys(
                         &conf_path,
                         &remote_name,
                         &[("client_id", cid_opt), ("client_secret", cs_opt)],
-                    );
+                    )?;
                 }
             }
 
@@ -2447,7 +2326,6 @@ impl IpcServer {
 
             if state.rclone_bin != "true" {
                 let conf_path = crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
-                let backup = RcloneConfBackup::capture(conf_path.clone());
 
                 let mut entries: Vec<(&str, &str)> = vec![
                     ("type", "s3"),
@@ -2466,12 +2344,7 @@ impl IpcServer {
                 crate::config::upsert_rclone_conf_section(&conf_path, &remote_name, &entries)?;
                 let target_root =
                     crate::process::format_remote_spec(&remote_name, root_prefix.as_deref(), None);
-                if let Err(e) =
-                    Self::verify_rclone_connectivity(&state.rclone_bin, &target_root).await
-                {
-                    backup.restore();
-                    return Err(e);
-                }
+                Self::verify_rclone_connectivity(&state.rclone_bin, &target_root).await?;
             }
 
             effective_provider = "s3".to_string();
@@ -2527,7 +2400,6 @@ impl IpcServer {
             if state.rclone_bin != "true" {
                 let obscured = Self::obscure_password_via_stdin(&state.rclone_bin, &pass).await?;
                 let conf_path = crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
-                let backup = RcloneConfBackup::capture(conf_path.clone());
 
                 let entries = [
                     ("type", "webdav"),
@@ -2543,12 +2415,7 @@ impl IpcServer {
 
                 let target_root =
                     crate::process::format_remote_spec(&remote_name, root_prefix.as_deref(), None);
-                if let Err(e) =
-                    Self::verify_rclone_connectivity(&state.rclone_bin, &target_root).await
-                {
-                    backup.restore();
-                    return Err(e);
-                }
+                Self::verify_rclone_connectivity(&state.rclone_bin, &target_root).await?;
             }
 
             effective_provider = "webdav".to_string();
@@ -2571,21 +2438,26 @@ impl IpcServer {
             }
         }
 
+        // Even with the same remote name this may be another account now, so always check
+        let current_cfg = state.daemon_config.read().await.clone();
+        if current_cfg.vault_initialized {
+            let storage = CloudStorage {
+                rclone_bin: state.rclone_bin.clone(),
+                remote: remote_name.clone(),
+                root_prefix: root_prefix.clone(),
+            };
+            Self::prepare_vault_on(&storage, &current_cfg).await?;
+        }
+
         let is_remote_changed = old_remote != remote_name
             || old_provider != effective_provider
             || old_root_prefix != root_prefix;
         let was_unlocked = state.master_key.read().await.is_some();
 
         if is_remote_changed && was_unlocked {
-            crate::home_sync::cancel_active_home_sync();
-            {
-                let mut guard = state.master_key.write().await;
-                if let Some(ref k) = *guard {
-                    munlock_key_slice(k);
-                }
-                *guard = None;
-            }
+            state.set_master_key(None).await;
             let _ = state.sync_state.send(SyncState::Locked);
+            crate::home_sync::cancel_active_home_sync();
             if state.rclone_bin != "true" {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
                 while tokio::time::Instant::now() < deadline {
@@ -2599,34 +2471,27 @@ impl IpcServer {
             }
         }
 
-        let (cfg_snapshot, setup_complete, display_name) = {
-            let mut cfg = state.daemon_config.write().await;
-            cfg.rclone_remote = remote_name.clone();
-            cfg.cloud_provider = effective_provider.clone();
-            cfg.rclone_root_prefix = root_prefix.clone();
-            cfg.rclone_configured = true;
-            if provider == "drive" {
-                if let Some(ref cid) = req.client_id {
-                    let trimmed = cid.trim();
-                    cfg.custom_client_id = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
+        let non_empty = |value: &str| Some(value.trim().to_string()).filter(|v| !v.is_empty());
+        let (setup_complete, display_name) = state
+            .update_config(|cfg| {
+                cfg.rclone_remote = remote_name.clone();
+                cfg.cloud_provider = effective_provider.clone();
+                cfg.rclone_root_prefix = root_prefix.clone();
+                cfg.rclone_configured = true;
+                if provider == "drive" {
+                    if let Some(ref cid) = req.client_id {
+                        cfg.custom_client_id = non_empty(cid);
+                    }
+                    if let Some(ref cs) = req.client_secret {
+                        cfg.custom_client_secret = non_empty(cs);
+                    }
                 }
-                if let Some(ref cs) = req.client_secret {
-                    let trimmed = cs.trim();
-                    cfg.custom_client_secret = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
-                }
-            }
-            let display = crate::config::get_provider_display_name_for_config(&cfg);
-            (cfg.clone(), cfg.is_setup_complete(), display)
-        };
-        save_config_snapshot(cfg_snapshot, state.config_path.clone()).await?;
+                Ok((
+                    cfg.is_setup_complete(),
+                    crate::config::get_provider_display_name_for_config(cfg),
+                ))
+            })
+            .await?;
 
         info!(
             "Cloud provider '{}' (remote '{}', prefix {:?}) configured successfully",
@@ -2636,7 +2501,8 @@ impl IpcServer {
         if setup_complete && !is_remote_changed {
             let is_unlocked = state.master_key.read().await.is_some();
             if is_unlocked {
-                let _ = state.sync_state.send(SyncState::Idle);
+                // Remount, because the running rclone processes still use the old credentials
+                let _ = state.sync_state.send(SyncState::Connecting);
             } else {
                 let _ = state.sync_state.send(SyncState::Locked);
             }
@@ -3309,11 +3175,8 @@ mod tests {
         );
 
         let loaded_cfg = DaemonConfig::load_from(&temp_cfg).expect("Failed to load config.toml");
-        let webdav_pw = loaded_cfg
-            .webdav_password
-            .expect("webdav_password must be present");
-        assert_ne!(webdav_pw, master_pass);
-        assert_eq!(webdav_pw.len(), 32);
+        assert_ne!(loaded_cfg.webdav_password.as_deref(), Some(master_pass));
+        assert_eq!(generate_random_token().len(), 32);
 
         // Clean up
         let _ = shutdown_tx.send(());

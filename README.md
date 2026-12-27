@@ -60,14 +60,14 @@ Naive wrapper utilities spawn background processes blindly (`Command::new("rclon
 If `mycloud-fuse` were mounted before `rclone` finished establishing the remote VFS mount, encrypted writes would silently fall through onto the local underlying directory rather than the cloud transport.
 - [`crates/mycloud-daemon/src/process.rs`](crates/mycloud-daemon/src/process.rs) (`wait_for_mount`, `wait_rclone_rc_ready`) prevents split-brain mounts via a three-stage verification gate:
   1. **Kernel Mount Table Inspection:** Parses `/proc/self/mountinfo` (`is_mountpoint_ready`), handling octal escape sequences (such as `\040` for spaces), to confirm the kernel has registered `raw_vault` as an active `fuse.rclone` mount.
-  2. **Authenticated RC Readiness Probe:** Polls `rclone`'s loopback Remote Control HTTP API (`127.0.0.1:5572`) using ephemeral `Basic Auth` credentials until `core/version` answers successfully.
+  2. **Authenticated RC Readiness Probe:** Then polls `rclone`'s loopback Remote Control HTTP API (`127.0.0.1:5572`) using ephemeral `Basic Auth` credentials until `core/version` answers successfully.
   3. **Superblock Magic Verification:** Inside [`crates/mycloud-fuse/src/main.rs`](crates/mycloud-fuse/src/main.rs), `mycloud-fuse` issues `libc::statfs` against the backing store and verifies `f_type == FUSE_SUPER_MAGIC (0x65735546)` before serving I/O.
 
 ### B. Desktop Freeze Prevention (`WorkerPool` + `RawMountHealth` Mount Probe + Dolphin Rules)
 Network-backed FUSE filesystems are notorious on Linux for freezing file managers (`D` state / uninterruptible sleep) when upstream connections stall or when desktop indexers aggressively generate thumbnails.
 1. **8-Thread Bounded Worker Pool & Timeout Scheduler (`mycloud-fuse`):** Incoming kernel FUSE requests are dispatched via `crossbeam-channel` across an 8-thread `WorkerPool`. A dedicated `TimeoutScheduler` tracks every in-flight operation; if the backing store stalls beyond the configured deadline (60s by default), an atomic `ReplyGuard` immediately returns `EIO` to the kernel, guaranteeing that every FUSE request is answered exactly once and preventing desktop hangs.
 2. **Mount Health Check (`RawMountHealth`):** A background probe checks the underlying `rclone` mount every 2 seconds. While it is disconnected or not responding, requests get an immediate `EIO` instead of queueing doomed disk operations.
-3. **KDE Dolphin Thumbnail & Indexer Throttling:** `apply_folder_freeze_prevention_rules` injects `.directory` (`Preview=false`) and `.nomedia` metadata into the mounted vault so KDE `kio-extras` / `thumbnail.so` workers do not saturate cloud bandwidth attempting to preview gigabytes of encrypted media.
+3. **KDE Dolphin Thumbnail & Indexer Throttling:** `apply_folder_freeze_prevention_rules` injects `.directory` (`PreviewsShown=false`) and `.nomedia` metadata into the mounted vault so KDE `kio-extras` / `thumbnail.so` workers do not saturate cloud bandwidth attempting to preview gigabytes of encrypted media.
 4. **Self-Healing Process Supervisor:** `mycloud-daemon` continuously monitors child PIDs and mount health, automatically respawning crashed `rclone` or `mycloud-fuse` instances using bounded exponential backoff (`2s -> 4s -> 8s ... max 60s`).
 
 ### C. Zero-Leak Key Transport & Process Hardening (`--key-stdin` + `mlock` + `PR_SET_DUMPABLE`)
@@ -79,7 +79,7 @@ Passing cryptographic keys via CLI arguments (`--key-hex`) or environment variab
   - Automatic memory scrubbing via `zeroize::Zeroizing<[u8; 32]>` whenever the vault is locked (`LockVault`) or the daemon terminates.
 
 ### D. Native KDE Plasma & GNOME Integration (`KWallet` + `user-places.xbel` + Live Theme Sync)
-- **KDE KWallet & Loopback WebDAV Sync:** `read_kwallet_webdav_password` queries KDE's wallet subsystem (`kwallet-query`) to synchronize Dolphin's cached WebDAV credentials with a `0600`-permissioned SHA-1 `.htpasswd` file bound strictly to `127.0.0.1`.
+- **Loopback WebDAV:** The two local WebDAV servers listen on `127.0.0.1` only and are protected by a random URL path, so Dolphin never asks for a password. Setting `MYCLOUD_WEBDAV_PASS` switches to Basic Auth with a `0600` `.htpasswd` file; `read_kwallet_webdav_password` then takes over a password that Dolphin saved in KWallet.
 - **Dolphin Places Integration:** `update_kde_places` dynamically registers the mounted vault in `~/.local/share/user-places.xbel` with native `folder-cloud` iconography.
 - **Live System Palette Extraction:** Reads `~/.config/kdeglobals` and GTK `gsettings` at runtime to extract the active desktop environment, dark/light scheme, and system accent color.
 
@@ -90,6 +90,7 @@ Select standard folders (`Documents`, `Desktop`, `Pictures`, ...) or add any oth
 - **Deletions are recoverable:** A file deleted on the computer moves to `Trash` in the vault, where it is kept for 30 days by default. A file deleted in the vault moves to the desktop trash. If the other copy was edited in the meantime, the edit wins.
 - **Mass-deletion guard:** If a sync would delete more files than the limit (100 by default), it stops and notifies you.
 - **Unreadable is not deleted:** A file or folder that cannot be read, for example during a network problem, is never treated as deleted; it is tried again in the next cycle.
+- **Another vault is not a deletion:** The sync state belongs to one vault. After switching to another account or vault, both sides are merged and nothing is deleted.
 
 ---
 
