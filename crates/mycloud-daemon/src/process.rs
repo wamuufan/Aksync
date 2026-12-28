@@ -34,6 +34,9 @@ pub enum ProcessError {
     #[error("{0}")]
     VaultMissing(&'static str),
 
+    #[error("{0}")]
+    RcloneTooOld(String),
+
     #[error("Mount at {path:?} timed out after {timeout:?}")]
     MountTimeout { path: PathBuf, timeout: Duration },
 
@@ -1051,6 +1054,36 @@ fn default_rclone_cache_dir() -> Option<PathBuf> {
     absolute("RCLONE_CACHE_DIR")
         .or_else(|| absolute("XDG_CACHE_HOME").map(|dir| dir.join("rclone")))
         .or_else(|| absolute("HOME").map(|dir| dir.join(".cache/rclone")))
+}
+
+/// The first version of rclone that tells which files it still has to upload (`vfs/queue`). Without that nobody knows
+/// whether a file is in the cloud.
+const MIN_RCLONE_VERSION: (u32, u32) = (1, 68);
+
+/// Fails if rclone is certainly too old. If its version cannot be found out, the start itself shows what is wrong.
+pub async fn check_rclone_version(rclone_bin: &str) -> Result<(), String> {
+    let version = Command::new(rclone_bin)
+        .arg("version")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(output)) = tokio::time::timeout(BACKEND_ANSWER_LIMIT, version).await else {
+        return Ok(());
+    };
+    match parse_rclone_version(&String::from_utf8_lossy(&output.stdout)) {
+        Some(found) if found < MIN_RCLONE_VERSION => Err(format!(
+            "rclone {}.{} is too old, AkSync needs {}.{} or newer",
+            found.0, found.1, MIN_RCLONE_VERSION.0, MIN_RCLONE_VERSION.1
+        )),
+        Some(_) | None => Ok(()),
+    }
+}
+
+/// Reads the version from the first line, for example `rclone v1.60.1-DEV`.
+fn parse_rclone_version(output: &str) -> Option<(u32, u32)> {
+    let version = output.lines().next()?.strip_prefix("rclone v")?;
+    let mut parts = version.split(['.', '-']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// Names of the caches of all storages after the first one, before the ID of the storage
@@ -3026,6 +3059,9 @@ impl ProcessManager {
         self.raw_mounts
             .replace(RawMount::new(&self.config, self.http_client.clone()));
         self.stop_settling();
+        check_rclone_version(&self.config.rclone_bin)
+            .await
+            .map_err(ProcessError::RcloneTooOld)?;
         stop_stale_processes(&self.config.rc_addr).await;
         self.find_out_dates().await;
 
@@ -4980,6 +5016,42 @@ mod tests {
             4: 0100007F:223D 0100007F:C000 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0\n";
         assert_eq!(listening_sockets(table.as_bytes(), 0x223D), ["111", "333"]);
         assert!(listening_sockets(&b""[..], 1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_rclone_that_is_too_old_is_refused_by_name() {
+        assert_eq!(
+            parse_rclone_version("rclone v1.60.1-DEV\n- os"),
+            Some((1, 60))
+        );
+        assert_eq!(parse_rclone_version("rclone v1.76.1"), Some((1, 76)));
+        assert_eq!(parse_rclone_version("rclone v2.0-beta"), Some((2, 0)));
+        assert_eq!(parse_rclone_version("something else"), None);
+
+        let dir = std::env::temp_dir().join(format!("mycloud_old_rclone_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (version, is_refused) in [("1.67.0", true), ("1.68.0", false)] {
+            let rclone = dir.join(format!("rclone-{version}"));
+            crate::config::write_file_atomic_0600(
+                &rclone,
+                &format!("#!/bin/sh\necho 'rclone v{version}'\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&rclone, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // While another test starts a program, a script that was just written can be busy for a moment
+            let mut checked = check_rclone_version(&rclone.to_string_lossy()).await;
+            for _ in 0..20 {
+                if checked.is_err() == is_refused {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+                checked = check_rclone_version(&rclone.to_string_lossy()).await;
+            }
+            assert_eq!(checked.is_err(), is_refused, "{version}: {checked:?}");
+        }
+        assert!(check_rclone_version("/nonexistent/rclone").await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2868,6 +2868,9 @@ impl IpcServer {
         let (existing_drive_cid, existing_drive_cs) =
             (&old_cfg.custom_client_id, &old_cfg.custom_client_secret);
         let uses_rclone = state.rclone_bin != "true";
+        if uses_rclone {
+            crate::process::check_rclone_version(&state.rclone_bin).await?;
+        }
         let is_elsewhere =
             old_cfg.rclone_remote != remote_name || old_cfg.rclone_root_prefix != root_prefix;
         if old_cfg.vault_initialized && uses_rclone && is_elsewhere {

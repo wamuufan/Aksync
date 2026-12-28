@@ -1842,6 +1842,11 @@ impl Language {
                     || clean.contains("already exists in Google Drive")
                 {
                     "Bu isimde bir kasa bulut depolamada zaten mevcut. Lütfen farklı bir kasa adı seçin veya mevcut kasayı kurtarın.".to_string()
+                } else if let Some((version, _)) = clean
+                    .split_once("rclone ")
+                    .and_then(|(_, rest)| rest.split_once(" is too old, AkSync needs "))
+                {
+                    format!("Kurulu rclone sürümü ({version}) çok eski. AkSync için 1.68 veya daha yenisi gerekir; rclone'u güncelleyin.")
                 } else if clean.contains("vault folder is missing in the cloud") {
                     "Kasa klasörü bulutta yok; büyük olasılıkla orada silindi, taşındı veya adı değiştirildi. Bu bilgisayarda hiçbir şey değiştirilmedi. Devam etmek için klasörü geri getirin.".to_string()
                 } else if clean.contains("Invalid master password") {

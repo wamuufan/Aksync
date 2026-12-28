@@ -3,7 +3,7 @@
 ## 1. Runtime Dependencies
 
 AkSync requires the following runtime packages on your system:
-- `rclone`
+- `rclone` 1.68 or newer (`rclone version`). Some distributions ship an older one, for example Ubuntu 24.04; get a current package from [rclone.org](https://rclone.org/downloads/) there.
 - `fuse3`
 - `libwebkit2gtk-4_1-0`
 - `libayatana-appindicator3-1`

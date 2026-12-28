@@ -15187,8 +15187,11 @@ mod tests {
         // A hard link with an entry of its own is a file like any other
         std::fs::hard_link(test.local("b.txt"), test.local("link.txt")).unwrap();
         assert_eq!(ListedName::of(&test.local("link.txt")), ListedName::Exact);
-        let similar = ListedName::Similar("b.txt".to_string());
-        assert_eq!(ListedName::of(&test.local("B.txt")), similar);
+        // Which one of the two links it finds depends on the order in which the file system lists them
+        assert!(matches!(
+            ListedName::of(&test.local("B.txt")),
+            ListedName::Similar(_)
+        ));
         UNLISTED.with_borrow_mut(BTreeMap::clear);
         test.clean_up();
     }
