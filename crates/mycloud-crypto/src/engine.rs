@@ -203,6 +203,7 @@ pub struct CryptoEngine {
     k_name: [u8; KEY_SIZE],
     k_name_mac: [u8; KEY_SIZE],
     k_canary: [u8; KEY_SIZE],
+    k_dir_id: [u8; KEY_SIZE],
 }
 
 impl CryptoEngine {
@@ -213,6 +214,7 @@ impl CryptoEngine {
         let k_name = derive_subkey(&master_key, b"aksync-v3-name");
         let k_name_mac = derive_subkey(&master_key, b"aksync-subkey-name-mac-v3");
         let k_canary = derive_subkey(&master_key, b"aksync-v3-canary");
+        let k_dir_id = derive_subkey(&master_key, b"aksync-v3-dir-id");
 
         Self {
             master_key,
@@ -221,6 +223,7 @@ impl CryptoEngine {
             k_name,
             k_name_mac,
             k_canary,
+            k_dir_id,
         }
     }
 
@@ -271,21 +274,46 @@ impl CryptoEngine {
 
     /// Creates a 64-byte Format v3 file header with a freshly generated random file_id.
     pub fn create_v3_header(&self) -> ([u8; HEADER_SIZE_V3], [u8; FILE_ID_SIZE]) {
+        let mut file_id = [0u8; FILE_ID_SIZE];
+        rand::rngs::OsRng.fill_bytes(&mut file_id);
+        (self.create_v3_header_for(&file_id), file_id)
+    }
+
+    /// Creates the 64-byte Format v3 header of a given id. The same id always gives the same bytes.
+    pub fn create_v3_header_for(&self, file_id: &[u8; FILE_ID_SIZE]) -> [u8; HEADER_SIZE_V3] {
         let mut header = [0u8; HEADER_SIZE_V3];
         header[0..4].copy_from_slice(MAGIC_V3);
         header[4] = VERSION_V3;
         header[5..8].copy_from_slice(&[0, 0, 0]);
-
-        let mut file_id = [0u8; FILE_ID_SIZE];
-        rand::rngs::OsRng.fill_bytes(&mut file_id);
-        header[8..32].copy_from_slice(&file_id);
+        header[8..32].copy_from_slice(file_id);
 
         let mut mac = <Blake2bMac512 as Mac>::new_from_slice(&self.k_hdr).expect("valid key len");
         mac.update(&header[0..32]);
         let tag = mac.finalize().into_bytes();
         header[32..64].copy_from_slice(&tag[0..HEADER_TAG_SIZE]);
 
-        (header, file_id)
+        header
+    }
+
+    /// Derives the identity of a new directory from the identity of its parent and its plaintext name, so
+    /// that two devices creating the same directory at the same time agree on it.
+    pub fn derive_dir_id(
+        &self,
+        parent_id: &[u8; FILE_ID_SIZE],
+        plain_name: &str,
+    ) -> [u8; FILE_ID_SIZE] {
+        let mut mac =
+            <Blake2bMac512 as Mac>::new_from_slice(&self.k_dir_id).expect("valid key len");
+        mac.update(b"aksync-dir-id-v3:");
+        for part in [parent_id.as_slice(), plain_name.as_bytes()] {
+            mac.update(&(part.len() as u64).to_le_bytes());
+            mac.update(part);
+        }
+        let hash = mac.finalize().into_bytes();
+
+        let mut dir_id = [0u8; FILE_ID_SIZE];
+        dir_id.copy_from_slice(&hash[..FILE_ID_SIZE]);
+        dir_id
     }
 
     /// Verifies a 64-byte Format v3 header in constant-time and extracts the authenticated file_id.
@@ -523,6 +551,7 @@ impl Drop for CryptoEngine {
         self.k_name.zeroize();
         self.k_name_mac.zeroize();
         self.k_canary.zeroize();
+        self.k_dir_id.zeroize();
     }
 }
 
@@ -552,6 +581,40 @@ mod tests {
         // Different engine key cannot verify
         let other_engine = CryptoEngine::from_key([0x43; 32]);
         assert!(other_engine.verify_v3_header(&header).is_err());
+    }
+
+    #[test]
+    fn test_derived_dir_id_depends_on_key_parent_and_name() {
+        let engine = CryptoEngine::from_key([0x42; 32]);
+        let parent = [0x11; FILE_ID_SIZE];
+        let id = engine.derive_dir_id(&parent, "docs");
+        assert_eq!(
+            id,
+            CryptoEngine::from_key([0x42; 32]).derive_dir_id(&parent, "docs")
+        );
+
+        let other_key = CryptoEngine::from_key([0x43; 32]);
+        assert_ne!(id, other_key.derive_dir_id(&parent, "docs"));
+        assert_ne!(id, engine.derive_dir_id(&[0x12; FILE_ID_SIZE], "docs"));
+        assert_ne!(id, engine.derive_dir_id(&parent, "Docs"));
+
+        // "a" then "bc" is another directory than "ab" then "c", and the parent does not run into the name
+        let nested =
+            |outer, inner| engine.derive_dir_id(&engine.derive_dir_id(&parent, outer), inner);
+        assert_ne!(nested("a", "bc"), nested("ab", "c"));
+        assert_ne!(
+            engine.derive_dir_id(&[b'a'; FILE_ID_SIZE], "bc"),
+            engine.derive_dir_id(&[b'a'; FILE_ID_SIZE], "abc")
+        );
+    }
+
+    #[test]
+    fn test_header_of_a_derived_dir_id_is_valid_and_reproducible() {
+        let engine = CryptoEngine::from_key([0x42; 32]);
+        let id = engine.derive_dir_id(&[0x11; FILE_ID_SIZE], "docs");
+        let header = engine.create_v3_header_for(&id);
+        assert_eq!(engine.verify_v3_header(&header).unwrap(), id);
+        assert_eq!(header, engine.create_v3_header_for(&id));
     }
 
     #[test]

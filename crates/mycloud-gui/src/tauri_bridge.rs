@@ -14,6 +14,40 @@ pub enum SyncState {
     Offline,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SyncSummary {
+    pub pending_files: u64,
+    pub pending_bytes: u64,
+    pub problems: u64,
+    pub skipped: u64,
+    pub cloud_unreachable: bool,
+    pub last_complete_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncIssueEntry {
+    pub scope: String,
+    pub folder: String,
+    #[serde(default)]
+    pub path: String,
+    pub code: String,
+    #[serde(default)]
+    pub count: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SyncDetailsPayload {
+    #[serde(default)]
+    pub summary: SyncSummary,
+    #[serde(default)]
+    pub problems: Vec<SyncIssueEntry>,
+    #[serde(default)]
+    pub skipped: Vec<SyncIssueEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatusPayload {
     pub state: SyncState,
@@ -21,6 +55,8 @@ pub struct DaemonStatusPayload {
     pub fuse_pid: Option<u32>,
     pub raw_mount_path: String,
     pub target_mount_path: String,
+    #[serde(default)]
+    pub sync: Option<SyncSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +276,31 @@ pub async fn get_transfer_stats() -> TransferStats {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrayLabels {
+    pub open_window: String,
+    pub hide_window: String,
+    pub open_folder: String,
+    pub sync_now: String,
+    pub pause: String,
+    pub resume: String,
+    pub quit: String,
+}
+
+#[derive(Serialize)]
+struct SetTrayLabelsArgs {
+    labels: TrayLabels,
+}
+
+pub async fn set_tray_labels(labels: TrayLabels) -> Result<(), String> {
+    let args = serde_wasm_bindgen::to_value(&SetTrayLabelsArgs { labels })
+        .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    match tauri_invoke("set_tray_labels", args).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
 pub async fn toggle_pause(paused: bool) -> Result<String, String> {
     let args = serde_wasm_bindgen::to_value(&TogglePauseArgs { paused })
         .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
@@ -311,6 +372,8 @@ pub struct SyncFolderInfo {
     pub abs_path: String,
     pub selected: bool,
     pub icon: String,
+    #[serde(default)]
+    pub upload_only: bool,
 }
 
 #[derive(Serialize)]
@@ -318,11 +381,12 @@ struct SetSyncFoldersArgs {
     folders: Vec<String>,
 }
 
-pub async fn get_sync_folders() -> Vec<SyncFolderInfo> {
+pub async fn get_sync_folders() -> Result<Vec<SyncFolderInfo>, String> {
     let empty_args = JsValue::from_str("{}");
     match tauri_invoke("get_sync_folders", empty_args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val).unwrap_or_default(),
-        Err(_) => Vec::new(),
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse sync folders: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
     }
 }
 
@@ -341,6 +405,8 @@ pub struct CustomSyncFolder {
     pub alias: String,
     pub local_path: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub upload_only: bool,
 }
 
 #[derive(Serialize)]
@@ -363,11 +429,20 @@ struct RemoveCustomSyncFolderArgs {
     alias: String,
 }
 
-pub async fn get_custom_sync_folders() -> Vec<CustomSyncFolder> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetUploadOnlyArgs {
+    scope: String,
+    folder: String,
+    upload_only: bool,
+}
+
+pub async fn get_custom_sync_folders() -> Result<Vec<CustomSyncFolder>, String> {
     let empty_args = JsValue::from_str("{}");
     match tauri_invoke("get_custom_sync_folders", empty_args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val).unwrap_or_default(),
-        Err(_) => Vec::new(),
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse custom sync folders: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
     }
 }
 
@@ -407,6 +482,24 @@ pub async fn remove_custom_sync_folder(alias: String) -> Result<Vec<CustomSyncFo
     }
 }
 
+pub async fn set_upload_only(
+    scope: String,
+    folder: String,
+    upload_only: bool,
+) -> Result<String, String> {
+    let args = serde_wasm_bindgen::to_value(&SetUploadOnlyArgs {
+        scope,
+        folder,
+        upload_only,
+    })
+    .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    match tauri_invoke("set_upload_only", args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse response: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
+}
+
 pub async fn pick_local_folder() -> Result<Option<String>, String> {
     let empty_args = JsValue::from_str("{}");
     match tauri_invoke("pick_local_folder", empty_args).await {
@@ -421,11 +514,12 @@ struct SetSyncHiddenFilesArgs {
     enabled: bool,
 }
 
-pub async fn get_sync_hidden_files() -> bool {
+pub async fn get_sync_hidden_files() -> Result<bool, String> {
     let empty_args = JsValue::from_str("{}");
     match tauri_invoke("get_sync_hidden_files", empty_args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val).unwrap_or(false),
-        Err(_) => false,
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse sync hidden files setting: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
     }
 }
 
@@ -723,6 +817,19 @@ pub struct SyncActivityEntry {
     pub rel_path: String,
     pub size_bytes: u64,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub count: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+pub async fn get_sync_details() -> Result<SyncDetailsPayload, String> {
+    let empty_args = JsValue::from_str("{}");
+    match tauri_invoke("get_sync_details", empty_args).await {
+        Ok(js_val) => serde_wasm_bindgen::from_value(js_val)
+            .map_err(|e| format!("Failed to parse sync details: {e}")),
+        Err(e) => Err(js_error_to_string(e)),
+    }
 }
 
 pub async fn get_sync_activity() -> Result<Vec<SyncActivityEntry>, String> {

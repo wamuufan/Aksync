@@ -37,10 +37,33 @@ pub fn is_longname_sidecar(raw_name: &str) -> bool {
     raw_name.starts_with(LONGNAME_PREFIX) && raw_name.ends_with(LONGNAME_SUFFIX)
 }
 
+/// Returns the name for a sidecar that is still being written. `unique` tells several of them apart.
+pub fn longname_sidecar_tmp(sidecar_name: &str, unique: &str) -> String {
+    format!(".{sidecar_name}.tmp.{unique}")
+}
+
+/// Checks if a raw filename matches a sidecar that was never finished (.AKS_LN_... with .name.tmp.<unique> suffix).
+pub fn is_longname_sidecar_tmp(raw_name: &str) -> bool {
+    raw_name
+        .strip_prefix('.')
+        .and_then(|name| name.split_once(".tmp."))
+        .is_some_and(|(sidecar, _)| is_longname_sidecar(sidecar))
+}
+
 /// Returns the sidecar filename corresponding to a short raw longname file (e.g., "AKS_LN_...name").
 #[inline]
 pub fn longname_sidecar_for(short_raw_name: &str) -> String {
     format!("{}{}", short_raw_name, LONGNAME_SUFFIX)
+}
+
+/// Returns true if a raw name has the shape of an encrypted file name (long-name hash or Base32 ciphertext).
+pub fn looks_encrypted(raw_name: &str) -> bool {
+    // Shortest ciphertext name: 24-byte nonce + 16-byte tag + 1 byte = 66 Base32 characters
+    is_longname_file(raw_name)
+        || (raw_name.len() >= 66
+            && raw_name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)))
 }
 
 /// Encrypts a plaintext filename or directory name using XChaCha20-Poly1305 with k_name
@@ -208,6 +231,23 @@ mod tests {
         assert_eq!(sidecar, format!("{}{}", short, LONGNAME_SUFFIX));
         assert!(is_longname_sidecar(&sidecar));
         assert!(!is_longname_file(&sidecar));
+
+        let unfinished = longname_sidecar_tmp(&sidecar, "1234.5678");
+        assert_eq!(unfinished, format!(".{sidecar}.tmp.1234.5678"));
+        assert!(is_longname_sidecar_tmp(&unfinished));
+        for name in [&sidecar, &short, ".AKS_LN_X.tmp.1", ".notes.name.tmp.1"] {
+            assert!(!is_longname_sidecar_tmp(name), "{name}");
+        }
+        for (name, expected) in [
+            (short.as_str(), true),
+            (&"A".repeat(66), true),
+            (&"A".repeat(65), false),
+            (&"a".repeat(66), false),
+            (DIRIV_FILENAME, false),
+            (sidecar.as_str(), false),
+        ] {
+            assert_eq!(looks_encrypted(name), expected, "{name}");
+        }
 
         // Deterministic hash check
         let short2 = hash_long_cipher_name(&long_cipher);

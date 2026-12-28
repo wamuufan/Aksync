@@ -1,6 +1,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -238,6 +239,7 @@ pub struct NetworkSettingsPayload {
 #[serde(tag = "cmd", content = "data")]
 pub enum IpcCommand {
     GetStatus,
+    GetSyncDetails,
     CheckSetupStatus,
     GetTransferStats,
     GetSyncFolders,
@@ -253,6 +255,14 @@ pub enum IpcCommand {
     },
     RemoveCustomSyncFolder {
         alias: String,
+    },
+    /// Chooses whether a folder is only uploaded, or synced in both directions
+    SetUploadOnly {
+        /// `home` or `custom`
+        scope: String,
+        /// Relative path of a home folder or alias of a custom one
+        folder: String,
+        upload_only: bool,
     },
     GetSyncHiddenFiles,
     SetSyncHiddenFiles(bool),
@@ -284,6 +294,29 @@ pub enum IpcCommand {
     Shutdown,
 }
 
+impl IpcCommand {
+    /// Returns true for commands that change nothing and are still answered during a shutdown.
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::GetStatus
+                | Self::GetSyncDetails
+                | Self::CheckSetupStatus
+                | Self::GetTransferStats
+                | Self::GetSyncFolders
+                | Self::GetCustomSyncFolders
+                | Self::GetSyncHiddenFiles
+                | Self::GetDriveApiCredentials
+                | Self::GetStorageSafetySettings
+                | Self::GetNetworkSettings
+                | Self::GetTrashStats
+                | Self::GetSyncActivity
+                | Self::GetCloudProviderStatus
+                | Self::Shutdown
+        )
+    }
+}
+
 /// IPC responses sent back to clients
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", content = "data")]
@@ -294,7 +327,10 @@ pub enum IpcResponse {
         fuse_pid: Option<u32>,
         raw_mount_path: String,
         target_mount_path: String,
+        #[serde(default)]
+        sync: crate::home_sync::SyncSummary,
     },
+    SyncDetails(crate::home_sync::SyncDetails),
     SetupStatus(SetupStatusPayload),
     TransferStats(TransferStatsPayload),
     SyncFolders(Vec<crate::home_sync::SyncFolderInfo>),
@@ -313,10 +349,42 @@ pub enum IpcResponse {
 
 pub const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 
+/// The socket file that this daemon has created
+#[derive(Debug)]
+pub struct BoundSocket {
+    path: PathBuf,
+    /// Device and inode, which tell it apart from the socket of a newer daemon at the same path
+    id: (u64, u64),
+}
+
+impl BoundSocket {
+    fn new(path: PathBuf) -> std::io::Result<Self> {
+        Ok(Self {
+            id: Self::id_of(&path)?,
+            path,
+        })
+    }
+
+    fn id_of(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+    }
+
+    fn remove(self) {
+        if Self::id_of(&self.path).is_ok_and(|id| id == self.id) {
+            if let Err(e) = std::fs::remove_file(&self.path) {
+                warn!("Could not remove the socket {:?}: {}", self.path, e);
+            }
+        }
+    }
+}
+
 /// Shared state accessible by the IPC server
 #[derive(Debug)]
 pub struct DaemonSharedState {
     pub sync_state: watch::Sender<SyncState>,
+    /// Pending files and problems of the synced folders
+    pub sync_status: crate::home_sync::SyncStatusBoard,
     pub rclone_pid: Arc<RwLock<Option<u32>>>,
     pub fuse_pid: Arc<RwLock<Option<u32>>>,
     pub raw_mount_path: Arc<RwLock<PathBuf>>,
@@ -328,6 +396,14 @@ pub struct DaemonSharedState {
     pub rclone_bin: String,
     pub master_key: Arc<RwLock<Option<zeroize::Zeroizing<[u8; 32]>>>>,
     pub vault_init_lock: tokio::sync::Mutex<()>,
+    /// Held while the services of the vault are started or stopped, and while the storage is changed
+    pub services_lock: tokio::sync::Mutex<()>,
+    /// Whether any of these services runs, also one without a PID in the status
+    pub has_services: AtomicBool,
+    /// The socket file of this daemon, until it was removed
+    pub socket: std::sync::Mutex<Option<BoundSocket>>,
+    /// Set once by `begin_shutdown`, never cleared. Unlike `SyncState::Offline` nothing can overwrite it.
+    pub shutting_down: AtomicBool,
     pub optimizations: crate::config::OptimizationConfig,
     pub rc_addr: String,
     pub rc_user: String,
@@ -357,9 +433,61 @@ pub fn munlock_key_slice(key: &[u8; 32]) {
 pub fn munlock_key_slice(_key: &[u8; 32]) {}
 
 impl DaemonSharedState {
+    /// Removes the socket file of this daemon. The launcher takes it as a sign that a daemon is running. Open
+    /// connections go on.
+    fn remove_socket(&self) {
+        let socket = self
+            .socket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(socket) = socket {
+            socket.remove();
+        }
+    }
+
+    /// Makes the daemon refuse further work and wipes the vault key. The socket file goes first.
+    pub async fn begin_shutdown(&self) {
+        self.remove_socket();
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.sync_status.clear();
+        self.sync_state.send_replace(SyncState::Offline);
+        crate::home_sync::cancel_active_home_sync();
+        self.set_master_key(None).await;
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Publishes a new state, unless the daemon is shutting down.
+    pub fn set_sync_state(&self, next: SyncState) {
+        match next {
+            // The vault is closed, or it was opened again and may be another one
+            SyncState::Locked | SyncState::SetupRequired | SyncState::Connecting => {
+                self.sync_status.clear();
+            }
+            SyncState::Idle
+            | SyncState::Syncing
+            | SyncState::Paused
+            | SyncState::Error(_)
+            | SyncState::Offline => {}
+        }
+        self.sync_state.send_if_modified(|current| {
+            // Checked under the lock of the channel: `Offline` is published after the flag is set
+            if self.is_shutting_down() {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
     /// Replaces the vault key in memory, keeping the current one out of swap and wiping the old one.
+    /// A daemon that is shutting down takes no new key, e.g. from an unlock that was still running.
     pub async fn set_master_key(&self, key: Option<zeroize::Zeroizing<[u8; 32]>>) {
         let mut guard = self.master_key.write().await;
+        let key = key.filter(|_| !self.is_shutting_down());
         if let Some(ref old) = *guard {
             munlock_key_slice(old);
         }
@@ -371,7 +499,7 @@ impl DaemonSharedState {
 
     /// Changes the configuration and saves it. If `change` or saving fails, nothing changes in memory
     /// either. The lock is held throughout, so that concurrent commands cannot overwrite each other.
-    async fn update_config<T>(
+    pub(crate) async fn update_config<T>(
         &self,
         change: impl FnOnce(&mut DaemonConfig) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -386,6 +514,45 @@ impl DaemonSharedState {
         *cfg = next;
         Ok(value)
     }
+}
+
+/// Marks a folder that becomes selected, before the configuration is saved: files that were deleted here while
+/// it was not selected must not be deleted in the vault.
+fn mark_selected(manifest_path: &std::path::Path) -> Result<(), String> {
+    crate::home_sync::mark_selected_again(manifest_path)
+        .map_err(|e| format!("Could not prepare the folder for syncing: {e}"))
+}
+
+/// Stops a running cycle after a folder was deselected. The user may delete its files now, which must not look
+/// like a deletion in the vault. The next cycle syncs the other folders.
+fn set_upload_only(
+    cfg: &mut DaemonConfig,
+    scope: &str,
+    folder: &str,
+    upload_only: bool,
+) -> Result<(), String> {
+    match scope {
+        "home" if crate::home_sync::is_valid_sync_folder_rel_path(folder) => {
+            cfg.upload_only_folders.retain(|known| known != folder);
+            if upload_only {
+                cfg.upload_only_folders.push(folder.to_string());
+            }
+            Ok(())
+        }
+        "custom" => {
+            let mut folders = cfg.custom_sync_folders.iter_mut();
+            let custom = folders
+                .find(|custom| custom.alias == folder)
+                .ok_or_else(|| format!("Custom sync folder '{folder}' not found"))?;
+            custom.upload_only = upload_only;
+            Ok(())
+        }
+        _ => Err(format!("Unknown sync folder '{scope}/{folder}'")),
+    }
+}
+
+fn cancel_cycle_with_old_folders() {
+    crate::home_sync::note_deselection();
 }
 
 /// Runs a non-interactive rclone command and gives up after `timeout_secs`.
@@ -414,48 +581,103 @@ async fn is_vault_unlocked(state: &Arc<DaemonSharedState>) -> bool {
         && !matches!(current, SyncState::Locked | SyncState::SetupRequired)
 }
 
-/// Starts a sync cycle with the current settings in the background. It ends at once if another one is
-/// running or the vault is locked or paused.
-pub async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
-    let (selected, custom_folders, sync_hidden, safety_policy) = {
+/// The settings of one sync cycle
+struct SyncJob {
+    state: Arc<DaemonSharedState>,
+    selected: Vec<String>,
+    custom_folders: Vec<crate::config::CustomSyncFolder>,
+    upload_only: std::collections::BTreeSet<crate::home_sync::FolderKey>,
+    sync_hidden: bool,
+    safety_policy: crate::home_sync::SyncSafetyPolicy,
+    /// The number of deselections before these settings were read
+    selection: u64,
+}
+
+impl SyncJob {
+    /// Reads the current settings; `None` if no folder is selected.
+    async fn new(state: &Arc<DaemonSharedState>) -> Option<Self> {
+        // Before the settings: a folder that is deselected from now on stops this cycle
+        let selection = crate::home_sync::deselections();
         let cfg = state.daemon_config.read().await;
-        (
-            cfg.selected_sync_folders.clone(),
-            cfg.custom_sync_folders.clone(),
-            cfg.sync_hidden_files,
-            crate::home_sync::SyncSafetyPolicy {
+        select_folders(state, &cfg);
+        if cfg.selected_sync_folders.is_empty()
+            && !cfg.custom_sync_folders.iter().any(|c| c.enabled)
+        {
+            return None;
+        }
+        Some(Self {
+            state: Arc::clone(state),
+            selected: cfg.selected_sync_folders.clone(),
+            custom_folders: cfg.custom_sync_folders.clone(),
+            upload_only: crate::home_sync::folder_keys(
+                &cfg.upload_only_folders,
+                cfg.custom_sync_folders.iter().filter(|c| c.upload_only),
+            ),
+            sync_hidden: cfg.sync_hidden_files,
+            safety_policy: crate::home_sync::SyncSafetyPolicy {
                 trash_retention_days: cfg.trash_retention_days,
                 trash_max_size_mb: cfg.trash_max_size_mb,
                 max_delete_threshold: cfg.max_delete_threshold,
             },
-        )
-    };
-    if selected.is_empty() && !custom_folders.iter().any(|c| c.enabled) {
-        return;
+            selection,
+        })
     }
-    let rclone_bin = state.rclone_bin.clone();
-    let target_mount_path = state.target_mount_path.clone();
-    let raw_mount_path = state.raw_mount_path.read().await.clone();
-    let sync_state = state.sync_state.clone();
-    let rc_addr = state.rc_addr.clone();
-    let rc_user = state.rc_user.clone();
-    let rc_pass = state.rc_pass.clone();
-    tokio::spawn(async move {
+
+    async fn run(self) {
+        let state = &self.state;
+        let raw_mount_path = state.raw_mount_path.read().await.clone();
+        // An error is logged and becomes part of the published state
         let _ = crate::home_sync::execute_home_sync_with_state(
-            &sync_state,
-            &rclone_bin,
-            &target_mount_path,
+            &state.sync_state,
+            &state.sync_status,
+            &state.rclone_bin,
+            &state.target_mount_path,
             &raw_mount_path,
-            &selected,
-            &custom_folders,
-            sync_hidden,
-            &rc_addr,
-            &rc_user,
-            &rc_pass,
-            safety_policy,
+            &self.selected,
+            &self.custom_folders,
+            self.upload_only,
+            self.sync_hidden,
+            &state.rc_addr,
+            &state.rc_user,
+            &state.rc_pass,
+            self.safety_policy,
+            self.selection,
         )
         .await;
-    });
+    }
+}
+
+/// Tells the status which folders are selected, so that it forgets the others. The caller holds the lock of the
+/// configuration, so that the newest selection comes last.
+fn select_folders(state: &DaemonSharedState, cfg: &DaemonConfig) {
+    let custom = cfg.custom_sync_folders.iter().filter(|c| c.enabled);
+    let selection = crate::home_sync::folder_keys(&cfg.selected_sync_folders, custom);
+    state.sync_status.select(selection);
+}
+
+/// Runs a sync cycle with the current settings and returns when it has ended. That is at once if another one is
+/// running or the vault is locked or paused.
+pub async fn run_sync_from_state(state: &Arc<DaemonSharedState>) {
+    if let Some(job) = SyncJob::new(state).await {
+        job.run().await;
+    }
+}
+
+/// Takes the uploads that are recorded as not confirmed into the status, for the time without a sync cycle.
+pub async fn report_recorded_uploads(state: &Arc<DaemonSharedState>) {
+    if let Some(job) = SyncJob::new(state).await {
+        let custom = job.custom_folders.iter().filter(|c| c.enabled);
+        let folders = crate::home_sync::folder_keys(&job.selected, custom);
+        let vault = &state.target_mount_path;
+        crate::home_sync::report_recorded_uploads(&state.sync_status, vault, folders).await;
+    }
+}
+
+/// Like `run_sync_from_state`, but in the background
+pub async fn spawn_sync_from_state(state: &Arc<DaemonSharedState>) {
+    if let Some(job) = SyncJob::new(state).await {
+        tokio::spawn(job.run());
+    }
 }
 
 /// Generates a random 32-character alphanumeric secret
@@ -468,11 +690,44 @@ pub fn generate_random_token() -> String {
         .collect()
 }
 
-const VAULT_METADATA_FILENAME: &str = ".aksync_vault.json";
+use crate::process::{VAULT_IDENTITY_FILE, VAULT_METADATA_FILE as VAULT_METADATA_FILENAME};
+use crate::vault_identity::{StoredIdentity, VaultIdentity};
+
+/// How long to wait for an answer that only shows whether a storage works
+const STORAGE_ANSWER_SECS: u64 = 20;
+
+/// Finds the directories below `cache_part` where rclone keeps files of `root` on a remote, whatever options it was
+/// started with. `name` is what rclone calls the remote.
+fn dirs_of_remote(
+    cache_part: &std::path::Path,
+    name: &str,
+    root: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    let name = name.split_once('{').map_or(name, |(name, _)| name);
+    let entries = match std::fs::read_dir(cache_part) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?.file_name();
+        let is_of_remote = entry.to_str().is_some_and(|entry| {
+            let rest = entry.strip_prefix(name);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('{') && rest.ends_with('}'))
+        });
+        if is_of_remote {
+            dirs.push(cache_part.join(entry).join(root.trim_start_matches('/')));
+        }
+    }
+    Ok(dirs)
+}
 
 /// Access to the vault folders on an rclone remote
 struct CloudStorage {
     rclone_bin: String,
+    /// The rclone configuration that has the remote, if not the user's own one
+    config: Option<PathBuf>,
     remote: String,
     root_prefix: Option<String>,
 }
@@ -482,9 +737,142 @@ impl CloudStorage {
         crate::process::format_remote_spec(&self.remote, self.root_prefix.as_deref(), Some(subpath))
     }
 
-    fn metadata_spec(&self, vault_name: &str) -> String {
+    fn vault_file_spec(&self, vault_name: &str, file: &str) -> String {
         let vault_path = crate::process::get_remote_vault_path(vault_name);
-        self.spec(&format!("{vault_path}/{VAULT_METADATA_FILENAME}"))
+        self.spec(&format!("{vault_path}/{file}"))
+    }
+
+    fn metadata_spec(&self, vault_name: &str) -> String {
+        self.vault_file_spec(vault_name, VAULT_METADATA_FILENAME)
+    }
+
+    async fn rclone(
+        &self,
+        args: &[&str],
+        timeout_secs: u64,
+    ) -> Result<std::process::Output, String> {
+        let config = self.config.as_ref().map(|path| path.to_string_lossy());
+        let mut args = args.to_vec();
+        if let Some(config) = &config {
+            args.extend(["--config", config]);
+        }
+        run_rclone(&self.rclone_bin, &args, timeout_secs).await
+    }
+
+    /// Returns true if the storage answers at the moment. A folder that is missing is an answer, too.
+    async fn answers(&self, vault_name: &str) -> bool {
+        let spec = self.spec(&crate::process::get_remote_vault_path(vault_name));
+        let args = [
+            "lsf",
+            "--max-depth",
+            "1",
+            "--retries",
+            "1",
+            "--low-level-retries",
+            "2",
+            &spec,
+        ];
+        self.rclone(&args, STORAGE_ANSWER_SECS)
+            .await
+            .is_ok_and(|out| {
+                matches!(out.status.code(), Some(0))
+                    || out.status.code() == Some(RCLONE_EXIT_DIR_NOT_FOUND)
+            })
+    }
+
+    /// Looks for the identity file of a vault. Returns `None` if it certainly does not exist.
+    async fn stored_identity(&self, vault_name: &str) -> Result<Option<StoredIdentity>, String> {
+        let spec = self.vault_file_spec(vault_name, VAULT_IDENTITY_FILE);
+        let out = self.rclone(&["lsjson", "--stat", &spec], 60).await?;
+        if out.status.code() == Some(RCLONE_EXIT_DIR_NOT_FOUND) {
+            return Ok(None);
+        }
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let item = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+        StoredIdentity::parse(&item).map(Some)
+    }
+
+    async fn fetch_identity(&self, vault_name: &str) -> Result<Vec<u8>, String> {
+        let spec = self.vault_file_spec(vault_name, VAULT_IDENTITY_FILE);
+        let out = self.rclone(&["cat", &spec], 60).await?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    /// Finds the directories with the notes of rclone about its cached files of the vault. They do not depend on a
+    /// running rclone. There can be several: rclone adds a hash of the options to the name of the remote, for example
+    /// `aksync_drive{atwem}`, and the options may have been others before.
+    async fn vault_cache_notes(
+        &self,
+        vault_name: &str,
+        storage_id: Option<&str>,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        let Some(cache) = crate::process::vault_cache_dir(storage_id) else {
+            return Ok(Vec::new());
+        };
+        let notes = cache.join("vfsMeta");
+        let vault_path = crate::process::get_remote_vault_path(vault_name);
+        // An alias keeps its files under the name of the remote that it stands for
+        let fs = format!("fs={}", self.spec(&vault_path));
+        let args = ["rc", "--loopback", "operations/fsinfo", &fs];
+        let info = match self.rclone(&args, STORAGE_ANSWER_SECS).await {
+            Ok(out) if out.status.success() => {
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let field = |name: &str| Some(info.as_ref()?.get(name)?.as_str()?.to_string());
+        let (name, root) = field("Name").zip(field("Root")).unwrap_or_else(|| {
+            let spec = self.spec(&vault_path);
+            let (name, root) = spec.split_once(':').unwrap_or((&spec, ""));
+            (name.to_string(), root.to_string())
+        });
+        dirs_of_remote(&notes, &name, &root)
+    }
+
+    /// Sets aside the uploads that an earlier vault with the name of a new one has left in the cache of rclone. They
+    /// would end up in the new vault, which could not be read then.
+    async fn set_aside_leftovers(
+        &self,
+        vault_name: &str,
+        storage_id: Option<&str>,
+    ) -> Result<(), String> {
+        let failed = |e| format!("Could not set aside the uploads of an earlier vault: {e}");
+        let Some(cache) = crate::process::vault_cache_dir(storage_id) else {
+            return Ok(());
+        };
+        let all_notes = self
+            .vault_cache_notes(vault_name, storage_id)
+            .await
+            .map_err(failed)?;
+        let set_aside = move |notes: PathBuf| -> std::io::Result<()> {
+            if crate::process::cached_uploads(&notes)?.is_empty() {
+                return Ok(());
+            }
+            let vault_dir = notes.strip_prefix(cache.join("vfsMeta")).ok();
+            let files = vault_dir.map(|dir| cache.join("vfs").join(dir));
+            let suffix = format!("replaced-{}", new_storage_id());
+            // The notes first: without them rclone uploads nothing
+            for dir in std::iter::once(notes).chain(files) {
+                let mut name = dir.file_name().unwrap_or_default().to_os_string();
+                name.push(format!(".{suffix}"));
+                warn!("Setting aside the uploads that an earlier vault has left: {dir:?} becomes {name:?}");
+                match std::fs::rename(&dir, dir.with_file_name(name)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    Ok(()) | Err(_) => {}
+                }
+            }
+            Ok(())
+        };
+        tokio::task::spawn_blocking(move || all_notes.into_iter().try_for_each(set_aside))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            .map_err(failed)
     }
 
     /// Lists the entries of a folder. A folder that does not exist is empty; any other failure is an error.
@@ -494,7 +882,7 @@ impl CloudStorage {
         if dirs_only {
             args.push("--dirs-only");
         }
-        let out = run_rclone(&self.rclone_bin, &args, 60).await?;
+        let out = self.rclone(&args, 60).await?;
         if out.status.code() == Some(RCLONE_EXIT_DIR_NOT_FOUND) {
             return Ok(Vec::new());
         }
@@ -510,7 +898,7 @@ impl CloudStorage {
 
     async fn fetch_metadata(&self, vault_name: &str) -> Result<CloudVaultMetadata, String> {
         let spec = self.metadata_spec(vault_name);
-        let out = run_rclone(&self.rclone_bin, &["cat", &spec], 60).await?;
+        let out = self.rclone(&["cat", &spec], 60).await?;
         if !out.status.success() {
             return Err(format!(
                 "Cloud vault metadata not found or inaccessible: {}",
@@ -547,12 +935,34 @@ impl CloudStorage {
         crate::process::write_file_atomic_0600(&tmp_path, &json).map_err(|e| e.to_string())?;
 
         info!("Uploading cloud vault metadata to '{}'", spec);
-        let result = run_rclone(
-            &self.rclone_bin,
-            &["copyto", &tmp_path.to_string_lossy(), &spec],
-            90,
-        )
-        .await;
+        let result = self
+            .rclone(&["copyto", &tmp_path.to_string_lossy(), &spec], 90)
+            .await;
+        let _ = std::fs::remove_file(&tmp_path);
+        let out = result?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    /// Uploads the identity file of a vault. Never replaces one.
+    async fn upload_identity(
+        &self,
+        vault_name: &str,
+        identity: &VaultIdentity,
+    ) -> Result<(), String> {
+        let spec = self.vault_file_spec(vault_name, VAULT_IDENTITY_FILE);
+        let tmp_path = crate::process::expand_cache_dir("meta_tmp")
+            .join(format!("identity_{}", generate_random_token()));
+        std::fs::write(&tmp_path, identity.content()).map_err(|e| e.to_string())?;
+        info!("Uploading the vault identity to '{}'", spec);
+        let source = tmp_path.to_string_lossy();
+        let result = self
+            .rclone(&["copyto", "--ignore-existing", &source, &spec], 90)
+            .await;
+        // Best effort: it lies in memory and is no secret
         let _ = std::fs::remove_file(&tmp_path);
         let out = result?;
         if out.status.success() {
@@ -565,11 +975,77 @@ impl CloudStorage {
     /// Takes back the metadata of a vault whose creation failed, so that its name can be used again.
     async fn discard_metadata(&self, vault_name: &str) {
         let spec = self.metadata_spec(vault_name);
-        if let Err(e) = run_rclone(&self.rclone_bin, &["deletefile", &spec], 30).await {
+        if let Err(e) = self.rclone(&["deletefile", &spec], 30).await {
             warn!("Could not remove unused vault metadata '{}': {}", spec, e);
         }
     }
 }
+
+/// A copy of `rclone.conf` in which a remote is set up and tried out. The real file, which running rclone processes
+/// read again when their login expires, gets the remote only when everything else is ready for it.
+struct StagedRcloneConfig {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl StagedRcloneConfig {
+    fn new(content: &str) -> Result<Self, String> {
+        let dir = crate::process::expand_cache_dir("rclone_conf").join(generate_random_token());
+        let staged = Self {
+            path: dir.join("rclone.conf"),
+            dir,
+        };
+        crate::process::write_file_atomic_0600(&staged.path, content)
+            .map_err(|e| format!("Could not prepare the rclone configuration: {e}"))?;
+        Ok(staged)
+    }
+}
+
+impl Drop for StagedRcloneConfig {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            warn!("Could not remove {:?}: {}", self.dir, e);
+        }
+    }
+}
+
+/// Files that rclone has not uploaded to the storage that is about to be left
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LeftFiles {
+    count: usize,
+    /// The caches that hold them
+    caches: Vec<PathBuf>,
+}
+
+impl LeftFiles {
+    /// What the user has to know about them
+    fn notice(&self) -> Option<String> {
+        let caches: Vec<String> = self
+            .caches
+            .iter()
+            .map(|c| c.display().to_string())
+            .collect();
+        (self.count > 0).then(|| {
+            format!(
+                "{} files were not uploaded to the previous storage, which did not answer. They are kept in {}",
+                self.count,
+                caches.join(" and ")
+            )
+        })
+    }
+}
+
+pub(crate) const STORAGE_ID_LEN: usize = 12;
+
+/// Makes an ID for a storage that is configured from now on.
+fn new_storage_id() -> String {
+    let mut id = generate_random_token();
+    id.truncate(STORAGE_ID_LEN);
+    id
+}
+
+/// Limit for stopping the vault before its storage changes: the time that stopping may take, and a reserve
+const SWITCH_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Unix Domain Socket (UDS) Server for IPC communication
 pub struct IpcServer {
@@ -604,6 +1080,16 @@ impl IpcServer {
         let listener = UnixListener::bind(&self.socket_path)?;
         #[cfg(unix)]
         let _ = std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600));
+        let socket = BoundSocket::new(self.socket_path.clone())?;
+        *self
+            .shared_state
+            .socket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(socket);
+        if self.shared_state.is_shutting_down() {
+            // Told to stop before the socket was there
+            self.shared_state.remove_socket();
+        }
         info!("UDS IPC Server listening at {:?}", self.socket_path);
 
         loop {
@@ -630,10 +1116,8 @@ impl IpcServer {
             }
         }
 
-        // Clean up socket file on graceful exit
-        if self.socket_path.exists() {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
+        // Usually done already
+        self.shared_state.remove_socket();
 
         Ok(())
     }
@@ -688,6 +1172,9 @@ impl IpcServer {
             line.zeroize();
 
             let response = match command {
+                Ok(ref command) if state.is_shutting_down() && !command.is_read_only() => {
+                    IpcResponse::Err("AkSync is shutting down".to_string())
+                }
                 Ok(IpcCommand::GetStatus) => {
                     let current_state = state.sync_state.borrow().clone();
                     let r_pid = *state.rclone_pid.read().await;
@@ -699,7 +1186,11 @@ impl IpcServer {
                         fuse_pid: f_pid,
                         raw_mount_path: raw_path,
                         target_mount_path: state.target_mount_path.display().to_string(),
+                        sync: state.sync_status.summary(),
                     }
+                }
+                Ok(IpcCommand::GetSyncDetails) => {
+                    IpcResponse::SyncDetails(state.sync_status.details())
                 }
                 Ok(IpcCommand::CheckSetupStatus) => {
                     let cfg = state.daemon_config.read().await;
@@ -720,11 +1211,14 @@ impl IpcServer {
                     IpcResponse::TransferStats(stats)
                 }
                 Ok(IpcCommand::GetSyncFolders) => {
-                    let selected = {
+                    let (selected, upload_only) = {
                         let cfg = state.daemon_config.read().await;
-                        cfg.selected_sync_folders.clone()
+                        (
+                            cfg.selected_sync_folders.clone(),
+                            cfg.upload_only_folders.clone(),
+                        )
                     };
-                    let folders = crate::home_sync::get_user_home_folders(&selected);
+                    let folders = crate::home_sync::get_user_home_folders(&selected, &upload_only);
                     IpcResponse::SyncFolders(folders)
                 }
                 Ok(IpcCommand::SetSyncFolders(folders)) => {
@@ -732,23 +1226,34 @@ impl IpcServer {
                         .into_iter()
                         .filter(|f| crate::home_sync::is_valid_sync_folder_rel_path(f))
                         .collect();
+                    let vault = &state.target_mount_path;
                     let saved = state
                         .update_config(|cfg| {
-                            for folder in &sanitized_folders {
-                                if !cfg.selected_sync_folders.contains(folder) {
-                                    crate::home_sync::check_home_folder_overlap(
-                                        folder,
-                                        &sanitized_folders,
-                                        &cfg.custom_sync_folders,
-                                    )?;
-                                }
+                            let is_new =
+                                |folder: &&String| !cfg.selected_sync_folders.contains(folder);
+                            for folder in sanitized_folders.iter().filter(is_new) {
+                                crate::home_sync::check_home_folder_overlap(
+                                    folder,
+                                    &sanitized_folders,
+                                    &cfg.custom_sync_folders,
+                                )?;
                             }
+                            for folder in sanitized_folders.iter().filter(is_new) {
+                                mark_selected(&crate::home_sync::get_manifest_path(vault, folder))?;
+                            }
+                            let is_deselected =
+                                |folder: &String| !sanitized_folders.contains(folder);
+                            let has_deselected =
+                                cfg.selected_sync_folders.iter().any(is_deselected);
                             cfg.selected_sync_folders = sanitized_folders.clone();
-                            Ok(())
+                            Ok(has_deselected)
                         })
                         .await;
                     match saved {
-                        Ok(()) => {
+                        Ok(has_deselected) => {
+                            if has_deselected {
+                                cancel_cycle_with_old_folders();
+                            }
                             info!("Updated home sync folders: {:?}", sanitized_folders);
                             if is_vault_unlocked(&state).await {
                                 spawn_sync_from_state(&state).await;
@@ -779,7 +1284,7 @@ impl IpcServer {
                     let target_mount = state.target_mount_path.clone();
                     let validation_res = tokio::task::spawn_blocking(move || {
                         let xdg_folders =
-                            crate::home_sync::get_user_home_folders(&selected_folders);
+                            crate::home_sync::get_user_home_folders(&selected_folders, &[]);
                         crate::home_sync::validate_custom_sync_folder(
                             &alias,
                             &local_path,
@@ -803,6 +1308,10 @@ impl IpcServer {
                                                 .to_string(),
                                         );
                                     }
+                                    mark_selected(&crate::home_sync::get_custom_manifest_path(
+                                        &state.target_mount_path,
+                                        &validated.alias,
+                                    ))?;
                                     cfg.custom_sync_folders.push(validated);
                                     Ok(cfg.custom_sync_folders.clone())
                                 })
@@ -828,21 +1337,55 @@ impl IpcServer {
                 Ok(IpcCommand::ToggleCustomSyncFolder { alias, enabled }) => {
                     let toggle_res = state
                         .update_config(|cfg| {
-                            cfg.custom_sync_folders
+                            let folder = cfg
+                                .custom_sync_folders
                                 .iter_mut()
                                 .find(|c| c.alias == alias)
-                                .ok_or_else(|| format!("Custom sync folder '{alias}' not found"))?
-                                .enabled = enabled;
+                                .ok_or_else(|| format!("Custom sync folder '{alias}' not found"))?;
+                            if enabled && !folder.enabled {
+                                mark_selected(&crate::home_sync::get_custom_manifest_path(
+                                    &state.target_mount_path,
+                                    &alias,
+                                ))?;
+                            }
+                            folder.enabled = enabled;
                             Ok(cfg.custom_sync_folders.clone())
                         })
                         .await;
                     match toggle_res {
                         Ok(updated_list) => {
+                            if !enabled {
+                                cancel_cycle_with_old_folders();
+                            }
                             info!("Toggled custom sync folder '{}' to {}", alias, enabled);
+                            select_folders(&state, &*state.daemon_config.read().await);
                             if enabled && is_vault_unlocked(&state).await {
                                 spawn_sync_from_state(&state).await;
                             }
                             IpcResponse::CustomSyncFolders(updated_list)
+                        }
+                        Err(e) => IpcResponse::Err(e),
+                    }
+                }
+                Ok(IpcCommand::SetUploadOnly {
+                    scope,
+                    folder,
+                    upload_only,
+                }) => {
+                    let changed = state
+                        .update_config(|cfg| set_upload_only(cfg, &scope, &folder, upload_only))
+                        .await;
+                    match changed {
+                        Ok(()) => {
+                            if upload_only {
+                                // The running cycle may still change the folder
+                                cancel_cycle_with_old_folders();
+                            }
+                            info!("Folder '{scope}/{folder}' is only uploaded: {upload_only}");
+                            if is_vault_unlocked(&state).await {
+                                spawn_sync_from_state(&state).await;
+                            }
+                            IpcResponse::Ok("Sync direction updated".to_string())
                         }
                         Err(e) => IpcResponse::Err(e),
                     }
@@ -860,12 +1403,15 @@ impl IpcServer {
                         .await;
                     match remove_res {
                         Ok(updated_list) => {
+                            cancel_cycle_with_old_folders();
+                            // If this fails, the mark of the next selection still protects the vault files
                             let _ =
                                 std::fs::remove_file(crate::home_sync::get_custom_manifest_path(
                                     &state.target_mount_path,
                                     &alias,
                                 ));
                             info!("Removed custom sync folder '{}'", alias);
+                            select_folders(&state, &*state.daemon_config.read().await);
                             IpcResponse::CustomSyncFolders(updated_list)
                         }
                         Err(e) => IpcResponse::Err(e),
@@ -879,14 +1425,34 @@ impl IpcServer {
                     IpcResponse::SyncHiddenFiles(sync_hidden)
                 }
                 Ok(IpcCommand::SetSyncHiddenFiles(enabled)) => {
+                    let vault = &state.target_mount_path;
                     let saved = state
                         .update_config(|cfg| {
+                            if enabled && !cfg.sync_hidden_files {
+                                // Known hidden files may have been deleted while nobody looked at them
+                                for folder in &cfg.selected_sync_folders {
+                                    mark_selected(&crate::home_sync::get_manifest_path(
+                                        vault, folder,
+                                    ))?;
+                                }
+                                for folder in &cfg.custom_sync_folders {
+                                    mark_selected(&crate::home_sync::get_custom_manifest_path(
+                                        vault,
+                                        &folder.alias,
+                                    ))?;
+                                }
+                            }
+                            let is_switched_off = cfg.sync_hidden_files && !enabled;
                             cfg.sync_hidden_files = enabled;
-                            Ok(())
+                            Ok(is_switched_off)
                         })
                         .await;
                     match saved {
-                        Ok(()) => {
+                        Ok(is_switched_off) => {
+                            if is_switched_off {
+                                // Hidden files that are deleted from now on are not deleted in the vault
+                                cancel_cycle_with_old_folders();
+                            }
                             info!("Updated sync_hidden_files setting to: {}", enabled);
                             if is_vault_unlocked(&state).await {
                                 spawn_sync_from_state(&state).await;
@@ -974,60 +1540,14 @@ impl IpcServer {
                         if let Err(e) = saved {
                             IpcResponse::Err(e)
                         } else {
+                            // The next cycle applies them to the Trash. It knows whether what the vault shows can
+                            // be trusted.
                             crate::home_sync::reset_trash_prune_throttle();
 
                             let current = state.sync_state.borrow().clone();
-                            if is_vault_unlocked(&state).await {
-                                if matches!(&current, SyncState::Error(msg) if msg.starts_with("Mass deletion blocked"))
-                                {
-                                    let _ = state.sync_state.send(SyncState::Idle);
-                                }
-
-                                if payload.trash_retention_days > 0 || payload.trash_max_size_mb > 0
-                                {
-                                    let target_mount = state.target_mount_path.clone();
-                                    let require_fuse = state.rclone_bin != "true";
-                                    let retention_days = payload.trash_retention_days;
-                                    let max_size_mb = payload.trash_max_size_mb;
-
-                                    tokio::spawn(async move {
-                                        let prune_res = tokio::task::spawn_blocking(move || {
-                                            let expected_dev =
-                                                crate::home_sync::verify_active_fuse_mount(
-                                                    &target_mount,
-                                                    require_fuse,
-                                                )?;
-                                            crate::home_sync::enforce_trash_policy(
-                                                &target_mount,
-                                                retention_days,
-                                                max_size_mb,
-                                                expected_dev,
-                                                &|| Ok(()),
-                                            )
-                                        })
-                                        .await;
-
-                                        match prune_res {
-                                            Ok(Ok(purged)) => {
-                                                if purged > 0 {
-                                                    info!(
-                                                        "Immediate trash policy enforcement purged {} file(s)",
-                                                        purged
-                                                    );
-                                                }
-                                            }
-                                            Ok(Err(e)) => {
-                                                warn!(
-                                                    "Immediate trash policy enforcement skipped: {}",
-                                                    e
-                                                );
-                                            }
-                                            Err(e) => {
-                                                warn!("Immediate trash policy task failed: {}", e);
-                                            }
-                                        }
-                                    });
-                                }
+                            let is_blocked = matches!(&current, SyncState::Error(msg) if msg.starts_with("Mass deletion blocked"));
+                            if is_blocked && is_vault_unlocked(&state).await {
+                                state.set_sync_state(SyncState::Idle);
                             }
 
                             IpcResponse::Ok("Storage safety settings saved".to_string())
@@ -1208,7 +1728,7 @@ impl IpcServer {
                         IpcResponse::Err("Cannot lock vault before setup is complete".to_string())
                     } else {
                         state.set_master_key(None).await;
-                        let _ = state.sync_state.send(SyncState::Locked);
+                        state.set_sync_state(SyncState::Locked);
                         crate::home_sync::cancel_active_home_sync();
                         IpcResponse::Ok("Vault locked successfully".to_string())
                     }
@@ -1227,10 +1747,15 @@ impl IpcServer {
                         }
                         _ => {
                             if paused {
-                                let _ = state.sync_state.send(SyncState::Paused);
+                                state.set_sync_state(SyncState::Paused);
                                 crate::home_sync::cancel_active_home_sync();
                             } else if current == SyncState::Paused {
-                                let _ = state.sync_state.send(SyncState::Idle);
+                                state.set_sync_state(SyncState::Idle);
+                                // Files may have changed during the pause. If the vault is not mounted, the first
+                                // cycle comes after that.
+                                if is_vault_unlocked(&state).await {
+                                    spawn_sync_from_state(&state).await;
+                                }
                             }
                             IpcResponse::Ok(format!("Sync paused set to {paused}"))
                         }
@@ -1252,6 +1777,9 @@ impl IpcServer {
                                 "Cannot trigger sync while daemon is in error state: {err}"
                             ))
                         }
+                        SyncState::Connecting => IpcResponse::Ok(
+                            "The first sync starts when the vault is mounted".to_string(),
+                        ),
                         _ => {
                             spawn_sync_from_state(&state).await;
                             IpcResponse::Ok("Sync triggered".to_string())
@@ -1281,9 +1809,13 @@ impl IpcServer {
 
     /// Storage location of the configured vaults
     async fn current_storage(state: &Arc<DaemonSharedState>) -> CloudStorage {
-        let cfg = state.daemon_config.read().await;
+        Self::storage_of(state, &*state.daemon_config.read().await)
+    }
+
+    fn storage_of(state: &DaemonSharedState, cfg: &DaemonConfig) -> CloudStorage {
         CloudStorage {
             rclone_bin: state.rclone_bin.clone(),
+            config: None,
             remote: cfg.rclone_remote.clone(),
             root_prefix: cfg.rclone_root_prefix.clone(),
         }
@@ -1436,7 +1968,7 @@ impl IpcServer {
         }
 
         state.set_master_key(Some(dmk)).await;
-        let _ = state.sync_state.send(SyncState::Connecting);
+        state.set_sync_state(SyncState::Connecting);
         IpcResponse::Ok("Vault recovered and unlocked successfully".to_string())
     }
 
@@ -1470,6 +2002,17 @@ impl IpcServer {
                 );
             }
             Err(e) => {
+                req.password.zeroize();
+                return IpcResponse::Err(e);
+            }
+        }
+
+        if state.rclone_bin != "true" {
+            let storage_id = state.daemon_config.read().await.storage_id.clone();
+            if let Err(e) = storage
+                .set_aside_leftovers(&v_name, storage_id.as_deref())
+                .await
+            {
                 req.password.zeroize();
                 return IpcResponse::Err(e);
             }
@@ -1556,7 +2099,7 @@ impl IpcServer {
         }
 
         state.set_master_key(None).await;
-        let _ = state.sync_state.send(SyncState::Locked);
+        state.set_sync_state(SyncState::Locked);
 
         IpcResponse::Ok(format!(
             "Vault initialized successfully. Recovery Key: {}",
@@ -1566,10 +2109,8 @@ impl IpcServer {
 
     /// Drops the sync state of a vault used before on this computer, whose files must not look deleted
     async fn forget_previous_sync(state: &Arc<DaemonSharedState>) -> Result<(), String> {
-        let target_mount = state.target_mount_path.clone();
-        tokio::task::spawn_blocking(move || crate::home_sync::reset_sync_state(&target_mount))
+        crate::home_sync::forget_sync_state(&state.target_mount_path)
             .await
-            .map_err(|e| format!("Sync state reset task failed: {e}"))?
             .map_err(|e| format!("Failed to reset the previous sync state: {e}"))
     }
 
@@ -1676,7 +2217,7 @@ impl IpcServer {
 
         let current_sync = state.sync_state.borrow().clone();
         if current_sync == SyncState::Locked {
-            let _ = state.sync_state.send(SyncState::Connecting);
+            state.set_sync_state(SyncState::Connecting);
         }
 
         IpcResponse::Ok("Vault unlocked successfully".to_string())
@@ -1929,7 +2470,7 @@ impl IpcServer {
 
         let current_sync = state.sync_state.borrow().clone();
         if current_sync == SyncState::Locked {
-            let _ = state.sync_state.send(SyncState::Connecting);
+            state.set_sync_state(SyncState::Connecting);
         }
 
         IpcResponse::Ok("Vault recovered and passphrase updated successfully".to_string())
@@ -2031,8 +2572,15 @@ impl IpcServer {
         Ok(obscured)
     }
 
-    async fn verify_rclone_connectivity(rclone_bin: &str, target_root: &str) -> Result<(), String> {
+    async fn verify_rclone_connectivity(
+        rclone_bin: &str,
+        config: Option<&StagedRcloneConfig>,
+        target_root: &str,
+    ) -> Result<(), String> {
         let mut cmd = Command::new(rclone_bin);
+        if let Some(config) = config {
+            cmd.arg("--config").arg(&config.path);
+        }
         cmd.arg("lsf")
             .arg("--max-depth")
             .arg("1")
@@ -2075,23 +2623,11 @@ impl IpcServer {
     ) -> IpcResponse {
         // Only one at a time: it replaces rclone's configuration and may move the vault
         let _guard = state.vault_init_lock.lock().await;
-        let conf_path = crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
-        let original = std::fs::read_to_string(&conf_path).unwrap_or_default();
-        let remote_name = Self::requested_remote_name(req);
-
-        let result = match remote_name {
-            Ok(ref remote) => Self::configure_cloud_provider_inner(state, req, remote).await,
-            Err(ref e) => Err(e.clone()),
+        let result = match Self::requested_remote_name(req) {
+            Ok(remote) => Self::configure_cloud_provider_inner(state, req, &remote).await,
+            Err(e) => Err(e),
         };
         req.scrub_secrets();
-        if let (Err(_), Ok(remote)) = (&result, &remote_name) {
-            // Leave a remote that worked before in working order
-            if let Err(e) =
-                crate::config::restore_rclone_conf_section(&conf_path, &original, remote)
-            {
-                warn!("Could not restore remote '{}': {}", remote, e);
-            }
-        }
         match result {
             Ok(msg) => IpcResponse::Ok(msg),
             Err(err) => IpcResponse::Err(err),
@@ -2115,18 +2651,23 @@ impl IpcServer {
         }
     }
 
-    /// Makes sure the configured vault can be used on another storage location before switching to it
-    async fn prepare_vault_on(storage: &CloudStorage, cfg: &DaemonConfig) -> Result<(), String> {
-        match storage.find_vault(&cfg.vault_name).await? {
-            Some(meta)
-                if Some(&meta.vault_verification_tag) == cfg.vault_verification_tag.as_ref() =>
-            {
-                Ok(())
-            }
-            Some(_) => Err(format!(
+    /// Makes sure the configured vault can be used on another storage location before switching to it. `identity` is
+    /// the known identity of its root.
+    async fn prepare_vault_on(
+        storage: &CloudStorage,
+        cfg: &DaemonConfig,
+        identity: Option<&VaultIdentity>,
+    ) -> Result<(), String> {
+        let different = || {
+            format!(
                 "The new storage already contains a different vault named '{}'",
                 cfg.vault_name
-            )),
+            )
+        };
+        match storage.find_vault(&cfg.vault_name).await? {
+            Some(meta)
+                if Some(&meta.vault_verification_tag) == cfg.vault_verification_tag.as_ref() => {}
+            Some(_) => return Err(different()),
             // An empty location: without the metadata the recovery key could not open the vault there
             None => match (&cfg.wrapped_dmk_recovery, &cfg.vault_verification_tag) {
                 (Some(wrapped), Some(tag)) => {
@@ -2136,11 +2677,170 @@ impl IpcServer {
                             wrapped_dmk_recovery: wrapped.clone(),
                             vault_verification_tag: tag.clone(),
                         })
-                        .await
+                        .await?;
                 }
-                _ => Ok(()),
+                _ => return Ok(()),
             },
         }
+
+        let Some(identity) = identity else {
+            return Ok(());
+        };
+        let failed = |e| format!("Could not check cloud storage for an existing vault: {e}");
+        if storage
+            .stored_identity(&cfg.vault_name)
+            .await
+            .map_err(failed)?
+            .is_some()
+        {
+            let content = storage.fetch_identity(&cfg.vault_name).await;
+            return if content.map_err(failed)? == identity.content() {
+                Ok(())
+            } else {
+                Err(different())
+            };
+        }
+        let vault_path = crate::process::get_remote_vault_path(&cfg.vault_name);
+        let entries = storage.list(&vault_path, false).await.map_err(failed)?;
+        if entries.iter().any(|e| mycloud_crypto::looks_encrypted(e)) {
+            // With the vault key, the next start finds out whether the identity fits to these names
+            return Ok(());
+        }
+        storage
+            .upload_identity(&cfg.vault_name, identity)
+            .await
+            .map_err(|e| format!("Failed to upload the vault identity: {e}"))
+    }
+
+    /// Returns true if `new` is certainly the storage that is configured now, so that everything can stay as it is.
+    async fn is_same_storage(
+        cfg: &DaemonConfig,
+        new: &CloudStorage,
+        old_conf: &str,
+        new_conf: &str,
+    ) -> bool {
+        if cfg.rclone_remote != new.remote || cfg.rclone_root_prefix != new.root_prefix {
+            return false;
+        }
+        if crate::config::is_same_storage_section(old_conf, new_conf, &new.remote) {
+            return true;
+        }
+        // After a new login only the cloud can tell whether it is still the same account
+        match (
+            VaultIdentity::known(cfg),
+            new.stored_identity(&cfg.vault_name).await,
+        ) {
+            (Some(known), Ok(Some(stored))) => known.is_same_file(&stored),
+            _ => false,
+        }
+    }
+
+    /// Finds the files that would be missing after a switch: written directly into the vault or into the cloud
+    /// drive, and not uploaded yet. Files of synced folders are uploaded again from there.
+    async fn files_left_behind(
+        state: &DaemonSharedState,
+        cfg: &DaemonConfig,
+    ) -> Result<LeftFiles, String> {
+        let storage_id = cfg.storage_id.as_deref();
+        let failed = |e| format!("Could not check for files that are not uploaded: {e}");
+        let vault_notes = Self::storage_of(state, cfg)
+            .vault_cache_notes(&cfg.vault_name, storage_id)
+            .await
+            .map_err(failed)?;
+        let vault_cache = crate::process::vault_cache_dir(storage_id);
+        let cloud_cache = crate::process::cloud_place_cache_dir(storage_id);
+        let (vault, cfg) = (state.target_mount_path.clone(), cfg.clone());
+        let find = move || -> std::io::Result<LeftFiles> {
+            let mut left = LeftFiles::default();
+            if let Some(cache) = vault_cache {
+                let synced = crate::home_sync::uploads_from_synced_folders(&vault, &cfg);
+                let mut uploads = std::collections::BTreeSet::new();
+                for notes in &vault_notes {
+                    uploads.append(&mut crate::process::cached_uploads(notes)?);
+                }
+                uploads.retain(|path| {
+                    let name = path
+                        .rsplit_once('/')
+                        .map_or(path.as_str(), |(_, name)| name);
+                    !crate::home_sync::is_vault_marker(name) && !synced.contains(path)
+                });
+                if !uploads.is_empty() {
+                    left.count += uploads.len();
+                    left.caches.push(cache);
+                }
+            }
+            let uploads = crate::process::cached_uploads(&cloud_cache.join("vfsMeta"))?;
+            if !uploads.is_empty() {
+                left.count += uploads.len();
+                left.caches.push(cloud_cache);
+            }
+            Ok(left)
+        };
+        tokio::task::spawn_blocking(find)
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            .map_err(failed)
+    }
+
+    /// Refuses to leave a storage that still answers before it has all files. Returns the files that are left behind
+    /// if it does not answer any more.
+    async fn check_files_left_behind(
+        state: &DaemonSharedState,
+        cfg: &DaemonConfig,
+    ) -> Result<LeftFiles, String> {
+        let left = Self::files_left_behind(state, cfg).await?;
+        if left.count > 0 && Self::storage_of(state, cfg).answers(&cfg.vault_name).await {
+            return Err(format!(
+                "{} files are not uploaded to the current storage yet. Wait until the upload is finished, or move \
+                 these files out of the vault, and try again",
+                left.count
+            ));
+        }
+        Ok(left)
+    }
+
+    /// Stops the vault and everything that works with the current storage, forgets what was synced with it, and only
+    /// then saves the new storage with `commit`. A file that is missing in the new storage was never deleted there.
+    ///
+    /// Whatever step this ends at, the old state of the sync is never used with the new storage.
+    async fn switch_storage(
+        state: &Arc<DaemonSharedState>,
+        cfg: &DaemonConfig,
+        commit: impl AsyncFnOnce() -> Result<(), String>,
+    ) -> Result<LeftFiles, String> {
+        state.set_master_key(None).await;
+        state.set_sync_state(SyncState::Locked);
+        crate::home_sync::cancel_active_home_sync();
+        let deadline = tokio::time::Instant::now() + SWITCH_STOP_LIMIT;
+        // As long as this is held, the supervisor starts nothing, even if the vault is unlocked now
+        let _services = loop {
+            let stopped = async {
+                let services = state.services_lock.lock().await;
+                let is_running = state.has_services.load(Ordering::SeqCst)
+                    || state.fuse_pid.read().await.is_some()
+                    || state.rclone_pid.read().await.is_some();
+                (!is_running).then_some(services)
+            };
+            if let Ok(Some(services)) = tokio::time::timeout_at(deadline, stopped).await {
+                break services;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(
+                    "The vault could not be stopped, so the storage was not changed. Try again"
+                        .to_string(),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        // Files may have been written until the vault was stopped
+        let left = if state.rclone_bin == "true" {
+            LeftFiles::default()
+        } else {
+            Self::check_files_left_behind(state, cfg).await?
+        };
+        Self::forget_previous_sync(state).await?;
+        commit().await?;
+        Ok(left)
     }
 
     async fn configure_cloud_provider_inner(
@@ -2164,15 +2864,23 @@ impl IpcServer {
         let root_prefix =
             crate::config::validate_root_prefix(req.root_prefix.as_deref(), provider == "s3")?;
 
-        let (old_remote, old_provider, old_root_prefix, existing_drive_cid, existing_drive_cs) = {
-            let cfg = state.daemon_config.read().await;
-            (
-                cfg.rclone_remote.clone(),
-                cfg.cloud_provider.clone(),
-                cfg.rclone_root_prefix.clone(),
-                cfg.custom_client_id.clone(),
-                cfg.custom_client_secret.clone(),
-            )
+        let old_cfg = state.daemon_config.read().await.clone();
+        let (existing_drive_cid, existing_drive_cs) =
+            (&old_cfg.custom_client_id, &old_cfg.custom_client_secret);
+        let uses_rclone = state.rclone_bin != "true";
+        let is_elsewhere =
+            old_cfg.rclone_remote != remote_name || old_cfg.rclone_root_prefix != root_prefix;
+        if old_cfg.vault_initialized && uses_rclone && is_elsewhere {
+            // Before the user logs in for nothing
+            Self::check_files_left_behind(state, &old_cfg).await?;
+        }
+
+        let conf_path = crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
+        let staged_conf = if uses_rclone && provider != "existing" {
+            let content = crate::config::read_rclone_conf(&conf_path)?;
+            Some(StagedRcloneConfig::new(&content)?)
+        } else {
+            None
         };
 
         let effective_provider: String;
@@ -2199,7 +2907,7 @@ impl IpcServer {
             Self::validate_no_ini_breaks("Client ID", &cid)?;
             Self::validate_no_ini_breaks("Client Secret", &cs)?;
 
-            if state.rclone_bin != "true" {
+            if let Some(staged) = &staged_conf {
                 crate::process::cleanup_stale_rclone_oauth();
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
@@ -2215,6 +2923,8 @@ impl IpcServer {
                     .arg(&provider)
                     .arg("config_is_local")
                     .arg("true")
+                    .arg("--config")
+                    .arg(&staged.path)
                     .stdin(std::process::Stdio::null())
                     .kill_on_drop(true);
 
@@ -2246,8 +2956,6 @@ impl IpcServer {
 
                 // Persist custom OAuth credentials into rclone.conf safely (never via CLI args)
                 if !cid.is_empty() || !cs.is_empty() {
-                    let conf_path =
-                        crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
                     let cid_opt = if cid.is_empty() {
                         None
                     } else {
@@ -2259,7 +2967,7 @@ impl IpcServer {
                         Some(cs.as_str())
                     };
                     crate::config::update_rclone_conf_keys(
-                        &conf_path,
+                        &staged.path,
                         &remote_name,
                         &[("client_id", cid_opt), ("client_secret", cs_opt)],
                     )?;
@@ -2324,9 +3032,7 @@ impl IpcServer {
             );
             Self::validate_no_ini_breaks("S3 Secret Access Key", &secret_key)?;
 
-            if state.rclone_bin != "true" {
-                let conf_path = crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
-
+            if let Some(staged) = &staged_conf {
                 let mut entries: Vec<(&str, &str)> = vec![
                     ("type", "s3"),
                     ("provider", rclone_s3_provider),
@@ -2341,10 +3047,11 @@ impl IpcServer {
                     entries.push(("endpoint", endpoint));
                 }
 
-                crate::config::upsert_rclone_conf_section(&conf_path, &remote_name, &entries)?;
+                crate::config::upsert_rclone_conf_section(&staged.path, &remote_name, &entries)?;
                 let target_root =
                     crate::process::format_remote_spec(&remote_name, root_prefix.as_deref(), None);
-                Self::verify_rclone_connectivity(&state.rclone_bin, &target_root).await?;
+                Self::verify_rclone_connectivity(&state.rclone_bin, Some(staged), &target_root)
+                    .await?;
             }
 
             effective_provider = "s3".to_string();
@@ -2397,9 +3104,8 @@ impl IpcServer {
             );
             Self::validate_no_ini_breaks("WebDAV password", &pass)?;
 
-            if state.rclone_bin != "true" {
+            if let Some(staged) = &staged_conf {
                 let obscured = Self::obscure_password_via_stdin(&state.rclone_bin, &pass).await?;
-                let conf_path = crate::config::resolve_rclone_config_path(&state.rclone_bin).await;
 
                 let entries = [
                     ("type", "webdav"),
@@ -2409,13 +3115,14 @@ impl IpcServer {
                     ("pass", obscured.as_str()),
                 ];
                 let write_res =
-                    crate::config::upsert_rclone_conf_section(&conf_path, &remote_name, &entries);
+                    crate::config::upsert_rclone_conf_section(&staged.path, &remote_name, &entries);
                 drop(obscured);
                 write_res?;
 
                 let target_root =
                     crate::process::format_remote_spec(&remote_name, root_prefix.as_deref(), None);
-                Self::verify_rclone_connectivity(&state.rclone_bin, &target_root).await?;
+                Self::verify_rclone_connectivity(&state.rclone_bin, Some(staged), &target_root)
+                    .await?;
             }
 
             effective_provider = "webdav".to_string();
@@ -2430,7 +3137,7 @@ impl IpcServer {
                 }
                 let target_root =
                     crate::process::format_remote_spec(&remote_name, root_prefix.as_deref(), None);
-                Self::verify_rclone_connectivity(&state.rclone_bin, &target_root).await?;
+                Self::verify_rclone_connectivity(&state.rclone_bin, None, &target_root).await?;
                 effective_provider = crate::config::get_rclone_remote_type(&remote_name)
                     .unwrap_or_else(|| "custom".to_string());
             } else {
@@ -2438,46 +3145,53 @@ impl IpcServer {
             }
         }
 
-        // Even with the same remote name this may be another account now, so always check
-        let current_cfg = state.daemon_config.read().await.clone();
-        if current_cfg.vault_initialized {
-            let storage = CloudStorage {
-                rclone_bin: state.rclone_bin.clone(),
-                remote: remote_name.clone(),
-                root_prefix: root_prefix.clone(),
-            };
-            Self::prepare_vault_on(&storage, &current_cfg).await?;
-        }
-
-        let is_remote_changed = old_remote != remote_name
-            || old_provider != effective_provider
-            || old_root_prefix != root_prefix;
-        let was_unlocked = state.master_key.read().await.is_some();
-
-        if is_remote_changed && was_unlocked {
-            state.set_master_key(None).await;
-            let _ = state.sync_state.send(SyncState::Locked);
-            crate::home_sync::cancel_active_home_sync();
-            if state.rclone_bin != "true" {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-                while tokio::time::Instant::now() < deadline {
-                    if state.fuse_pid.read().await.is_none()
-                        && state.rclone_pid.read().await.is_none()
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Login tokens may have been renewed since the remote was set up
+        let staged_content = match &staged_conf {
+            Some(staged) => Some(crate::config::read_rclone_conf(&staged.path)?),
+            None => None,
+        };
+        let new_storage = CloudStorage {
+            rclone_bin: state.rclone_bin.clone(),
+            config: staged_conf.as_ref().map(|staged| staged.path.clone()),
+            remote: remote_name.clone(),
+            root_prefix: root_prefix.clone(),
+        };
+        // The vault may have been mounted for the first time during the login
+        let old_cfg = state.daemon_config.read().await.clone();
+        let is_switch = old_cfg.vault_initialized && {
+            let old_conf = crate::config::read_rclone_conf(&conf_path).unwrap_or_default();
+            let new_conf = staged_content.as_ref().unwrap_or(&old_conf);
+            !Self::is_same_storage(&old_cfg, &new_storage, &old_conf, new_conf).await
+        };
+        let mut identity = VaultIdentity::known(&old_cfg).cloned();
+        if old_cfg.vault_initialized {
+            if is_switch && uses_rclone {
+                Self::check_files_left_behind(state, &old_cfg).await?;
+                if identity.is_none() {
+                    // Not mounted since AkSync keeps a copy. Without one the new storage gets a new identity.
+                    let name = &old_cfg.vault_name;
+                    let content = Self::storage_of(state, &old_cfg).fetch_identity(name).await;
+                    let tag = old_cfg.vault_verification_tag.as_ref();
+                    identity = tag
+                        .zip(content.ok())
+                        .and_then(|(tag, content)| VaultIdentity::new(tag, &content, None));
                 }
             }
+            // Even with the same remote name this may be another account now, so always check
+            Self::prepare_vault_on(&new_storage, &old_cfg, identity.as_ref()).await?;
         }
 
         let non_empty = |value: &str| Some(value.trim().to_string()).filter(|v| !v.is_empty());
-        let (setup_complete, display_name) = state
-            .update_config(|cfg| {
+        let save = async || {
+            let change = |cfg: &mut DaemonConfig| {
                 cfg.rclone_remote = remote_name.clone();
                 cfg.cloud_provider = effective_provider.clone();
                 cfg.rclone_root_prefix = root_prefix.clone();
                 cfg.rclone_configured = true;
+                if is_switch {
+                    cfg.storage_id = Some(new_storage_id());
+                    cfg.vault_identity = identity.map(VaultIdentity::for_new_storage);
+                }
                 if provider == "drive" {
                     if let Some(ref cid) = req.client_id {
                         cfg.custom_client_id = non_empty(cid);
@@ -2486,39 +3200,72 @@ impl IpcServer {
                         cfg.custom_client_secret = non_empty(cs);
                     }
                 }
-                Ok((
-                    cfg.is_setup_complete(),
-                    crate::config::get_provider_display_name_for_config(cfg),
-                ))
-            })
-            .await?;
+                Ok(())
+            };
+            state.update_config(change).await?;
+            // Last: until now the remote is the old storage, for which a new cache and no sync state do no harm
+            let Some(content) = &staged_content else {
+                return Ok(());
+            };
+            if let Err(e) =
+                crate::config::copy_rclone_conf_section(&conf_path, content, &remote_name)
+            {
+                let restore = |cfg: &mut DaemonConfig| {
+                    *cfg = old_cfg.clone();
+                    Ok(())
+                };
+                if let Err(e) = state.update_config(restore).await {
+                    warn!("Could not go back to the previous storage: {}", e);
+                }
+                return Err(e);
+            }
+            Ok(())
+        };
+        let left = if is_switch {
+            Self::switch_storage(state, &old_cfg, save).await?
+        } else {
+            save().await?;
+            LeftFiles::default()
+        };
 
+        let (setup_complete, display_name) = {
+            let cfg = state.daemon_config.read().await;
+            (
+                cfg.is_setup_complete(),
+                crate::config::get_provider_display_name_for_config(&cfg),
+            )
+        };
         info!(
             "Cloud provider '{}' (remote '{}', prefix {:?}) configured successfully",
             display_name, remote_name, root_prefix
         );
 
-        if setup_complete && !is_remote_changed {
+        if setup_complete && !is_switch {
             let is_unlocked = state.master_key.read().await.is_some();
             if is_unlocked {
                 // Remount, because the running rclone processes still use the old credentials
-                let _ = state.sync_state.send(SyncState::Connecting);
+                state.set_sync_state(SyncState::Connecting);
             } else {
-                let _ = state.sync_state.send(SyncState::Locked);
+                state.set_sync_state(SyncState::Locked);
             }
-        } else if setup_complete && !was_unlocked {
-            let _ = state.sync_state.send(SyncState::Locked);
         }
 
-        Ok(format!(
+        let mut message = format!(
             "Cloud provider '{display_name}' (remote '{remote_name}') configured successfully"
-        ))
+        );
+        if let Some(notice) = left.notice() {
+            warn!("{}", notice);
+            crate::home_sync::send_desktop_notification("AkSync: Files Not Uploaded", &notice);
+            message = format!("{message}. {notice}");
+        }
+        Ok(message)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::time::Duration;
 
     #[test]
@@ -2565,6 +3312,11 @@ mod tests {
             rclone_bin: "true".to_string(),
             master_key: Arc::new(RwLock::new(None)),
             vault_init_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
+            has_services: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            socket: std::sync::Mutex::default(),
+            sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
             rc_addr: "127.0.0.1:5572".to_string(),
             rc_user: "mycloud".to_string(),
@@ -2850,6 +3602,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_passphrase_change_and_recovery() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
         use std::time::Duration;
 
         let temp_sock =
@@ -2878,6 +3631,11 @@ mod tests {
             rclone_bin: "true".to_string(),
             master_key: Arc::new(RwLock::new(None)),
             vault_init_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
+            has_services: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            socket: std::sync::Mutex::default(),
+            sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
             rc_addr: "127.0.0.1:5572".to_string(),
             rc_user: "mycloud".to_string(),
@@ -3124,6 +3882,11 @@ mod tests {
             rclone_bin: "true".to_string(),
             master_key: Arc::new(RwLock::new(None)),
             vault_init_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
+            has_services: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            socket: std::sync::Mutex::default(),
+            sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
             rc_addr: "127.0.0.1:5572".to_string(),
             rc_user: "mycloud".to_string(),
@@ -3212,6 +3975,11 @@ mod tests {
             rclone_bin: "true".to_string(),
             master_key: Arc::new(RwLock::new(None)),
             vault_init_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
+            has_services: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            socket: std::sync::Mutex::default(),
+            sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
             rc_addr: "127.0.0.1:5572".to_string(),
             rc_user: "mycloud".to_string(),
@@ -3280,6 +4048,11 @@ mod tests {
             rclone_bin: "true".to_string(),
             master_key: Arc::new(RwLock::new(None)),
             vault_init_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
+            has_services: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            socket: std::sync::Mutex::default(),
+            sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
             rc_addr: "127.0.0.1:5572".to_string(),
             rc_user: "mycloud".to_string(),
@@ -3404,5 +4177,629 @@ mod tests {
         let _ = server_handle.await;
         let _ = std::fs::remove_file(&temp_sock);
         let _ = std::fs::remove_file(&temp_cfg);
+    }
+
+    /// State of a locked daemon without a real rclone; all its files are below `dir`
+    fn test_state(dir: &std::path::Path) -> Arc<DaemonSharedState> {
+        Arc::new(DaemonSharedState {
+            sync_state: watch::channel(SyncState::Locked).0,
+            rclone_pid: Arc::new(RwLock::new(None)),
+            fuse_pid: Arc::new(RwLock::new(None)),
+            raw_mount_path: Arc::new(RwLock::new(dir.join("raw"))),
+            target_mount_path: dir.join("vault"),
+            config_path: dir.join("config.toml"),
+            daemon_config: Arc::new(RwLock::new(DaemonConfig {
+                rclone_configured: true,
+                ..DaemonConfig::default()
+            })),
+            shutdown_sender: tokio::sync::mpsc::channel(1).0,
+            rclone_stats: Arc::new(RwLock::new(TransferStatsPayload::default())),
+            rclone_bin: "true".to_string(),
+            master_key: Arc::new(RwLock::new(None)),
+            vault_init_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
+            has_services: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            socket: std::sync::Mutex::default(),
+            sync_status: crate::home_sync::SyncStatusBoard::default(),
+            optimizations: crate::config::OptimizationConfig::default(),
+            rc_addr: "127.0.0.1:1".to_string(),
+            rc_user: "mycloud".to_string(),
+            rc_pass: "testpass".to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_status_shows_pending_files_and_problems_until_the_lock() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_status_{}", std::process::id()));
+        let local = dir.join("local");
+        for name in ["raw", "vault", "local"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let identity = crate::process::VAULT_IDENTITY_FILE;
+        std::fs::write(dir.join("raw").join(identity), "identity").unwrap();
+        for name in ["a.txt", "b.part"] {
+            std::fs::write(local.join(name), "content").unwrap();
+        }
+        let state = test_state(&dir);
+        state.daemon_config.write().await.custom_sync_folders =
+            vec![crate::config::CustomSyncFolder {
+                alias: "Work".to_string(),
+                local_path: local.to_string_lossy().to_string(),
+                enabled: true,
+                upload_only: false,
+            }];
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+        let mut ask = async |command: &str| -> serde_json::Value {
+            let line = format!("{{\"cmd\":\"{command}\"}}\n");
+            client.write_all(line.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let nothing = json!({ "pending_files": 0, "pending_bytes": 0, "problems": 0, "skipped": 0,
+            "cloud_unreachable": false, "last_complete_secs": null });
+        let no_details = json!({ "status": "SyncDetails",
+            "data": { "summary": nothing, "problems": [], "skipped": [] } });
+        assert_eq!(ask("GetStatus").await["data"]["sync"], nothing);
+        assert_eq!(ask("GetSyncDetails").await, no_details);
+
+        // Unlocked
+        state.sync_state.send_replace(SyncState::Idle);
+        crate::home_sync::require_vault_check(&state.target_mount_path);
+        crate::home_sync::take_cancel_request();
+        run_sync_from_state(&state).await;
+        assert_eq!(*state.sync_state.borrow(), SyncState::Idle);
+        let sync = ask("GetStatus").await["data"]["sync"].clone();
+        assert_eq!(
+            (&sync["skipped"], &sync["problems"]),
+            (&json!(1), &json!(0))
+        );
+        // Without rclone nothing is ever pending
+        assert!(sync["last_complete_secs"].is_u64());
+        let details = ask("GetSyncDetails").await;
+        let skipped = json!([{ "scope": "custom", "folder": "Work", "path": "b.part",
+            "code": "temporary_name" }]);
+        assert_eq!(details["data"]["skipped"], skipped);
+        assert_eq!(details["data"]["summary"], sync);
+
+        // The folder is gone while nothing else has changed
+        std::fs::remove_dir_all(&local).unwrap();
+        run_sync_from_state(&state).await;
+        let problems = json!([{ "scope": "custom", "folder": "Work", "path": "",
+            "code": "folder_missing" }]);
+        assert_eq!(ask("GetSyncDetails").await["data"]["problems"], problems);
+
+        assert_eq!(ask("LockVault").await["status"], "Ok");
+        assert_eq!(ask("GetStatus").await["data"]["sync"], nothing);
+        assert_eq!(ask("GetSyncDetails").await, no_details);
+        // A cycle that is started now does nothing
+        run_sync_from_state(&state).await;
+        assert_eq!(ask("GetSyncDetails").await, no_details);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_removes_the_socket_first_but_never_that_of_another_daemon() {
+        for is_replaced in [false, true] {
+            let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+            let dir = std::env::temp_dir().join(format!(
+                "mycloud_ipc_socket_{is_replaced}_{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = test_state(&dir);
+            let path = dir.join("daemon.sock");
+            let server = IpcServer::new(path.clone(), Arc::clone(&state));
+            let (_stop, stop_rx) = tokio::sync::broadcast::channel(1);
+            let running = tokio::spawn(async move { server.run(stop_rx).await });
+            while !path.exists() || state.socket.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if is_replaced {
+                std::fs::rename(&path, dir.join("old.sock")).unwrap();
+                std::fs::write(&path, "of a newer daemon").unwrap();
+            }
+            // Something slow: the key is in use
+            let key = state.master_key.read().await;
+            let stopping = Arc::clone(&state);
+            let stopping = tokio::spawn(async move { stopping.begin_shutdown().await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!stopping.is_finished());
+            assert_eq!(path.exists(), is_replaced);
+            drop(key);
+            stopping.await.unwrap();
+            running.abort();
+            crate::home_sync::take_cancel_request();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_new_settings_leave_the_trash_alone_and_the_end_of_a_pause_starts_a_cycle() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_pause_{}", std::process::id()));
+        let trashed = dir.join("vault/Trash/old.bin");
+        for name in ["raw", "vault/Trash", "local"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let identity = crate::process::VAULT_IDENTITY_FILE;
+        std::fs::write(dir.join("raw").join(identity), "identity").unwrap();
+        std::fs::write(dir.join("local/a.txt"), "content").unwrap();
+        std::fs::write(&trashed, vec![0; 2 * 1024 * 1024]).unwrap();
+        let state = test_state(&dir);
+        state.daemon_config.write().await.custom_sync_folders =
+            vec![crate::config::CustomSyncFolder {
+                alias: "Work".to_string(),
+                local_path: dir.join("local").to_string_lossy().to_string(),
+                enabled: true,
+                upload_only: false,
+            }];
+        *state.fuse_pid.write().await = Some(1);
+        state.sync_state.send_replace(SyncState::Paused);
+        crate::home_sync::require_vault_check(&state.target_mount_path);
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+        let mut ask = async |command: serde_json::Value| {
+            client
+                .write_all(format!("{command}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert!(line.contains(r#""status":"Ok""#), "{line}");
+        };
+        let settings = json!({ "trash_retention_days": 0, "trash_max_size_mb": 1,
+            "max_delete_threshold": 100 });
+        ask(json!({ "cmd": "SetStorageSafetySettings", "data": settings })).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(trashed.exists());
+
+        ask(json!({ "cmd": "SetPaused", "data": false })).await;
+        let uploaded = dir.join("vault/custom/Work/a.txt");
+        for _ in 0..100 {
+            if uploaded.exists() && !trashed.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The cycle knows that the vault can be trusted, and prunes
+        assert!(uploaded.exists() && !trashed.exists());
+        while crate::home_sync::is_cycle_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_settings_that_stop_a_cycle_or_wait_for_the_vault() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_hidden_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        let state = test_state(&dir);
+        {
+            let mut config = state.daemon_config.write().await;
+            config.sync_hidden_files = true;
+            config.custom_sync_folders = vec![crate::config::CustomSyncFolder {
+                alias: "Work".to_string(),
+                local_path: dir.join("local").to_string_lossy().to_string(),
+                enabled: true,
+                upload_only: false,
+            }];
+        }
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+        let mut send = async |command: &str, data: bool| {
+            let line = format!("{}\n", json!({ "cmd": command, "data": data }));
+            client.write_all(line.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert!(line.contains(r#""status":"Ok""#), "{line}");
+        };
+        // Only switching it off has to stop a cycle that still syncs hidden files
+        for (enabled, is_stopped) in [(true, false), (false, true), (false, false)] {
+            crate::home_sync::take_cancel_request();
+            let before = crate::home_sync::deselections();
+            send("SetSyncHiddenFiles", enabled).await;
+            assert_eq!(crate::home_sync::take_cancel_request(), is_stopped);
+            assert_eq!(crate::home_sync::deselections() != before, is_stopped);
+        }
+
+        // The vault is unlocked, but still being mounted
+        state.sync_state.send_replace(SyncState::Paused);
+        let mut changes = state.sync_state.subscribe();
+        send("SetPaused", false).await;
+        changes.changed().await.unwrap();
+        assert_eq!(*changes.borrow_and_update(), SyncState::Idle);
+        let changed = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
+        assert!(changed.is_err(), "a cycle has started");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_no_cycle_can_be_triggered_before_the_vault_is_mounted() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_trigger_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        let state = test_state(&dir);
+        state.daemon_config.write().await.custom_sync_folders =
+            vec![crate::config::CustomSyncFolder {
+                alias: "Work".to_string(),
+                local_path: dir.join("local").to_string_lossy().to_string(),
+                enabled: true,
+                upload_only: false,
+            }];
+        state.sync_state.send_replace(SyncState::Connecting);
+        let mut changes = state.sync_state.subscribe();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        client
+            .write_all(b"{\"cmd\":\"TriggerSync\"}\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).await.unwrap();
+        assert!(line.contains(r#""status":"Ok""#), "{line}");
+        // A cycle would change the state, and end with an error
+        let changed = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
+        assert!(changed.is_err());
+        assert_eq!(*state.sync_state.borrow(), SyncState::Connecting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_older_and_newer_programs_understand_the_status() {
+        #[derive(Deserialize)]
+        #[serde(tag = "status", content = "data")]
+        enum OldResponse {
+            Status {
+                state: SyncState,
+                rclone_pid: Option<u32>,
+                target_mount_path: String,
+            },
+        }
+        let status = IpcResponse::Status {
+            state: SyncState::Idle,
+            rclone_pid: Some(1),
+            fuse_pid: None,
+            raw_mount_path: "/r".to_string(),
+            target_mount_path: "/t".to_string(),
+            sync: crate::home_sync::SyncSummary {
+                pending_files: 12,
+                last_complete_secs: Some(1_798_390_000),
+                ..Default::default()
+            },
+        };
+        let mut json = serde_json::to_value(&status).unwrap();
+        let OldResponse::Status {
+            state,
+            rclone_pid,
+            target_mount_path,
+        } = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!((state, rclone_pid), (SyncState::Idle, Some(1)));
+        assert_eq!(target_mount_path, "/t");
+        assert_eq!(json["data"]["sync"]["last_complete_secs"], 1_798_390_000);
+
+        // A field that is missing has its default, as well as the whole object
+        json["data"]["sync"] = json!({ "problems": 2 });
+        let IpcResponse::Status { sync, .. } = serde_json::from_value(json.clone()).unwrap() else {
+            panic!("not a status");
+        };
+        assert_eq!((sync.problems, sync.pending_files), (2, 0));
+        json["data"].as_object_mut().unwrap().remove("sync");
+        assert!(serde_json::from_value::<IpcResponse>(json).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_cannot_be_undone_over_open_connections() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_shutdown_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        // Every client keeps its connection, as the server only stops accepting new ones
+        let connect = || {
+            let (client, server) = UnixStream::pair().unwrap();
+            tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+            BufReader::new(client)
+        };
+        async fn send(client: &mut BufReader<UnixStream>, command: &IpcCommand) {
+            let line = serde_json::to_string(command).unwrap() + "\n";
+            client.write_all(line.as_bytes()).await.unwrap();
+        }
+        async fn receive(client: &mut BufReader<UnixStream>) -> IpcResponse {
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+        let init = IpcCommand::InitializeVaultWithConfig(InitVaultRequest {
+            vault_name: "Vault".to_string(),
+            password: "a long password".to_string(),
+        });
+        let unlock = IpcCommand::UnlockVault("a long password".to_string());
+
+        let mut client = connect();
+        send(&mut client, &init).await;
+        assert!(matches!(receive(&mut client).await, IpcResponse::Ok(_)));
+        send(&mut client, &unlock).await;
+        assert!(matches!(receive(&mut client).await, IpcResponse::Ok(_)));
+        assert!(state.master_key.read().await.is_some());
+        assert_eq!(*state.sync_state.borrow(), SyncState::Connecting);
+
+        // Two commands that have already started when the shutdown begins; each waits for a lock
+        let (mut unlocking, mut creating) = (connect(), connect());
+        let mut config = state.daemon_config.write().await;
+        let init_lock = state.vault_init_lock.lock().await;
+        send(&mut unlocking, &unlock).await;
+        send(&mut creating, &init).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.begin_shutdown().await;
+        // Lets the creation succeed, which ends by publishing `Locked`
+        let configured = config.clone();
+        drop(config);
+        assert!(matches!(receive(&mut unlocking).await, IpcResponse::Ok(_)));
+        config = state.daemon_config.write().await;
+        *config = DaemonConfig {
+            vault_initialized: false,
+            ..configured
+        };
+        drop(config);
+        drop(init_lock);
+        assert!(matches!(receive(&mut creating).await, IpcResponse::Ok(_)));
+
+        for command in [
+            IpcCommand::LockVault,
+            unlock.clone(),
+            IpcCommand::SetPaused(true),
+            init.clone(),
+            IpcCommand::RecoverCloudVault(RecoverCloudVaultPayload {
+                vault_name: "Vault".to_string(),
+                recovery_key: "key".to_string(),
+                new_password: "another password".to_string(),
+            }),
+            IpcCommand::TriggerSync,
+        ] {
+            send(&mut client, &command).await;
+            match receive(&mut client).await {
+                IpcResponse::Err(e) => assert!(e.contains("shutting down"), "{e}"),
+                other => panic!("{command:?} was accepted: {other:?}"),
+            }
+        }
+        send(&mut client, &IpcCommand::GetStatus).await;
+        assert!(matches!(
+            receive(&mut client).await,
+            IpcResponse::Status {
+                state: SyncState::Offline,
+                ..
+            }
+        ));
+        assert!(state.master_key.read().await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_direction_of_a_folder_is_kept_in_the_configuration() {
+        // A configuration of an older version knows no direction
+        let old =
+            "[[custom_sync_folders]]\nalias = \"Work\"\nlocal_path = \"/w\"\nenabled = true\n";
+        let mut cfg: DaemonConfig = toml::from_str(old).unwrap();
+        assert!(!cfg.custom_sync_folders[0].upload_only);
+        assert!(!toml::to_string(&cfg).unwrap().contains("upload_only"));
+
+        for _ in 0..2 {
+            set_upload_only(&mut cfg, "home", "Documents", true).unwrap();
+            set_upload_only(&mut cfg, "custom", "Work", true).unwrap();
+        }
+        let saved = toml::to_string(&cfg).unwrap();
+        let mut cfg: DaemonConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(cfg.upload_only_folders, ["Documents"]);
+        assert!(cfg.custom_sync_folders[0].upload_only);
+        for (scope, folder) in [("custom", "None"), ("home", "../x"), ("other", "Work")] {
+            assert!(set_upload_only(&mut cfg, scope, folder, true).is_err());
+        }
+        set_upload_only(&mut cfg, "home", "Documents", false).unwrap();
+        set_upload_only(&mut cfg, "custom", "Work", false).unwrap();
+        assert!(cfg.upload_only_folders.is_empty());
+        assert!(!cfg.custom_sync_folders[0].upload_only);
+
+        let command =
+            r#"{"cmd":"SetUploadOnly","data":{"scope":"home","folder":"D","upload_only":true}}"#;
+        assert!(serde_json::from_str::<IpcCommand>(command).is_ok());
+    }
+
+    #[test]
+    fn test_cache_of_a_remote_is_found_with_every_set_of_options() {
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_dirs_{}", std::process::id()));
+        for name in ["r", "r{atwem}", "r{yKcAd}", "r2{atwem}", "other"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        for name in ["r", "r{fgHij}"] {
+            let mut found = dirs_of_remote(&dir, name, "/Aksync/V").unwrap();
+            found.sort();
+            let expected = ["r", "r{atwem}", "r{yKcAd}"].map(|n| dir.join(n).join("Aksync/V"));
+            assert_eq!(found, expected);
+        }
+        assert!(dirs_of_remote(&dir.join("none"), "r", "")
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_new_storage_is_saved_only_after_the_old_state_is_forgotten() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_switch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = test_state(&dir);
+        state
+            .set_master_key(Some(zeroize::Zeroizing::new([7; 32])))
+            .await;
+        state.sync_state.send_replace(SyncState::Idle);
+        // A WebDAV server alone has no PID in the status
+        state.has_services.store(true, Ordering::SeqCst);
+        let manifest = crate::home_sync::get_manifest_path(&state.target_mount_path, "Documents");
+        crate::home_sync::save_manifest(&manifest, &Default::default()).unwrap();
+        let cfg = state.daemon_config.read().await.clone();
+
+        let stop_vault = async {
+            let mut changes = state.sync_state.subscribe();
+            changes
+                .wait_for(|now| *now == SyncState::Locked)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(manifest.exists(), "the vault is still running");
+            state.has_services.store(false, Ordering::SeqCst);
+        };
+        // As if the daemon was killed at the moment when the new storage would be saved
+        let commit = async || {
+            assert!(!manifest.exists());
+            assert!(state.master_key.read().await.is_none());
+            assert!(
+                state.services_lock.try_lock().is_err(),
+                "nothing can be mounted now"
+            );
+            Err("killed".to_string())
+        };
+        let (switched, ()) =
+            tokio::join!(IpcServer::switch_storage(&state, &cfg, commit), stop_vault);
+        assert_eq!(switched, Err("killed".to_string()));
+        assert!(state.services_lock.try_lock().is_ok());
+        crate::home_sync::take_cancel_request();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_after_a_new_login_only_the_file_id_proves_the_same_account() {
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_id_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rclone = dir.join("rclone");
+        let script =
+            "#!/bin/sh\necho '{\"Path\":\"f\",\"Size\":64,\"IsDir\":false,\"ID\":\"id-1\"}'\n";
+        std::fs::write(&rclone, script).unwrap();
+        std::fs::set_permissions(&rclone, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine = CryptoEngine::from_key([7; 32]);
+        let (header, _) = engine.create_v3_header();
+        let cfg = |id: Option<&str>| DaemonConfig {
+            rclone_remote: "r".to_string(),
+            vault_verification_tag: Some("tag".to_string()),
+            vault_identity: VaultIdentity::new("tag", &header, id.map(str::to_string)),
+            ..DaemonConfig::default()
+        };
+        let storage = |prefix: Option<&str>| CloudStorage {
+            rclone_bin: rclone.to_string_lossy().to_string(),
+            config: None,
+            remote: "r".to_string(),
+            root_prefix: prefix.map(str::to_string),
+        };
+        let conf = "[r]\ntype = drive\ntoken = {}\n";
+        for (id, prefix, expected) in [
+            (Some("id-1"), None, true),
+            (Some("id-2"), None, false),
+            (None, None, false),
+            (Some("id-1"), Some("elsewhere"), false),
+        ] {
+            let is_same = IpcServer::is_same_storage(&cfg(id), &storage(prefix), conf, conf).await;
+            assert_eq!(is_same, expected, "{id:?} {prefix:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_folders_are_marked_when_they_become_selected() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_select_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        let state = test_state(&dir);
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let client = tokio::sync::Mutex::new(BufReader::new(client));
+        // Sends a command and returns the marks that it has set
+        let marks = |command: IpcCommand| {
+            let (client, dir) = (&client, &dir);
+            async move {
+                let mut client = client.lock().await;
+                let line = serde_json::to_string(&command).unwrap() + "\n";
+                client.write_all(line.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                client.read_line(&mut line).await.unwrap();
+                let reply: IpcResponse = serde_json::from_str(&line).unwrap();
+                assert!(!matches!(reply, IpcResponse::Err(_)), "{command:?}: {line}");
+                let mut marks = Vec::new();
+                for entry in std::fs::read_dir(dir.join("sync_state"))
+                    .into_iter()
+                    .flatten()
+                {
+                    let path = entry.unwrap().path();
+                    if path.extension().is_some_and(|e| e == "selected") {
+                        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+                        marks.push(name.split("_").take(2).collect::<Vec<_>>().join("_"));
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+                marks.sort();
+                marks
+            }
+        };
+        let select = |names: &[&str]| {
+            IpcCommand::SetSyncFolders(names.iter().map(|name| name.to_string()).collect())
+        };
+        let toggle = |enabled| IpcCommand::ToggleCustomSyncFolder {
+            alias: "Photos".to_string(),
+            enabled,
+        };
+
+        assert_eq!(marks(select(&["Documents"])).await, ["Documents"]);
+        let both = marks(select(&["Documents", "Music"])).await;
+        assert_eq!(both, ["Music"], "Documents was selected all the time");
+        assert!(marks(select(&["Music"])).await.is_empty());
+        assert_eq!(marks(select(&["Documents", "Music"])).await, ["Documents"]);
+
+        let add = IpcCommand::AddCustomSyncFolder {
+            alias: "Photos".to_string(),
+            local_path: photos.to_string_lossy().to_string(),
+        };
+        assert_eq!(marks(add).await, ["custom_Photos"]);
+        assert!(marks(toggle(true)).await.is_empty(), "it was on already");
+        assert!(marks(toggle(false)).await.is_empty());
+
+        // Known hidden files were not looked at, either
+        let all = ["Documents", "Music", "custom_Photos"];
+        assert!(marks(IpcCommand::SetSyncHiddenFiles(false))
+            .await
+            .is_empty());
+        assert_eq!(marks(IpcCommand::SetSyncHiddenFiles(true)).await, all);
+        assert!(marks(IpcCommand::SetSyncHiddenFiles(true)).await.is_empty());
+        assert!(marks(IpcCommand::SetSyncHiddenFiles(false))
+            .await
+            .is_empty());
+
+        assert_eq!(marks(toggle(true)).await, ["custom_Photos"]);
+
+        // A running cycle ends as soon as a folder is not selected any more
+        let remove = IpcCommand::RemoveCustomSyncFolder {
+            alias: "Photos".to_string(),
+        };
+        crate::home_sync::take_cancel_request();
+        for (command, is_cancelled) in [
+            (select(&["Documents", "Music"]), false),
+            (select(&["Documents", "Music", "Videos"]), false),
+            (select(&["Videos"]), true),
+            (toggle(true), false),
+            (toggle(false), true),
+            (remove, true),
+        ] {
+            let name = format!("{command:?}");
+            marks(command).await;
+            let was_cancelled = crate::home_sync::take_cancel_request();
+            assert_eq!(was_cancelled, is_cancelled, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

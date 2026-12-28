@@ -5,8 +5,8 @@ use crate::setup_wizard::{
 };
 use crate::tauri_bridge::{
     self, AboutInfoPayload, CustomSyncFolder, DaemonStatusPayload, SyncActivityEntry,
-    SyncActivityKind, SyncFolderInfo, SyncState, SystemThemeInfo, TransferStats, TrashStatsPayload,
-    UpdateCheckPayload,
+    SyncActivityKind, SyncDetailsPayload, SyncFolderInfo, SyncIssueEntry, SyncState,
+    SystemThemeInfo, TransferStats, TrashStatsPayload, UpdateCheckPayload,
 };
 use leptos::*;
 
@@ -206,11 +206,304 @@ fn initial_language() -> Language {
     }
 }
 
+fn is_input_focused(node_ref: &NodeRef<html::Input>) -> bool {
+    let Some(el) = node_ref.get_untracked() else {
+        return false;
+    };
+    let Some(active) = leptos::web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+    else {
+        return false;
+    };
+    let input_el: &web_sys::Element = el.as_ref();
+    input_el.is_same_node(Some(&active))
+}
+
+fn is_container_focused(node_ref: &NodeRef<html::Div>) -> bool {
+    let Some(el) = node_ref.get_untracked() else {
+        return false;
+    };
+    let Some(active) = leptos::web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+    else {
+        return false;
+    };
+    let div_el: &web_sys::Element = el.as_ref();
+    div_el.contains(Some(&active))
+}
+
+fn format_issue_path(entry: &SyncIssueEntry) -> String {
+    if entry.path.is_empty() {
+        entry.folder.clone()
+    } else {
+        format!("{}/{}", entry.folder, entry.path)
+    }
+}
+
+fn status_dot_and_label(st: &DaemonStatusPayload, lang: Language) -> (&'static str, String) {
+    match &st.state {
+        SyncState::SetupRequired => (
+            "status-dot dot-paused",
+            lang.state_setup_required().to_string(),
+        ),
+        SyncState::Locked => ("status-dot dot-paused", lang.state_locked().to_string()),
+        SyncState::Connecting => (
+            "status-dot dot-connecting",
+            lang.state_connecting().to_string(),
+        ),
+        SyncState::Paused => ("status-dot dot-paused", lang.state_paused().to_string()),
+        SyncState::Offline => ("status-dot dot-offline", lang.state_offline().to_string()),
+        SyncState::Error(err) => ("status-dot dot-error", lang.translate_error(err)),
+        SyncState::Idle | SyncState::Syncing => {
+            if let Some(ref summary) = st.sync {
+                if summary.cloud_unreachable {
+                    return (
+                        "status-dot dot-warning",
+                        lang.status_cloud_unreachable(summary.pending_files),
+                    );
+                }
+                if summary.problems > 0 {
+                    return (
+                        "status-dot dot-warning",
+                        lang.status_problems_count(summary.problems),
+                    );
+                }
+                if summary.pending_files > 0 {
+                    let size = format_bytes(summary.pending_bytes);
+                    return (
+                        "status-dot dot-syncing",
+                        lang.status_uploading_left(summary.pending_files, &size),
+                    );
+                }
+            }
+            if matches!(st.state, SyncState::Syncing) {
+                ("status-dot dot-syncing", lang.state_syncing().to_string())
+            } else {
+                ("status-dot dot-idle", lang.state_idle().to_string())
+            }
+        }
+    }
+}
+
+/// How often `GetSyncDetails` is refreshed while the section is visible and counts are unchanged.
+const DETAILS_REFRESH_INTERVAL_MS: f64 = 30_000.0;
+
+/// Fetches `GetSyncDetails` when counts change, after reconnect, when the skipped section is
+/// opened, or periodically (at most every 30 s) while the section is visible.
+#[derive(Clone, Copy)]
+struct SyncDetailsLoader {
+    details: RwSignal<SyncDetailsPayload>,
+    loaded_key: RwSignal<Option<(u64, u64)>>,
+    requested_key: RwSignal<Option<(u64, u64)>>,
+    last_fetch_ms: RwSignal<f64>,
+    loading: RwSignal<bool>,
+    skipped_expanded: RwSignal<bool>,
+    active_tab: ReadSignal<ActiveTab>,
+}
+
+impl SyncDetailsLoader {
+    fn reset_requested(&self) {
+        self.requested_key.set(None);
+        self.last_fetch_ms.set(0.0);
+    }
+
+    fn sync_with_status(&self, st: &DaemonStatusPayload) {
+        let Some(ref summary) = st.sync else {
+            return;
+        };
+        let key = (summary.problems, summary.skipped);
+        if summary.problems == 0 && summary.skipped == 0 {
+            if !self.details.get_untracked().problems.is_empty()
+                || !self.details.get_untracked().skipped.is_empty()
+            {
+                self.details.set(SyncDetailsPayload::default());
+            }
+            self.loaded_key.set(Some(key));
+            self.requested_key.set(Some(key));
+            self.last_fetch_ms.set(0.0);
+            self.skipped_expanded.set(false);
+            return;
+        }
+        if summary.problems == 0 && !self.details.get_untracked().problems.is_empty() {
+            self.details.update(|d| {
+                d.problems.clear();
+                d.summary.problems = 0;
+            });
+        }
+        let section_needed = summary.problems > 0 || self.skipped_expanded.get_untracked();
+        if !section_needed {
+            if self
+                .requested_key
+                .get_untracked()
+                .is_some_and(|(p, _)| p > 0)
+            {
+                self.reset_requested();
+            }
+            if self.loaded_key.get_untracked().is_some_and(|(p, _)| p > 0) {
+                self.loaded_key.set(None);
+            }
+            return;
+        }
+        let key_changed = self.requested_key.get_untracked() != Some(key);
+        let section_visible =
+            self.active_tab.get_untracked() == ActiveTab::SyncFolders && !is_document_hidden();
+        let refresh_due = section_visible
+            && !self.loading.get_untracked()
+            && (js_sys::Date::now() - self.last_fetch_ms.get_untracked())
+                >= DETAILS_REFRESH_INTERVAL_MS;
+        if key_changed || refresh_due {
+            self.spawn_fetch(key);
+        }
+    }
+
+    fn spawn_fetch(self, key: (u64, u64)) {
+        self.requested_key.set(Some(key));
+        self.last_fetch_ms.set(js_sys::Date::now());
+        self.loading.set(true);
+        leptos::spawn_local(async move {
+            match tauri_bridge::get_sync_details().await {
+                Ok(payload) => {
+                    let loaded = (payload.summary.problems, payload.summary.skipped);
+                    if self.details.get_untracked() != payload {
+                        self.details.set(payload);
+                    }
+                    self.loaded_key.set(Some(loaded));
+                }
+                Err(err) => {
+                    leptos::logging::warn!("Failed to load sync details: {err}");
+                }
+            }
+            self.loading.set(false);
+        });
+    }
+}
+
+/// Loads all daemon-backed lists and settings without replacing known values on error or while the
+/// user is editing a field.
+#[derive(Clone, Copy)]
+struct DaemonDataLoader {
+    set_sync_folders: WriteSignal<Vec<SyncFolderInfo>>,
+    set_custom_folders: WriteSignal<Vec<CustomSyncFolder>>,
+    set_sync_hidden_files: WriteSignal<bool>,
+    set_active_provider_id: WriteSignal<String>,
+    set_active_provider_display: WriteSignal<String>,
+    set_active_remote_name: WriteSignal<String>,
+    set_active_root_prefix: WriteSignal<Option<String>>,
+    provider_form: ProviderFormState,
+    provider_saving: RwSignal<bool>,
+    provider_form_dirty: RwSignal<bool>,
+    provider_form_ref: NodeRef<html::Div>,
+    set_trash_retention_days_input: WriteSignal<String>,
+    set_trash_max_size_mb_input: WriteSignal<String>,
+    set_max_delete_threshold_input: WriteSignal<String>,
+    trash_retention_ref: NodeRef<html::Input>,
+    trash_max_size_ref: NodeRef<html::Input>,
+    max_delete_ref: NodeRef<html::Input>,
+    safety_dirty: RwSignal<(bool, bool, bool)>,
+    set_upload_limit_input: WriteSignal<String>,
+    set_download_limit_input: WriteSignal<String>,
+    set_pause_on_metered: WriteSignal<bool>,
+    set_is_currently_metered: WriteSignal<bool>,
+    upload_limit_ref: NodeRef<html::Input>,
+    download_limit_ref: NodeRef<html::Input>,
+    network_dirty: RwSignal<(bool, bool, bool)>,
+    set_about_info: WriteSignal<Option<AboutInfoPayload>>,
+    details_loader: SyncDetailsLoader,
+}
+
+impl DaemonDataLoader {
+    async fn load_all(&self) {
+        match tauri_bridge::get_sync_folders().await {
+            Ok(flds) => self.set_sync_folders.set(flds),
+            Err(err) => leptos::logging::warn!("Failed to load sync folders: {err}"),
+        }
+        match tauri_bridge::get_custom_sync_folders().await {
+            Ok(custom_flds) => self.set_custom_folders.set(custom_flds),
+            Err(err) => leptos::logging::warn!("Failed to load custom sync folders: {err}"),
+        }
+        match tauri_bridge::get_sync_hidden_files().await {
+            Ok(hidden) => self.set_sync_hidden_files.set(hidden),
+            Err(err) => leptos::logging::warn!("Failed to load hidden-file preference: {err}"),
+        }
+
+        if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
+            self.set_active_provider_id.set(prov_st.provider.clone());
+            self.set_active_provider_display
+                .set(prov_st.provider_display_name.clone());
+            self.set_active_remote_name.set(prov_st.remote_name.clone());
+            self.set_active_root_prefix.set(prov_st.root_prefix.clone());
+            if !self.provider_saving.get_untracked()
+                && !self.provider_form_dirty.get_untracked()
+                && !is_container_focused(&self.provider_form_ref)
+            {
+                self.provider_form.apply_status(&prov_st);
+            }
+        }
+
+        if let Ok(creds) = tauri_bridge::get_drive_api_credentials().await {
+            if !self.provider_saving.get_untracked()
+                && !self.provider_form_dirty.get_untracked()
+                && !is_container_focused(&self.provider_form_ref)
+            {
+                self.provider_form.client_id.set(creds.client_id);
+                self.provider_form.client_secret.set(creds.client_secret);
+            }
+        }
+
+        if let Ok(safety) = tauri_bridge::get_storage_safety_settings().await {
+            let (retention_dirty, max_size_dirty, max_delete_dirty) =
+                self.safety_dirty.get_untracked();
+            if !retention_dirty && !is_input_focused(&self.trash_retention_ref) {
+                self.set_trash_retention_days_input
+                    .set(safety.trash_retention_days.to_string());
+            }
+            if !max_size_dirty && !is_input_focused(&self.trash_max_size_ref) {
+                self.set_trash_max_size_mb_input
+                    .set(safety.trash_max_size_mb.to_string());
+            }
+            if !max_delete_dirty && !is_input_focused(&self.max_delete_ref) {
+                self.set_max_delete_threshold_input
+                    .set(safety.max_delete_threshold.to_string());
+            }
+        }
+
+        if let Ok(net) = tauri_bridge::get_network_settings().await {
+            let (upload_dirty, download_dirty, metered_dirty) = self.network_dirty.get_untracked();
+            if !upload_dirty && !is_input_focused(&self.upload_limit_ref) {
+                self.set_upload_limit_input
+                    .set(net.upload_limit_kbps.to_string());
+            }
+            if !download_dirty && !is_input_focused(&self.download_limit_ref) {
+                self.set_download_limit_input
+                    .set(net.download_limit_kbps.to_string());
+            }
+            if !metered_dirty {
+                self.set_pause_on_metered.set(net.pause_on_metered);
+            }
+            self.set_is_currently_metered.set(net.is_currently_metered);
+        }
+
+        if let Ok(about) = tauri_bridge::get_about_info().await {
+            self.set_about_info.set(Some(about));
+        }
+    }
+
+    fn spawn_load(self) {
+        leptos::spawn_local(async move {
+            self.load_all().await;
+        });
+    }
+}
+
 async fn fetch_and_apply_status(
     is_paused: ReadSignal<bool>,
     set_is_paused: WriteSignal<bool>,
     set_is_setup_done: SetupDoneSetter,
+    status: ReadSignal<DaemonStatusPayload>,
     set_status: WriteSignal<DaemonStatusPayload>,
+    data_loader: DaemonDataLoader,
     initial_fetch: bool,
 ) {
     match tauri_bridge::get_sync_state().await {
@@ -224,7 +517,17 @@ async fn fetch_and_apply_status(
             } else if initial_fetch || !matches!(st.state, SyncState::Offline) {
                 set_is_setup_done.set(true);
             }
+            let was_offline = matches!(status.get_untracked().state, SyncState::Offline);
+            let next_is_offline = matches!(st.state, SyncState::Offline);
+            let reconnected = !initial_fetch && was_offline && !next_is_offline;
+            if reconnected {
+                data_loader.details_loader.reset_requested();
+            }
+            data_loader.details_loader.sync_with_status(&st);
             set_status.set(st);
+            if reconnected {
+                data_loader.spawn_load();
+            }
         }
         Err(err) => {
             leptos::logging::warn!("Failed to fetch sync state: {err}");
@@ -267,6 +570,23 @@ pub fn App() -> impl IntoView {
             },
         );
     };
+    create_effect(move |_| {
+        let current_lang = lang.get();
+        let labels = tauri_bridge::TrayLabels {
+            open_window: current_lang.tray_open_window().to_string(),
+            hide_window: current_lang.tray_hide_window().to_string(),
+            open_folder: current_lang.tray_open_folder().to_string(),
+            sync_now: current_lang.tray_sync_now().to_string(),
+            pause: current_lang.tray_pause().to_string(),
+            resume: current_lang.tray_resume().to_string(),
+            quit: current_lang.tray_quit().to_string(),
+        };
+        leptos::spawn_local(async move {
+            if let Err(err) = tauri_bridge::set_tray_labels(labels).await {
+                leptos::logging::warn!("Failed to update tray labels: {err}");
+            }
+        });
+    });
     let (active_tab, set_active_tab) = create_signal(ActiveTab::SyncFolders);
     let (is_initialized, set_is_initialized) = create_signal(false);
     let (is_setup_done, set_setup_done_signal) = create_signal(false);
@@ -410,6 +730,7 @@ pub fn App() -> impl IntoView {
         fuse_pid: None,
         raw_mount_path: String::new(),
         target_mount_path: String::new(),
+        sync: None,
     });
     let (stats, set_stats) = create_signal(TransferStats {
         upload_speed: 0,
@@ -439,6 +760,8 @@ pub fn App() -> impl IntoView {
     let (active_remote_name, set_active_remote_name) = create_signal("mycloud_drive".to_string());
     let (active_root_prefix, set_active_root_prefix) = create_signal(Option::<String>::None);
     let provider_saving = create_rw_signal(false);
+    let provider_form_dirty = create_rw_signal(false);
+    let provider_form_ref = create_node_ref::<html::Div>();
     let (provider_feedback_msg, set_provider_feedback_msg) =
         create_signal(Option::<(bool, String)>::None);
 
@@ -448,6 +771,10 @@ pub fn App() -> impl IntoView {
     let (trash_max_size_mb_input, set_trash_max_size_mb_input) = create_signal("5120".to_string());
     let (max_delete_threshold_input, set_max_delete_threshold_input) =
         create_signal("100".to_string());
+    let trash_retention_ref = create_node_ref::<html::Input>();
+    let trash_max_size_ref = create_node_ref::<html::Input>();
+    let max_delete_ref = create_node_ref::<html::Input>();
+    let safety_dirty = create_rw_signal((false, false, false));
     let (trash_stats, set_trash_stats) = create_signal(TrashStatsPayload::default());
     let (trash_loading, set_trash_loading) = create_signal(false);
     let (trash_emptying, set_trash_emptying) = create_signal(false);
@@ -460,6 +787,9 @@ pub fn App() -> impl IntoView {
     let (download_limit_input, set_download_limit_input) = create_signal("0".to_string());
     let (pause_on_metered, set_pause_on_metered) = create_signal(false);
     let (is_currently_metered, set_is_currently_metered) = create_signal(false);
+    let upload_limit_ref = create_node_ref::<html::Input>();
+    let download_limit_ref = create_node_ref::<html::Input>();
+    let network_dirty = create_rw_signal((false, false, false));
     let (network_saving, set_network_saving) = create_signal(false);
     let (network_feedback_msg, set_network_feedback_msg) =
         create_signal(Option::<(bool, String)>::None);
@@ -478,6 +808,64 @@ pub fn App() -> impl IntoView {
     let (activity_feedback_msg, set_activity_feedback_msg) =
         create_signal(Option::<(bool, String)>::None);
 
+    // Sync details (problem and skipped item lists loaded on change or expand)
+    let sync_details = create_rw_signal(SyncDetailsPayload::default());
+    let sync_details_loaded_key = create_rw_signal(Option::<(u64, u64)>::None);
+    let sync_details_requested_key = create_rw_signal(Option::<(u64, u64)>::None);
+    let sync_details_last_fetch_ms = create_rw_signal(0.0_f64);
+    let sync_details_loading = create_rw_signal(false);
+    let skipped_expanded = create_rw_signal(false);
+    let details_loader = SyncDetailsLoader {
+        details: sync_details,
+        loaded_key: sync_details_loaded_key,
+        requested_key: sync_details_requested_key,
+        last_fetch_ms: sync_details_last_fetch_ms,
+        loading: sync_details_loading,
+        skipped_expanded,
+        active_tab,
+    };
+    let status_dot_class = create_memo(move |_| status_dot_and_label(&status.get(), lang.get()).0);
+    let status_label_text = create_memo(move |_| status_dot_and_label(&status.get(), lang.get()).1);
+    let issue_counts = create_memo(move |_| {
+        status
+            .get()
+            .sync
+            .map(|s| (s.problems, s.skipped))
+            .unwrap_or((0, 0))
+    });
+    let problem_items = create_memo(move |_| sync_details.get().problems);
+    let skipped_items = create_memo(move |_| sync_details.get().skipped);
+
+    let data_loader = DaemonDataLoader {
+        set_sync_folders,
+        set_custom_folders,
+        set_sync_hidden_files,
+        set_active_provider_id,
+        set_active_provider_display,
+        set_active_remote_name,
+        set_active_root_prefix,
+        provider_form,
+        provider_saving,
+        provider_form_dirty,
+        provider_form_ref,
+        set_trash_retention_days_input,
+        set_trash_max_size_mb_input,
+        set_max_delete_threshold_input,
+        trash_retention_ref,
+        trash_max_size_ref,
+        max_delete_ref,
+        safety_dirty,
+        set_upload_limit_input,
+        set_download_limit_input,
+        set_pause_on_metered,
+        set_is_currently_metered,
+        upload_limit_ref,
+        download_limit_ref,
+        network_dirty,
+        set_about_info,
+        details_loader,
+    };
+
     // Single unified initialization and adaptive polling sequence
     create_effect(move |_| {
         leptos::spawn_local(async move {
@@ -489,7 +877,9 @@ pub fn App() -> impl IntoView {
                 is_paused,
                 set_is_paused,
                 set_is_setup_done,
+                status,
                 set_status,
+                data_loader,
                 true,
             )
             .await;
@@ -497,43 +887,7 @@ pub fn App() -> impl IntoView {
             let tr = tauri_bridge::get_transfer_stats().await;
             set_stats.set(tr);
 
-            let flds = tauri_bridge::get_sync_folders().await;
-            set_sync_folders.set(flds);
-            let custom_flds = tauri_bridge::get_custom_sync_folders().await;
-            set_custom_folders.set(custom_flds);
-
-            let hidden = tauri_bridge::get_sync_hidden_files().await;
-            set_sync_hidden_files.set(hidden);
-
-            if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
-                set_active_provider_id.set(prov_st.provider.clone());
-                set_active_provider_display.set(prov_st.provider_display_name.clone());
-                set_active_remote_name.set(prov_st.remote_name.clone());
-                set_active_root_prefix.set(prov_st.root_prefix.clone());
-                provider_form.apply_status(&prov_st);
-            }
-
-            if let Ok(creds) = tauri_bridge::get_drive_api_credentials().await {
-                provider_form.client_id.set(creds.client_id);
-                provider_form.client_secret.set(creds.client_secret);
-            }
-
-            if let Ok(safety) = tauri_bridge::get_storage_safety_settings().await {
-                set_trash_retention_days_input.set(safety.trash_retention_days.to_string());
-                set_trash_max_size_mb_input.set(safety.trash_max_size_mb.to_string());
-                set_max_delete_threshold_input.set(safety.max_delete_threshold.to_string());
-            }
-
-            if let Ok(net) = tauri_bridge::get_network_settings().await {
-                set_upload_limit_input.set(net.upload_limit_kbps.to_string());
-                set_download_limit_input.set(net.download_limit_kbps.to_string());
-                set_pause_on_metered.set(net.pause_on_metered);
-                set_is_currently_metered.set(net.is_currently_metered);
-            }
-
-            if let Ok(about) = tauri_bridge::get_about_info().await {
-                set_about_info.set(Some(about));
-            }
+            data_loader.load_all().await;
 
             // Mark ready: exact single transition directly to the designated screen
             set_is_initialized.set(true);
@@ -550,7 +904,9 @@ pub fn App() -> impl IntoView {
                     is_paused,
                     set_is_paused,
                     set_is_setup_done,
+                    status,
                     set_status,
+                    data_loader,
                     false,
                 )
                 .await;
@@ -570,7 +926,9 @@ pub fn App() -> impl IntoView {
                     is_paused,
                     set_is_paused,
                     set_is_setup_done,
+                    status,
                     set_status,
+                    data_loader,
                     false,
                 )
                 .await;
@@ -600,7 +958,9 @@ pub fn App() -> impl IntoView {
                         is_paused,
                         set_is_paused,
                         set_is_setup_done,
+                        status,
                         set_status,
+                        data_loader,
                         false,
                     )
                     .await;
@@ -651,7 +1011,9 @@ pub fn App() -> impl IntoView {
                 is_paused,
                 set_is_paused,
                 set_is_setup_done,
+                status,
                 set_status,
+                data_loader,
                 false,
             )
             .await;
@@ -707,7 +1069,9 @@ pub fn App() -> impl IntoView {
                 is_paused,
                 set_is_paused,
                 set_is_setup_done,
+                status,
                 set_status,
+                data_loader,
                 false,
             )
             .await;
@@ -751,7 +1115,9 @@ pub fn App() -> impl IntoView {
                 Err(err) => {
                     // Show what is really configured instead of the rejected choice
                     set_home_folders_error.set(Some(lang.get_untracked().translate_error(&err)));
-                    set_sync_folders.set(tauri_bridge::get_sync_folders().await);
+                    if let Ok(flds) = tauri_bridge::get_sync_folders().await {
+                        set_sync_folders.set(flds);
+                    }
                 }
             }
         });
@@ -820,8 +1186,9 @@ pub fn App() -> impl IntoView {
                 Err(e) => {
                     let translated = lang.get_untracked().translate_error(&e);
                     set_custom_feedback_msg.set(Some((true, translated)));
-                    let fresh = tauri_bridge::get_custom_sync_folders().await;
-                    set_custom_folders.set(fresh);
+                    if let Ok(fresh) = tauri_bridge::get_custom_sync_folders().await {
+                        set_custom_folders.set(fresh);
+                    }
                 }
             }
         });
@@ -843,6 +1210,74 @@ pub fn App() -> impl IntoView {
                 Err(e) => {
                     let translated = lang.get_untracked().translate_error(&e);
                     set_custom_feedback_msg.set(Some((true, translated)));
+                }
+            }
+        });
+    };
+
+    let on_set_upload_only = move |scope: &'static str, folder: String, upload_only: bool| {
+        let mut previous = !upload_only;
+        if scope == "home" {
+            set_sync_folders.update(|folders| {
+                for f in folders.iter_mut() {
+                    if f.rel_path == folder {
+                        previous = f.upload_only;
+                        f.upload_only = upload_only;
+                    }
+                }
+            });
+            set_home_folders_error.set(None);
+        } else {
+            set_custom_folders.update(|list| {
+                for item in list.iter_mut() {
+                    if item.alias == folder {
+                        previous = item.upload_only;
+                        item.upload_only = upload_only;
+                    }
+                }
+            });
+            set_custom_feedback_msg.set(None);
+        }
+
+        leptos::spawn_local(async move {
+            let folder_for_reload = folder.clone();
+            match tauri_bridge::set_upload_only(scope.to_string(), folder, upload_only).await {
+                Ok(_) => {
+                    if scope == "home" {
+                        if let Ok(flds) = tauri_bridge::get_sync_folders().await {
+                            set_sync_folders.set(flds);
+                        }
+                    } else if let Ok(fresh) = tauri_bridge::get_custom_sync_folders().await {
+                        set_custom_folders.set(fresh);
+                    }
+                }
+                Err(err) => {
+                    let translated = lang.get_untracked().translate_error(&err);
+                    if scope == "home" {
+                        set_home_folders_error.set(Some(translated));
+                        match tauri_bridge::get_sync_folders().await {
+                            Ok(flds) => set_sync_folders.set(flds),
+                            Err(_) => set_sync_folders.update(|folders| {
+                                for f in folders.iter_mut() {
+                                    if f.rel_path == folder_for_reload {
+                                        f.upload_only = previous;
+                                    }
+                                }
+                            }),
+                        }
+                    } else {
+                        set_custom_feedback_msg.set(Some((true, translated)));
+                        match tauri_bridge::get_custom_sync_folders().await {
+                            Ok(fresh) => set_custom_folders.set(fresh),
+                            Err(_) => set_custom_folders.update(|list| {
+                                for item in list.iter_mut() {
+                                    if item.alias == folder_for_reload {
+                                        item.upload_only = previous;
+                                    }
+                                }
+                            }),
+                        }
+                    }
                 }
             }
         });
@@ -881,6 +1316,7 @@ pub fn App() -> impl IntoView {
             match tauri_bridge::configure_cloud_provider(req).await {
                 Ok(_) => {
                     provider_form.scrub_secrets();
+                    provider_form_dirty.set(false);
                     if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
                         set_active_provider_id.set(prov_st.provider.clone());
                         set_active_provider_display.set(prov_st.provider_display_name.clone());
@@ -903,7 +1339,9 @@ pub fn App() -> impl IntoView {
                         is_paused,
                         set_is_paused,
                         set_is_setup_done,
+                        status,
                         set_status,
+                        data_loader,
                         false,
                     )
                     .await;
@@ -1003,6 +1441,32 @@ pub fn App() -> impl IntoView {
             .await
             {
                 Ok(_) => {
+                    let cur_ret = trash_retention_days_input
+                        .get_untracked()
+                        .trim()
+                        .parse::<u32>()
+                        .ok();
+                    let cur_max = trash_max_size_mb_input
+                        .get_untracked()
+                        .trim()
+                        .parse::<u64>()
+                        .ok();
+                    let cur_del = max_delete_threshold_input
+                        .get_untracked()
+                        .trim()
+                        .parse::<u32>()
+                        .ok();
+                    safety_dirty.update(|(r_dirty, s_dirty, d_dirty)| {
+                        if cur_ret == Some(retention_days) {
+                            *r_dirty = false;
+                        }
+                        if cur_max == Some(max_size_mb) {
+                            *s_dirty = false;
+                        }
+                        if cur_del == Some(max_delete_threshold) {
+                            *d_dirty = false;
+                        }
+                    });
                     set_safety_feedback_msg.set(Some((
                         false,
                         lang.get_untracked().settings_safety_saved_msg().to_string(),
@@ -1011,7 +1475,9 @@ pub fn App() -> impl IntoView {
                         is_paused,
                         set_is_paused,
                         set_is_setup_done,
+                        status,
                         set_status,
+                        data_loader,
                         false,
                     )
                     .await;
@@ -1051,6 +1517,28 @@ pub fn App() -> impl IntoView {
                 .await
             {
                 Ok(_) => {
+                    let cur_up = upload_limit_input
+                        .get_untracked()
+                        .trim()
+                        .parse::<u64>()
+                        .ok();
+                    let cur_down = download_limit_input
+                        .get_untracked()
+                        .trim()
+                        .parse::<u64>()
+                        .ok();
+                    let cur_metered = pause_on_metered.get_untracked();
+                    network_dirty.update(|(u_dirty, d_dirty, m_dirty)| {
+                        if cur_up == Some(upload_kbps) {
+                            *u_dirty = false;
+                        }
+                        if cur_down == Some(download_kbps) {
+                            *d_dirty = false;
+                        }
+                        if cur_metered == metered_toggle {
+                            *m_dirty = false;
+                        }
+                    });
                     set_network_feedback_msg.set(Some((
                         false,
                         lang.get_untracked()
@@ -1092,26 +1580,13 @@ pub fn App() -> impl IntoView {
                 is_paused,
                 set_is_paused,
                 set_is_setup_done,
+                status,
                 set_status,
+                data_loader,
                 false,
             )
             .await;
-            if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
-                set_active_provider_id.set(prov_st.provider.clone());
-                set_active_provider_display.set(prov_st.provider_display_name.clone());
-                set_active_remote_name.set(prov_st.remote_name.clone());
-                set_active_root_prefix.set(prov_st.root_prefix.clone());
-                provider_form.apply_status(&prov_st);
-            }
-
-            if let Ok(creds) = tauri_bridge::get_drive_api_credentials().await {
-                provider_form.client_id.set(creds.client_id);
-                provider_form.client_secret.set(creds.client_secret);
-            }
-            let flds = tauri_bridge::get_sync_folders().await;
-            set_sync_folders.set(flds);
-            let custom_flds = tauri_bridge::get_custom_sync_folders().await;
-            set_custom_folders.set(custom_flds);
+            data_loader.load_all().await;
         });
     };
 
@@ -1131,12 +1606,14 @@ pub fn App() -> impl IntoView {
                 Ok(_) => {
                     set_unlock_loading.set(false);
                     set_unlock_password.set(String::new());
-                    set_status.update(|s| s.state = SyncState::Idle);
+                    set_status.update(|s| s.state = SyncState::Connecting);
                     fetch_and_apply_status(
                         is_paused,
                         set_is_paused,
                         set_is_setup_done,
+                        status,
                         set_status,
+                        data_loader,
                         false,
                     )
                     .await;
@@ -1174,12 +1651,14 @@ pub fn App() -> impl IntoView {
                     set_recovery_key_input.set(String::new());
                     set_recovery_new_pw.set(String::new());
                     set_recovery_mode.set(false);
-                    set_status.update(|s| s.state = SyncState::Idle);
+                    set_status.update(|s| s.state = SyncState::Connecting);
                     fetch_and_apply_status(
                         is_paused,
                         set_is_paused,
                         set_is_setup_done,
+                        status,
                         set_status,
+                        data_loader,
                         false,
                     )
                     .await;
@@ -1202,7 +1681,9 @@ pub fn App() -> impl IntoView {
                 is_paused,
                 set_is_paused,
                 set_is_setup_done,
+                status,
                 set_status,
+                data_loader,
                 false,
             )
             .await;
@@ -1597,32 +2078,12 @@ pub fn App() -> impl IntoView {
                             on:click=move |_| {
                                 set_active_tab.set(ActiveTab::AppSettings);
                                 refresh_trash_stats_on_demand();
-                                leptos::spawn_local(async move {
-                                    if let Ok(prov_st) = tauri_bridge::get_cloud_provider_status().await {
-                                        set_active_provider_id.set(prov_st.provider.clone());
-                                        set_active_provider_display.set(prov_st.provider_display_name.clone());
-                                        set_active_remote_name.set(prov_st.remote_name.clone());
-                                        set_active_root_prefix.set(prov_st.root_prefix.clone());
-                                        if !provider_saving.get_untracked() {
-                                            provider_form.apply_status(&prov_st);
-                                        }
-                                    }
-                                    if let Ok(creds) = tauri_bridge::get_drive_api_credentials().await {
-                                        provider_form.client_id.set(creds.client_id);
-                                        provider_form.client_secret.set(creds.client_secret);
-                                    }
-                                    if let Ok(safety) = tauri_bridge::get_storage_safety_settings().await {
-                                        set_trash_retention_days_input.set(safety.trash_retention_days.to_string());
-                                        set_trash_max_size_mb_input.set(safety.trash_max_size_mb.to_string());
-                                        set_max_delete_threshold_input.set(safety.max_delete_threshold.to_string());
-                                    }
-                                    if let Ok(net) = tauri_bridge::get_network_settings().await {
-                                        set_upload_limit_input.set(net.upload_limit_kbps.to_string());
-                                        set_download_limit_input.set(net.download_limit_kbps.to_string());
-                                        set_pause_on_metered.set(net.pause_on_metered);
-                                        set_is_currently_metered.set(net.is_currently_metered);
-                                    }
-                                });
+                                safety_dirty.set((false, false, false));
+                                network_dirty.set((false, false, false));
+                                if !provider_saving.get_untracked() {
+                                    provider_form_dirty.set(false);
+                                }
+                                data_loader.spawn_load();
                             }
                         >
                             <span class="nav-icon">
@@ -1644,14 +2105,14 @@ pub fn App() -> impl IntoView {
                             if quota_unavailable {
                                 view! {
                                     <div class="storage-status-row">
-                                        <span>{lang.get().storage_short_label()}: "—"</span>
+                                        <span>{format!("{}: —", lang.get().storage_short_label())}</span>
                                         <span class="storage-pct-badge">{active_provider_display.get()}</span>
                                     </div>
                                 }.into_view()
                             } else if is_connecting || s.storage_total == 0 {
                                 view! {
                                     <div class="storage-status-row">
-                                        <span>{lang.get().storage_short_label()}: "..."</span>
+                                        <span>{format!("{}: ...", lang.get().storage_short_label())}</span>
                                         <span class="storage-pct-badge">"..."</span>
                                     </div>
                                 }.into_view()
@@ -1661,7 +2122,7 @@ pub fn App() -> impl IntoView {
                                 let pct = (s.storage_used as f64 / s.storage_total as f64) * 100.0;
                                 view! {
                                     <div class="storage-status-row">
-                                        <span>{lang.get().storage_short_label()}: {format!("{} / {}", used_str, total_str)}</span>
+                                        <span>{format!("{}: {} / {}", lang.get().storage_short_label(), used_str, total_str)}</span>
                                         <span class="storage-pct-badge">{format!("{:.0}%", pct.min(100.0))}</span>
                                     </div>
                                 }.into_view()
@@ -1707,34 +2168,9 @@ pub fn App() -> impl IntoView {
                         // Top Status & Action Toolbar (.status-toolbar)
                         <div class="status-toolbar">
                             <div class="status-left">
-                                {move || {
-                                    let st = status.get();
-                                    let dot_class = match st.state {
-                                        SyncState::SetupRequired => "status-dot dot-paused",
-                                        SyncState::Locked => "status-dot dot-paused",
-                                        SyncState::Connecting => "status-dot dot-connecting",
-                                        SyncState::Idle => "status-dot dot-idle",
-                                        SyncState::Syncing => "status-dot dot-syncing",
-                                        SyncState::Paused => "status-dot dot-paused",
-                                        SyncState::Offline => "status-dot dot-offline",
-                                        SyncState::Error(_) => "status-dot dot-error",
-                                    };
-                                    view! { <span class=dot_class></span> }
-                                }}
-                                <span class="status-label">
-                                    {move || {
-                                        let st = status.get();
-                                        match st.state {
-                                            SyncState::SetupRequired => lang.get().state_setup_required().to_string(),
-                                            SyncState::Locked => lang.get().state_locked().to_string(),
-                                            SyncState::Connecting => lang.get().state_connecting().to_string(),
-                                            SyncState::Idle => lang.get().state_idle().to_string(),
-                                            SyncState::Syncing => lang.get().state_syncing().to_string(),
-                                            SyncState::Paused => lang.get().state_paused().to_string(),
-                                            SyncState::Offline => lang.get().state_offline().to_string(),
-                                            SyncState::Error(err) => lang.get().translate_error(&err),
-                                        }
-                                    }}
+                                <span class=move || status_dot_class.get()></span>
+                                <span class="status-label" title=move || status_label_text.get()>
+                                    {move || status_label_text.get()}
                                 </span>
                                 {move || {
                                     let s = stats.get();
@@ -1786,6 +2222,236 @@ pub fn App() -> impl IntoView {
                             </div>
                         </div>
 
+                        // Problems and skipped items section (rebuilt only when counts change)
+                        {move || {
+                            let (problem_count, skipped_count) = issue_counts.get();
+                            if problem_count == 0 && skipped_count == 0 {
+                                return ().into_view();
+                            }
+                            view! {
+                                <div class="content-section" style="gap: 0.7rem;">
+                                    {if problem_count > 0 {
+                                        view! {
+                                            <div class="section-header-block">
+                                                <h3 class="section-title">{move || lang.get().sync_problems_title()}</h3>
+                                                <p class="section-subtitle">{move || lang.get().status_problems_count(problem_count)}</p>
+                                            </div>
+                                            <div class="inset-list-box">
+                                                {move || {
+                                                    let items = problem_items.get();
+                                                    if items.is_empty() && sync_details_loading.get() {
+                                                        view! {
+                                                            <div class="folder-row" style="cursor: default; justify-content: center; gap: 0.5rem;">
+                                                                <span class="spinner"></span>
+                                                                <span>"..."</span>
+                                                            </div>
+                                                        }.into_view()
+                                                    } else {
+                                                        let shown = items.len() as u64;
+                                                        let remaining = problem_count.saturating_sub(shown);
+                                                        view! {
+                                                            <>
+                                                                <For
+                                                                    each=move || items.clone()
+                                                                    key=|entry| (
+                                                                        entry.scope.clone(),
+                                                                        entry.folder.clone(),
+                                                                        entry.path.clone(),
+                                                                        entry.code.clone(),
+                                                                        entry.count,
+                                                                        entry.limit,
+                                                                    )
+                                                                    children=move |entry| {
+                                                                        let display_path = format_issue_path(&entry);
+                                                                        let title_path = display_path.clone();
+                                                                        let is_custom = entry.scope == "custom";
+                                                                        let code = entry.code.clone();
+                                                                        let code_badge = code.clone();
+                                                                        let code_advice = code.clone();
+                                                                        let count = entry.count;
+                                                                        let limit = entry.limit;
+                                                                        view! {
+                                                                            <div class="folder-row" style="cursor: default; gap: 0.75rem; align-items: flex-start;">
+                                                                                <div class="folder-meta-left" style="flex: 1; align-items: flex-start;">
+                                                                                    <span class="folder-icon-wrap" style="color: var(--color-warning); margin-top: 0.1rem;">
+                                                                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                                                                            <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/>
+                                                                                        </svg>
+                                                                                    </span>
+                                                                                    <div class="folder-name-col" style="gap: 0.2rem; flex: 1;">
+                                                                                        <div style="display: flex; align-items: center; gap: 0.45rem; min-width: 0;">
+                                                                                            <span class="folder-name selectable-text" style="font-size: 0.88rem;" title=title_path>{display_path}</span>
+                                                                                            {if is_custom {
+                                                                                                view! {
+                                                                                                    <span class="system-badge" style="font-size: 0.68rem; color: var(--text-secondary); flex-shrink: 0;">
+                                                                                                        {move || lang.get().activity_scope_custom()}
+                                                                                                    </span>
+                                                                                                }.into_view()
+                                                                                            } else {
+                                                                                                ().into_view()
+                                                                                            }}
+                                                                                        </div>
+                                                                                        <span style="font-size: 0.8rem; color: var(--text-primary); white-space: normal; overflow-wrap: anywhere;">
+                                                                                            {move || lang.get().sync_problem_reason(&code, count, limit)}
+                                                                                        </span>
+                                                                                        {move || lang.get().sync_problem_advice(&code_advice).map(|advice| view! {
+                                                                                            <span style="font-size: 0.76rem; color: var(--text-secondary); white-space: normal; overflow-wrap: anywhere;">
+                                                                                                {advice}
+                                                                                            </span>
+                                                                                        })}
+                                                                                    </div>
+                                                                                </div>
+                                                                                <span
+                                                                                    class="system-badge"
+                                                                                    style="flex-shrink: 0; border-color: var(--color-warning); color: var(--text-primary);"
+                                                                                >
+                                                                                    {move || lang.get().sync_problem_badge(&code_badge)}
+                                                                                </span>
+                                                                            </div>
+                                                                        }
+                                                                    }
+                                                                />
+                                                                {if remaining > 0 {
+                                                                    view! {
+                                                                        <div class="folder-row" style="cursor: default; justify-content: center; color: var(--text-secondary); font-size: 0.82rem;">
+                                                                            {move || lang.get().sync_and_more(remaining)}
+                                                                        </div>
+                                                                    }.into_view()
+                                                                } else {
+                                                                    ().into_view()
+                                                                }}
+                                                            </>
+                                                        }.into_view()
+                                                    }
+                                                }}
+                                            </div>
+                                        }.into_view()
+                                    } else {
+                                        ().into_view()
+                                    }}
+
+                                    {if skipped_count > 0 {
+                                        view! {
+                                            <div style="display: flex; flex-direction: column; gap: 0.45rem;">
+                                                <div>
+                                                    <button
+                                                        type="button"
+                                                        class="btn"
+                                                        aria-expanded=move || if skipped_expanded.get() { "true" } else { "false" }
+                                                        on:click=move |_| {
+                                                            let next = !skipped_expanded.get_untracked();
+                                                            skipped_expanded.set(next);
+                                                            if next {
+                                                                let key = (problem_count, skipped_count);
+                                                                if sync_details_loaded_key.get_untracked() != Some(key) {
+                                                                    details_loader.spawn_fetch(key);
+                                                                }
+                                                            }
+                                                        }
+                                                    >
+                                                        <svg
+                                                            width="14"
+                                                            height="14"
+                                                            viewBox="0 0 24 24"
+                                                            fill="none"
+                                                            stroke="currentColor"
+                                                            stroke-width="2"
+                                                            stroke-linecap="round"
+                                                            stroke-linejoin="round"
+                                                            style=move || if skipped_expanded.get() {
+                                                                "transform: rotate(90deg); transition: transform 0.15s ease;"
+                                                            } else {
+                                                                "transition: transform 0.15s ease;"
+                                                            }
+                                                        >
+                                                            <polyline points="9 18 15 12 9 6"/>
+                                                        </svg>
+                                                        <span>{move || lang.get().sync_skipped_toggle(skipped_count)}</span>
+                                                    </button>
+                                                </div>
+
+                                                {move || if skipped_expanded.get() {
+                                                    let items = skipped_items.get();
+                                                    if items.is_empty() && sync_details_loading.get() {
+                                                        view! {
+                                                            <div class="inset-list-box">
+                                                                <div class="folder-row" style="cursor: default; justify-content: center; gap: 0.5rem;">
+                                                                    <span class="spinner"></span>
+                                                                    <span>"..."</span>
+                                                                </div>
+                                                            </div>
+                                                        }.into_view()
+                                                    } else {
+                                                        let shown = items.len() as u64;
+                                                        let remaining = skipped_count.saturating_sub(shown);
+                                                        view! {
+                                                            <div class="inset-list-box">
+                                                                <For
+                                                                    each=move || items.clone()
+                                                                    key=|entry| (
+                                                                        entry.scope.clone(),
+                                                                        entry.folder.clone(),
+                                                                        entry.path.clone(),
+                                                                        entry.code.clone(),
+                                                                    )
+                                                                    children=move |entry| {
+                                                                        let display_path = format_issue_path(&entry);
+                                                                        let title_path = display_path.clone();
+                                                                        let is_custom = entry.scope == "custom";
+                                                                        let code = entry.code.clone();
+                                                                        let code_badge = code.clone();
+                                                                        view! {
+                                                                            <div class="folder-row" style="cursor: default; gap: 0.75rem;">
+                                                                                <div class="folder-meta-left" style="flex: 1;">
+                                                                                    <div class="folder-name-col" style="gap: 0.15rem; flex: 1;">
+                                                                                        <div style="display: flex; align-items: center; gap: 0.45rem; min-width: 0;">
+                                                                                            <span class="folder-name selectable-text" style="font-size: 0.86rem;" title=title_path>{display_path}</span>
+                                                                                            {if is_custom {
+                                                                                                view! {
+                                                                                                    <span class="system-badge" style="font-size: 0.68rem; color: var(--text-secondary); flex-shrink: 0;">
+                                                                                                        {move || lang.get().activity_scope_custom()}
+                                                                                                    </span>
+                                                                                                }.into_view()
+                                                                                            } else {
+                                                                                                ().into_view()
+                                                                                            }}
+                                                                                        </div>
+                                                                                        <span style="font-size: 0.78rem; color: var(--text-secondary); white-space: normal; overflow-wrap: anywhere;">
+                                                                                            {move || lang.get().sync_skipped_reason(&code)}
+                                                                                        </span>
+                                                                                    </div>
+                                                                                </div>
+                                                                                <span class="system-badge" style="flex-shrink: 0; color: var(--text-secondary);">
+                                                                                    {move || lang.get().sync_skipped_badge(&code_badge)}
+                                                                                </span>
+                                                                            </div>
+                                                                        }
+                                                                    }
+                                                                />
+                                                                {if remaining > 0 {
+                                                                    view! {
+                                                                        <div class="folder-row" style="cursor: default; justify-content: center; color: var(--text-secondary); font-size: 0.82rem;">
+                                                                            {move || lang.get().sync_and_more(remaining)}
+                                                                        </div>
+                                                                    }.into_view()
+                                                                } else {
+                                                                    ().into_view()
+                                                                }}
+                                                            </div>
+                                                        }.into_view()
+                                                    }
+                                                } else {
+                                                    ().into_view()
+                                                }}
+                                            </div>
+                                        }.into_view()
+                                    } else {
+                                        ().into_view()
+                                    }}
+                                </div>
+                            }.into_view()
+                        }}
+
                         // Synced Home Folders section
                         <div class="content-section">
                             <div class="section-header-block">
@@ -1806,11 +2472,13 @@ pub fn App() -> impl IntoView {
                                         view! {
                                             <For
                                                 each=move || sync_folders.get()
-                                                key=|folder| folder.rel_path.clone()
+                                                key=|folder| (folder.rel_path.clone(), folder.selected, folder.upload_only)
                                                 children=move |folder| {
                                                     let rel_path = folder.rel_path.clone();
                                                     let rel_path_toggle = rel_path.clone();
+                                                    let rel_path_dir = rel_path.clone();
                                                     let is_selected = folder.selected;
+                                                    let is_upload_only = folder.upload_only;
                                                     let icon_name = folder.icon.clone();
                                                     let folder_name = folder.name.clone();
                                                     let abs_path = folder.abs_path.clone();
@@ -1818,6 +2486,7 @@ pub fn App() -> impl IntoView {
                                                     view! {
                                                         <div
                                                             class="folder-row"
+                                                            style="gap: 0.75rem;"
                                                             on:click=move |_| on_toggle_folder(rel_path_toggle.clone())
                                                         >
                                                             <div class="folder-meta-left">
@@ -1829,13 +2498,41 @@ pub fn App() -> impl IntoView {
                                                                     <span class="folder-path">{abs_path}</span>
                                                                 </div>
                                                             </div>
-                                                            <input
-                                                                type="checkbox"
-                                                                class="native-checkbox"
-                                                                prop:checked=is_selected
-                                                                on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
-                                                                on:change=move |_| on_toggle_folder(rel_path.clone())
-                                                            />
+                                                            <div style="display: flex; align-items: center; gap: 0.65rem; flex-shrink: 0;">
+                                                                {if is_selected {
+                                                                    view! {
+                                                                        <select
+                                                                            class="pref-input"
+                                                                            style="width: auto; font-family: inherit; padding: 0.28rem 0.5rem; font-size: 0.82rem;"
+                                                                            title=move || lang.get().sync_direction_upload_only_hint()
+                                                                            prop:value=if is_upload_only { "upload_only" } else { "both" }
+                                                                            on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                                                            on:mousedown=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                                                            on:change=move |ev| {
+                                                                                ev.stop_propagation();
+                                                                                let next = event_target_value(&ev) == "upload_only";
+                                                                                on_set_upload_only("home", rel_path_dir.clone(), next);
+                                                                            }
+                                                                        >
+                                                                            <option value="both" selected=!is_upload_only>
+                                                                                {move || lang.get().sync_direction_both()}
+                                                                            </option>
+                                                                            <option value="upload_only" selected=is_upload_only>
+                                                                                {move || lang.get().sync_direction_upload_only()}
+                                                                            </option>
+                                                                        </select>
+                                                                    }.into_view()
+                                                                } else {
+                                                                    ().into_view()
+                                                                }}
+                                                                <input
+                                                                    type="checkbox"
+                                                                    class="native-checkbox"
+                                                                    prop:checked=is_selected
+                                                                    on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                                                    on:change=move |_| on_toggle_folder(rel_path.clone())
+                                                                />
+                                                            </div>
                                                         </div>
                                                     }
                                                 }
@@ -1850,6 +2547,10 @@ pub fn App() -> impl IntoView {
                                     {msg}
                                 </div>
                             })}
+
+                            <p class="section-subtitle">
+                                {move || lang.get().sync_direction_upload_only_hint()}
+                            </p>
 
                             <label class="checkbox-line">
                                 <input
@@ -1882,19 +2583,22 @@ pub fn App() -> impl IntoView {
                                         view! {
                                             <For
                                                 each=move || custom_folders.get()
-                                                key=|folder| (folder.alias.clone(), folder.enabled)
+                                                key=|folder| (folder.alias.clone(), folder.enabled, folder.upload_only)
                                                 children=move |folder| {
                                                     let alias_toggle = folder.alias.clone();
                                                     let alias_check = folder.alias.clone();
+                                                    let alias_dir = folder.alias.clone();
                                                     let alias_remove = folder.alias.clone();
                                                     let alias_display = folder.alias.clone();
                                                     let alias_badge = folder.alias.clone();
                                                     let local_path = folder.local_path.clone();
                                                     let is_enabled = folder.enabled;
+                                                    let is_upload_only = folder.upload_only;
 
                                                     view! {
                                                         <div
                                                             class="folder-row"
+                                                            style="gap: 0.75rem;"
                                                             on:click=move |_| on_toggle_custom_folder(alias_toggle.clone(), !is_enabled)
                                                         >
                                                             <div class="folder-meta-left">
@@ -1912,6 +2616,32 @@ pub fn App() -> impl IntoView {
                                                                 </div>
                                                             </div>
                                                             <div style="display: flex; align-items: center; gap: 0.65rem; flex-shrink: 0;">
+                                                                {if is_enabled {
+                                                                    view! {
+                                                                        <select
+                                                                            class="pref-input"
+                                                                            style="width: auto; font-family: inherit; padding: 0.28rem 0.5rem; font-size: 0.82rem;"
+                                                                            title=move || lang.get().sync_direction_upload_only_hint()
+                                                                            prop:value=if is_upload_only { "upload_only" } else { "both" }
+                                                                            on:click=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                                                            on:mousedown=move |ev: web_sys::MouseEvent| ev.stop_propagation()
+                                                                            on:change=move |ev| {
+                                                                                ev.stop_propagation();
+                                                                                let next = event_target_value(&ev) == "upload_only";
+                                                                                on_set_upload_only("custom", alias_dir.clone(), next);
+                                                                            }
+                                                                        >
+                                                                            <option value="both" selected=!is_upload_only>
+                                                                                {move || lang.get().sync_direction_both()}
+                                                                            </option>
+                                                                            <option value="upload_only" selected=is_upload_only>
+                                                                                {move || lang.get().sync_direction_upload_only()}
+                                                                            </option>
+                                                                        </select>
+                                                                    }.into_view()
+                                                                } else {
+                                                                    ().into_view()
+                                                                }}
                                                                 <input
                                                                     type="checkbox"
                                                                     class="native-checkbox"
@@ -2149,10 +2879,16 @@ pub fn App() -> impl IntoView {
                                                     format!("{:?}", entry.kind),
                                                     entry.size_bytes,
                                                     entry.detail.clone().unwrap_or_default(),
+                                                    entry.count,
+                                                    entry.limit,
                                                 )
                                                 children=move |entry| {
                                                     let kind = entry.kind;
-                                                    let display_path = format!("{}/{}", entry.folder, entry.rel_path);
+                                                    let display_path = if entry.rel_path.is_empty() {
+                                                        entry.folder.clone()
+                                                    } else {
+                                                        format!("{}/{}", entry.folder, entry.rel_path)
+                                                    };
                                                     let is_custom = entry.scope == "custom";
                                                     let size_str = if entry.size_bytes > 0 {
                                                         format_bytes(entry.size_bytes)
@@ -2161,6 +2897,8 @@ pub fn App() -> impl IntoView {
                                                     };
                                                     let ts_str = format_activity_timestamp(entry.timestamp_secs);
                                                     let detail_opt = entry.detail.clone();
+                                                    let entry_count = entry.count;
+                                                    let entry_limit = entry.limit;
                                                     let badge_color = match kind {
                                                         SyncActivityKind::Uploaded => "var(--accent-color)",
                                                         SyncActivityKind::Downloaded => "var(--color-success)",
@@ -2187,16 +2925,29 @@ pub fn App() -> impl IntoView {
                                                                             ().into_view()
                                                                         }}
                                                                     </div>
-                                                                    {detail_opt.map(|d| {
-                                                                        let text = if kind == SyncActivityKind::Conflict {
-                                                                            lang.get().activity_conflict_detail(&d)
-                                                                        } else {
-                                                                            d
-                                                                        };
-                                                                        view! {
-                                                                            <span class="folder-path selectable-text">{text}</span>
+                                                                    {if kind == SyncActivityKind::Blocked {
+                                                                        match (entry_count, entry_limit) {
+                                                                            (Some(count), Some(limit)) => view! {
+                                                                                <span class="folder-path selectable-text" style="white-space: normal; overflow-wrap: anywhere;">
+                                                                                    {move || lang.get().activity_blocked_detail(count, limit)}
+                                                                                </span>
+                                                                            }.into_view(),
+                                                                            _ => detail_opt.map(|d| view! {
+                                                                                <span class="folder-path selectable-text">{d}</span>
+                                                                            }).into_view(),
                                                                         }
-                                                                    })}
+                                                                    } else {
+                                                                        detail_opt.map(|d| {
+                                                                            let text = if kind == SyncActivityKind::Conflict {
+                                                                                lang.get().activity_conflict_detail(&d)
+                                                                            } else {
+                                                                                d
+                                                                            };
+                                                                            view! {
+                                                                                <span class="folder-path selectable-text">{text}</span>
+                                                                            }
+                                                                        }).into_view()
+                                                                    }}
                                                                 </div>
                                                             </div>
                                                             <div style="display: flex; align-items: center; gap: 0.6rem; flex-shrink: 0;">
@@ -2591,8 +3342,12 @@ pub fn App() -> impl IntoView {
                                         max="3650"
                                         class="pref-input"
                                         style="max-width: 110px; text-align: right;"
+                                        node_ref=trash_retention_ref
                                         prop:value=trash_retention_days_input
-                                        on:input=move |ev| set_trash_retention_days_input.set(event_target_value(&ev))
+                                        on:input=move |ev| {
+                                            safety_dirty.update(|d| d.0 = true);
+                                            set_trash_retention_days_input.set(event_target_value(&ev));
+                                        }
                                     />
                                 </div>
 
@@ -2607,8 +3362,12 @@ pub fn App() -> impl IntoView {
                                         max="1048576"
                                         class="pref-input"
                                         style="max-width: 110px; text-align: right;"
+                                        node_ref=trash_max_size_ref
                                         prop:value=trash_max_size_mb_input
-                                        on:input=move |ev| set_trash_max_size_mb_input.set(event_target_value(&ev))
+                                        on:input=move |ev| {
+                                            safety_dirty.update(|d| d.1 = true);
+                                            set_trash_max_size_mb_input.set(event_target_value(&ev));
+                                        }
                                     />
                                 </div>
 
@@ -2623,8 +3382,12 @@ pub fn App() -> impl IntoView {
                                         max="1000000"
                                         class="pref-input"
                                         style="max-width: 110px; text-align: right;"
+                                        node_ref=max_delete_ref
                                         prop:value=max_delete_threshold_input
-                                        on:input=move |ev| set_max_delete_threshold_input.set(event_target_value(&ev))
+                                        on:input=move |ev| {
+                                            safety_dirty.update(|d| d.2 = true);
+                                            set_max_delete_threshold_input.set(event_target_value(&ev));
+                                        }
                                     />
                                 </div>
 
@@ -2739,8 +3502,12 @@ pub fn App() -> impl IntoView {
                                         max="10485760"
                                         class="pref-input"
                                         style="max-width: 120px; text-align: right;"
+                                        node_ref=upload_limit_ref
                                         prop:value=upload_limit_input
-                                        on:input=move |ev| set_upload_limit_input.set(event_target_value(&ev))
+                                        on:input=move |ev| {
+                                            network_dirty.update(|d| d.0 = true);
+                                            set_upload_limit_input.set(event_target_value(&ev));
+                                        }
                                     />
                                 </div>
 
@@ -2755,8 +3522,12 @@ pub fn App() -> impl IntoView {
                                         max="10485760"
                                         class="pref-input"
                                         style="max-width: 120px; text-align: right;"
+                                        node_ref=download_limit_ref
                                         prop:value=download_limit_input
-                                        on:input=move |ev| set_download_limit_input.set(event_target_value(&ev))
+                                        on:input=move |ev| {
+                                            network_dirty.update(|d| d.1 = true);
+                                            set_download_limit_input.set(event_target_value(&ev));
+                                        }
                                     />
                                 </div>
 
@@ -2780,7 +3551,10 @@ pub fn App() -> impl IntoView {
                                         type="checkbox"
                                         class="native-checkbox"
                                         prop:checked=move || pause_on_metered.get()
-                                        on:change=move |ev| set_pause_on_metered.set(event_target_checked(&ev))
+                                        on:change=move |ev| {
+                                            network_dirty.update(|d| d.2 = true);
+                                            set_pause_on_metered.set(event_target_checked(&ev));
+                                        }
                                     />
                                 </div>
 
@@ -2843,12 +3617,19 @@ pub fn App() -> impl IntoView {
                                 </div>
 
                                 <div class="pref-form" style="border-top: 1px solid var(--separator);">
-                                    <ProviderConfigFields
-                                        lang=lang
-                                        form=provider_form
-                                        is_busy=provider_saving
-                                        is_settings=true
-                                    />
+                                    <div
+                                        node_ref=provider_form_ref
+                                        style="display: contents;"
+                                        on:input=move |_| provider_form_dirty.set(true)
+                                        on:change=move |_| provider_form_dirty.set(true)
+                                    >
+                                        <ProviderConfigFields
+                                            lang=lang
+                                            form=provider_form
+                                            is_busy=provider_saving
+                                            is_settings=true
+                                        />
+                                    </div>
 
                                     <div class="wizard-status-msg" style="background: rgba(229, 165, 10, 0.14); color: var(--color-warning); border: 1px solid rgba(229, 165, 10, 0.35); margin-top: 0;">
                                         {move || lang.get().settings_switch_provider_warning()}

@@ -45,6 +45,9 @@ pub struct CustomSyncFolder {
     pub alias: String,
     pub local_path: String,
     pub enabled: bool,
+    /// Files are only uploaded: nothing is changed in the folder itself
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upload_only: bool,
 }
 
 /// Persistent daemon configuration stored in ~/.config/mycloud/config.toml
@@ -70,6 +73,16 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub rclone_configured: bool,
 
+    /// Tells the storage that is configured now apart from the ones before, and keeps the caches of rclone apart:
+    /// it finds leftover uploads by the name of the remote only and would send them to another account. `None`
+    /// for the first storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_id: Option<String>,
+
+    /// Copy of the identity file of the vault root
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_identity: Option<crate::vault_identity::VaultIdentity>,
+
     /// Base64 encoded Argon2id salt for vault master key derivation
     #[serde(default)]
     pub vault_salt_base64: Option<String>,
@@ -85,6 +98,10 @@ pub struct DaemonConfig {
     /// List of user home folders selected for cloud sync (e.g. ["Belgeler", "Masaüstü"])
     #[serde(default)]
     pub selected_sync_folders: Vec<String>,
+
+    /// The home folders of which the files are only uploaded. It is kept while a folder is not selected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upload_only_folders: Vec<String>,
 
     /// Custom user-specified folders (inside or outside $HOME) synced to `vault/custom/<alias>`
     #[serde(default)]
@@ -148,10 +165,13 @@ impl Default for DaemonConfig {
             cloud_provider: default_cloud_provider(),
             rclone_root_prefix: None,
             rclone_configured: false,
+            storage_id: None,
+            vault_identity: None,
             vault_salt_base64: None,
             vault_initialized: false,
             vault_verification_tag: None,
             selected_sync_folders: Vec::new(),
+            upload_only_folders: Vec::new(),
             custom_sync_folders: Vec::new(),
             sync_hidden_files: opt.sync.default_sync_hidden_files,
             webdav_password: None,
@@ -176,13 +196,12 @@ impl DaemonConfig {
         PathBuf::from(home).join(".config/mycloud/config.toml")
     }
 
-    /// Loads the configuration from disk, or returns default if not present
+    /// Loads the configuration from disk. Returns the default only if there certainly is no file: anything else
+    /// would be written over the only passphrase-wrapped key.
     pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
-        if !path.exists() {
+        let Some(content) = read_if_exists(path)? else {
             return Ok(Self::default());
-        }
-
-        let content = std::fs::read_to_string(path)?;
+        };
         match toml::from_str::<Self>(&content) {
             Ok(config) => Ok(config),
             Err(err) => {
@@ -287,6 +306,44 @@ pub fn validate_root_prefix(
     Ok(normalized)
 }
 
+/// Reads a file. Returns `None` only if nothing at all is at the path; a link to a missing file, for example on a
+/// disk that is not mounted, is an error.
+fn read_if_exists(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => std::fs::read_to_string(path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Makes what was renamed, created or deleted in a directory survive a power failure. The change itself is done
+/// already, so a failure is only logged.
+pub(crate) fn sync_dir(dir: &Path) {
+    #[cfg(test)]
+    SYNCED_DIRS.with_borrow_mut(|dirs| dirs.push(dir.to_path_buf()));
+    match std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+        Ok(()) => {}
+        // The file system does not offer it
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {}
+        Err(e) => tracing::warn!("Could not sync the directory {:?}: {}", dir, e),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The directories that this thread has synced
+    pub(crate) static SYNCED_DIRS: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::default();
+}
+
+/// Renames a finished temporary file to its final name and makes that survive a power failure.
+pub(crate) fn rename_durably(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, target)?;
+    if let Some(dir) = target.parent() {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
 /// Atomically writes content to `path` with `0o600` permissions.
 ///
 /// A missing parent directory is created with `0o700`; an existing one keeps its permissions, because it
@@ -319,7 +376,7 @@ pub fn write_file_atomic_0600(path: &Path, content: &str) -> std::io::Result<()>
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&tmp_path, &target)
+        rename_durably(&tmp_path, &target)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -500,15 +557,19 @@ pub fn upsert_rclone_conf_section(
     section_name: &str,
     entries: &[(&str, &str)],
 ) -> Result<(), String> {
-    let existing = if conf_path.exists() {
-        std::fs::read_to_string(conf_path)
-            .map_err(|e| format!("Failed to read rclone config {:?}: {e}", conf_path))?
-    } else {
-        String::new()
-    };
+    let existing = read_rclone_conf(conf_path)?;
     let updated = upsert_rclone_conf_section_in_content(&existing, section_name, entries)?;
     write_file_atomic_0600(conf_path, &updated)
         .map_err(|e| format!("Failed to write rclone config {:?}: {e}", conf_path))
+}
+
+/// Reads an `rclone.conf` that AkSync can edit. A missing one is empty.
+pub fn read_rclone_conf(conf_path: &Path) -> Result<String, String> {
+    let content = read_if_exists(conf_path)
+        .map_err(|e| format!("Failed to read rclone config {conf_path:?}: {e}"))?
+        .unwrap_or_default();
+    ensure_plain_rclone_conf(&content)?;
+    Ok(content)
 }
 
 /// Returns the raw lines of `[section_name]`, header included
@@ -530,20 +591,32 @@ fn rclone_conf_section_lines<'a>(content: &'a str, section_name: &str) -> Option
     lines
 }
 
-/// Puts `[section_name]` back to what it was in `original` and leaves the other sections as they are now:
-/// running rclone processes store renewed login tokens there.
-pub fn restore_rclone_conf_section(
+/// Returns true if a remote is certainly the same storage in both configurations. That cannot be told for a remote
+/// with a login token, which may belong to another account.
+pub fn is_same_storage_section(old: &str, new: &str, section_name: &str) -> bool {
+    const PASSWORDS: [&str; 2] = ["pass", "secret_access_key"];
+    let settings = |content: &str| {
+        let lines = rclone_conf_section_lines(content, section_name)?;
+        let settings: std::collections::BTreeMap<String, String> = lines
+            .iter()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+            .filter(|(key, _)| !PASSWORDS.contains(&key.as_str()))
+            .collect();
+        (!settings.contains_key("token")).then_some(settings)
+    };
+    settings(old).is_some_and(|old| settings(new) == Some(old))
+}
+
+/// Makes `[section_name]` what it is in `source` and leaves the other sections as they are now: running rclone
+/// processes store renewed login tokens there.
+pub fn copy_rclone_conf_section(
     conf_path: &Path,
-    original: &str,
+    source: &str,
     section_name: &str,
 ) -> Result<(), String> {
-    let current = match std::fs::read_to_string(conf_path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("Failed to read rclone config {conf_path:?}: {e}")),
-    };
-    ensure_plain_rclone_conf(&current)?;
-    let before = rclone_conf_section_lines(original, section_name);
+    let current = read_rclone_conf(conf_path)?;
+    let before = rclone_conf_section_lines(source, section_name);
     let now = rclone_conf_section_lines(&current, section_name);
     if before == now {
         return Ok(());
@@ -660,11 +733,11 @@ pub fn update_rclone_conf_keys(
     section_name: &str,
     updates: &[(&str, Option<&str>)],
 ) -> Result<bool, String> {
-    if !conf_path.exists() {
-        return Ok(false);
-    }
-    let existing = std::fs::read_to_string(conf_path)
+    let existing = read_if_exists(conf_path)
         .map_err(|e| format!("Failed to read rclone config {:?}: {e}", conf_path))?;
+    let Some(existing) = existing else {
+        return Ok(false);
+    };
     match update_rclone_conf_keys_in_content(&existing, section_name, updates)? {
         Some(updated) => {
             write_file_atomic_0600(conf_path, &updated)
@@ -1246,7 +1319,64 @@ provider = AWS
     }
 
     #[test]
-    fn test_restoring_a_remote_keeps_other_sections() {
+    fn test_config_that_cannot_be_reached_is_an_error_and_no_default() {
+        let dir = std::env::temp_dir().join(format!("mycloud_cfg_reach_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert!(!DaemonConfig::load_from(&path).unwrap().vault_initialized);
+        // Without a parent directory there is no file either
+        assert!(DaemonConfig::load_from(&dir.join("missing/config.toml")).is_ok());
+
+        // On a disk that is not mounted
+        std::os::unix::fs::symlink(dir.join("disk/config.toml"), &path).unwrap();
+        assert!(matches!(
+            DaemonConfig::load_from(&path),
+            Err(ConfigError::Io(_))
+        ));
+        // `Path::exists` is false for every error
+        let looped = dir.join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        for path in [looped.join("config.toml"), looped] {
+            assert!(!path.exists());
+            assert!(matches!(
+                DaemonConfig::load_from(&path),
+                Err(ConfigError::Io(_))
+            ));
+            assert!(upsert_rclone_conf_section(&path, "a", &[("type", "s3")]).is_err());
+            assert!(update_rclone_conf_keys(&path, "a", &[]).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_atomic_writes_sync_the_directory() {
+        let dir = std::env::temp_dir().join(format!("mycloud_cfg_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        SYNCED_DIRS.take();
+        DaemonConfig::default()
+            .save_to(&dir.join("config.toml"))
+            .unwrap();
+        assert_eq!(SYNCED_DIRS.take(), [std::fs::canonicalize(&dir).unwrap()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_same_storage_is_only_assumed_if_it_is_certain() {
+        let dav = "[r]\ntype = webdav\nurl = https://a\nuser = u\npass = old\n";
+        let same = |new: &str| is_same_storage_section(dav, new, "r");
+        assert!(same(&dav.replace("old", "new")));
+        assert!(!same(&dav.replace("https://a", "https://b")));
+        assert!(!same(&dav.replace("user = u", "user = v")));
+        assert!(!same("[other]\ntype = webdav\n"));
+        assert!(!is_same_storage_section("", dav, "r"));
+        // Perhaps another account
+        let drive = "[r]\ntype = drive\ntoken = {}\n";
+        assert!(!is_same_storage_section(drive, drive, "r"));
+    }
+
+    #[test]
+    fn test_copying_a_remote_keeps_other_sections() {
         let dir =
             std::env::temp_dir().join(format!("mycloud_conf_restore_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1255,12 +1385,12 @@ provider = AWS
         let original =
             "[mine]\ntype = onedrive\ntoken = old\n\n[aksync_s3]\ntype = s3\nregion = a\n";
 
-        // The attempt failed while another process renewed a token
+        // Another process has renewed a token meanwhile
         let failed = original
             .replace("token = old", "token = renewed")
             .replace("region = a", "region = wrong");
         std::fs::write(&path, &failed).unwrap();
-        restore_rclone_conf_section(&path, original, "aksync_s3").unwrap();
+        copy_rclone_conf_section(&path, original, "aksync_s3").unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             original.replace("token = old", "token = renewed")
@@ -1268,14 +1398,21 @@ provider = AWS
 
         // A remote that did not exist before is removed again
         std::fs::write(&path, format!("{original}\n[aksync_webdav]\nurl = x\n")).unwrap();
-        restore_rclone_conf_section(&path, original, "aksync_webdav").unwrap();
+        copy_rclone_conf_section(&path, original, "aksync_webdav").unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("webdav"));
         // A remote that was lost comes back
         std::fs::write(&path, "[mine]\ntype = onedrive\n").unwrap();
-        restore_rclone_conf_section(&path, original, "aksync_s3").unwrap();
+        copy_rclone_conf_section(&path, original, "aksync_s3").unwrap();
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("[aksync_s3]\ntype = s3\nregion = a\n"));
+        // The first remote of this computer
+        std::fs::remove_file(&path).unwrap();
+        copy_rclone_conf_section(&path, original, "aksync_s3").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[aksync_s3]\ntype = s3\nregion = a\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

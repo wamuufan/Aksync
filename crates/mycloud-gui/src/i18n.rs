@@ -182,6 +182,27 @@ impl Language {
         }
     }
 
+    pub fn sync_direction_both(&self) -> &'static str {
+        match self {
+            Self::English => "Both directions",
+            Self::Turkish => "Çift yönlü",
+        }
+    }
+
+    pub fn sync_direction_upload_only(&self) -> &'static str {
+        match self {
+            Self::English => "Upload only",
+            Self::Turkish => "Yalnızca yükle",
+        }
+    }
+
+    pub fn sync_direction_upload_only_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Upload only: files in this folder are backed up, and AkSync never changes, replaces or deletes them here. Changes that other computers make in the vault are not taken over. A file that you delete here goes to the Trash of the vault.",
+            Self::Turkish => "Yalnızca yükle: bu klasördeki dosyalar yedeklenir; AkSync buradaki dosyaları asla değiştirmez, yerine başkasını koymaz veya silmez. Diğer bilgisayarların kasada yaptığı değişiklikler buraya alınmaz. Burada sildiğiniz dosya kasanın çöp kutusuna gider.",
+        }
+    }
+
     // --- Setup Wizard Translations ---
 
     pub fn wizard_title(&self) -> &'static str {
@@ -1438,17 +1459,63 @@ impl Language {
         }
     }
 
+    pub fn tray_open_window(&self) -> &'static str {
+        match self {
+            Self::English => "Open Dashboard",
+            Self::Turkish => "Kontrol Panelini Aç",
+        }
+    }
+
+    pub fn tray_hide_window(&self) -> &'static str {
+        match self {
+            Self::English => "Hide Dashboard",
+            Self::Turkish => "Kontrol Panelini Gizle",
+        }
+    }
+
+    pub fn tray_open_folder(&self) -> &'static str {
+        match self {
+            Self::English => "Open Vault Folder",
+            Self::Turkish => "Kasa Klasörünü Aç",
+        }
+    }
+
+    pub fn tray_sync_now(&self) -> &'static str {
+        self.sync_now_btn()
+    }
+
+    pub fn tray_pause(&self) -> &'static str {
+        match self {
+            Self::English => "Pause Sync",
+            Self::Turkish => "Eşitlemeyi Duraklat",
+        }
+    }
+
+    pub fn tray_resume(&self) -> &'static str {
+        match self {
+            Self::English => "Resume Sync",
+            Self::Turkish => "Eşitlemeyi Sürdür",
+        }
+    }
+
+    pub fn tray_quit(&self) -> &'static str {
+        match self {
+            Self::English => "Quit AkSync",
+            Self::Turkish => "AkSync'ten Çık",
+        }
+    }
+
     pub fn activity_badge_uploaded(&self) -> &'static str {
         match self {
-            Self::English => "Uploaded",
-            Self::Turkish => "Yüklendi",
+            Self::English => "To cloud",
+            Self::Turkish => "Buluta",
         }
     }
 
     pub fn activity_badge_downloaded(&self) -> &'static str {
         match self {
-            Self::English => "Downloaded",
-            Self::Turkish => "İndirildi",
+            Self::English => "To this computer",
+            Self::Turkish => "Bu bilgisayara",
         }
     }
 
@@ -1501,6 +1568,272 @@ impl Language {
         }
     }
 
+    pub fn activity_blocked_detail(&self, count: u64, limit: u64) -> String {
+        match self {
+            Self::English => {
+                format!("Blocked: {count} deletions exceed the safety limit of {limit}")
+            }
+            Self::Turkish => {
+                format!("Engellendi: {count} silme işlemi {limit} güvenlik sınırını aşıyor")
+            }
+        }
+    }
+
+    // --- Honest sync status, problem details, and skipped items ---
+
+    pub fn status_cloud_unreachable(&self, pending_files: u64) -> String {
+        match self {
+            Self::English => {
+                if pending_files == 0 {
+                    "No connection to the cloud".to_string()
+                } else if pending_files == 1 {
+                    "No connection to the cloud: 1 file is waiting".to_string()
+                } else {
+                    format!("No connection to the cloud: {pending_files} files are waiting")
+                }
+            }
+            Self::Turkish => {
+                if pending_files == 0 {
+                    "Buluta bağlanılamıyor".to_string()
+                } else {
+                    format!("Buluta bağlanılamıyor: {pending_files} dosya bekliyor")
+                }
+            }
+        }
+    }
+
+    pub fn status_problems_count(&self, count: u64) -> String {
+        match self {
+            Self::English => {
+                if count == 1 {
+                    "1 item could not be synced".to_string()
+                } else {
+                    format!("{count} items could not be synced")
+                }
+            }
+            Self::Turkish => format!("{count} öğe eşitlenemedi"),
+        }
+    }
+
+    pub fn status_uploading_left(&self, count: u64, size_str: &str) -> String {
+        match self {
+            Self::English => {
+                if count == 1 {
+                    format!("Uploading: 1 file left ({size_str})")
+                } else {
+                    format!("Uploading: {count} files left ({size_str})")
+                }
+            }
+            Self::Turkish => format!("Yükleniyor: {count} dosya kaldı ({size_str})"),
+        }
+    }
+
+    pub fn sync_problems_title(&self) -> &'static str {
+        match self {
+            Self::English => "Sync Problems",
+            Self::Turkish => "Eşitleme Sorunları",
+        }
+    }
+
+    pub fn sync_skipped_toggle(&self, count: u64) -> String {
+        match self {
+            Self::English => {
+                if count == 1 {
+                    "Not synced: 1 item".to_string()
+                } else {
+                    format!("Not synced: {count} items")
+                }
+            }
+            Self::Turkish => format!("Eşitlenmeyenler: {count} öğe"),
+        }
+    }
+
+    pub fn sync_and_more(&self, count: u64) -> String {
+        match self {
+            Self::English => format!("and {count} more"),
+            Self::Turkish => format!("ve {count} öğe daha"),
+        }
+    }
+
+    pub fn sync_problem_badge(&self, code: &str) -> &'static str {
+        match (self, code) {
+            (Self::English, "read_error") => "Read error",
+            (Self::Turkish, "read_error") => "Okuma hatası",
+            (Self::English, "write_error") => "Write error",
+            (Self::Turkish, "write_error") => "Yazma hatası",
+            (Self::English, "type_conflict") => "Type conflict",
+            (Self::Turkish, "type_conflict") => "Tür çakışması",
+            (Self::English, "no_space") => "No space",
+            (Self::Turkish, "no_space") => "Yer yok",
+            (Self::English, "too_large") => "Too large",
+            (Self::Turkish, "too_large") => "Çok büyük",
+            (Self::English, "disk_missing") => "Disk missing",
+            (Self::Turkish, "disk_missing") => "Disk bağlı değil",
+            (Self::English, "folder_missing") => "Folder missing",
+            (Self::Turkish, "folder_missing") => "Klasör yok",
+            (Self::English, "unreadable_names") => "Unreadable names",
+            (Self::Turkish, "unreadable_names") => "Okunamayan adlar",
+            (Self::English, "upload_failing") => "Upload failed",
+            (Self::Turkish, "upload_failing") => "Yükleme hatası",
+            (Self::English, "mass_deletion") => "Mass deletion",
+            (Self::Turkish, "mass_deletion") => "Toplu silme",
+            (Self::English, _) => "Error",
+            (Self::Turkish, _) => "Hata",
+        }
+    }
+
+    pub fn sync_problem_reason(
+        &self,
+        code: &str,
+        count: Option<u64>,
+        limit: Option<u64>,
+    ) -> String {
+        match (self, code) {
+            (Self::English, "read_error") => "This local file cannot be read.".to_string(),
+            (Self::Turkish, "read_error") => "Bu yerel dosya okunamıyor.".to_string(),
+            (Self::English, "write_error") => {
+                "This file or folder cannot be written.".to_string()
+            }
+            (Self::Turkish, "write_error") => "Bu dosya veya klasör yazılamıyor.".to_string(),
+            (Self::English, "type_conflict") => {
+                "A file and a folder have the same name.".to_string()
+            }
+            (Self::Turkish, "type_conflict") => {
+                "Bir dosya ile bir klasör aynı ada sahip.".to_string()
+            }
+            (Self::English, "no_space") => {
+                "Waiting for free space on this computer.".to_string()
+            }
+            (Self::Turkish, "no_space") => {
+                "Bu bilgisayarda boş alan açılması bekleniyor.".to_string()
+            }
+            (Self::English, "too_large") => {
+                "This file is larger than the whole disk of this computer.".to_string()
+            }
+            (Self::Turkish, "too_large") => {
+                "Bu dosya, bu bilgisayarın diskinden daha büyük.".to_string()
+            }
+            (Self::English, "disk_missing") => {
+                "The disk for this folder is not mounted.".to_string()
+            }
+            (Self::Turkish, "disk_missing") => {
+                "Bu klasörün bulunduğu disk bağlı değil.".to_string()
+            }
+            (Self::English, "folder_missing") => "This folder does not exist.".to_string(),
+            (Self::Turkish, "folder_missing") => "Bu klasör bulunamıyor.".to_string(),
+            (Self::English, "unreadable_names") => {
+                "Some names in this vault folder cannot be decrypted.".to_string()
+            }
+            (Self::Turkish, "unreadable_names") => {
+                "Kasa içindeki bu klasörde şifresi çözülemeyen adlar var.".to_string()
+            }
+            (Self::English, "upload_failing") => {
+                "The cloud refused this upload at least three times.".to_string()
+            }
+            (Self::Turkish, "upload_failing") => {
+                "Bulut bu yüklemeyi en az üç kez reddetti.".to_string()
+            }
+            (Self::English, "mass_deletion") => match (count, limit) {
+                (Some(c), Some(l)) => format!(
+                    "Too many deletions at once ({c} deletions, limit {l}); syncing this folder is paused."
+                ),
+                _ => "Too many deletions at once; syncing this folder is paused.".to_string(),
+            },
+            (Self::Turkish, "mass_deletion") => match (count, limit) {
+                (Some(c), Some(l)) => format!(
+                    "Tek seferde çok fazla silme ({c} silme, sınır {l}); bu klasörün eşitlemesi durduruldu."
+                ),
+                _ => "Tek seferde çok fazla silme; bu klasörün eşitlemesi durduruldu.".to_string(),
+            },
+            (Self::English, _) => "This item could not be synced.".to_string(),
+            (Self::Turkish, _) => "Bu öğe eşitlenemedi.".to_string(),
+        }
+    }
+
+    pub fn sync_problem_advice(&self, code: &str) -> Option<&'static str> {
+        match (self, code) {
+            (Self::English, "read_error") => {
+                Some("Check the permissions or close the program using this file.")
+            }
+            (Self::Turkish, "read_error") => {
+                Some("İzinleri kontrol edin veya bu dosyayı kullanan programı kapatın.")
+            }
+            (Self::English, "write_error") => {
+                Some("Check the permissions or close the program using this file.")
+            }
+            (Self::Turkish, "write_error") => {
+                Some("İzinleri kontrol edin veya bu dosyayı kullanan programı kapatın.")
+            }
+            (Self::English, "type_conflict") => Some("Rename one of the two."),
+            (Self::Turkish, "type_conflict") => Some("İkisinden birini yeniden adlandırın."),
+            (Self::English, "no_space") => Some("Free up disk space on this computer."),
+            (Self::Turkish, "no_space") => Some("Bu bilgisayarda disk alanı açın."),
+            (Self::English, "too_large") => Some("Move this file out of the synced folder."),
+            (Self::Turkish, "too_large") => {
+                Some("Bu dosyayı eşitlenen klasörün dışına taşıyın.")
+            }
+            (Self::English, "disk_missing") => Some("Connect and mount the disk."),
+            (Self::Turkish, "disk_missing") => Some("Diski bağlayın."),
+            (Self::English, "folder_missing") => {
+                Some("Connect the disk, restore the folder, or remove it from the sync list.")
+            }
+            (Self::Turkish, "folder_missing") => {
+                Some("Diski bağlayın, klasörü geri yükleyin veya eşitleme listesinden çıkarın.")
+            }
+            (Self::English, "unreadable_names") => {
+                Some("Make sure the correct vault is unlocked and encrypted files were not renamed.")
+            }
+            (Self::Turkish, "unreadable_names") => {
+                Some("Doğru kasanın açık olduğundan ve şifreli dosyaların adlarının değiştirilmediğinden emin olun.")
+            }
+            (Self::English, "upload_failing") => {
+                Some("Check your connection and available cloud storage.")
+            }
+            (Self::Turkish, "upload_failing") => {
+                Some("Bağlantınızı ve bulut depolama alanınızı kontrol edin.")
+            }
+            (Self::English, "mass_deletion") => {
+                Some("Review the deleted files and check the deletion limit in Settings.")
+            }
+            (Self::Turkish, "mass_deletion") => {
+                Some("Silinen dosyaları kontrol edin ve Ayarlar'daki silme sınırına bakın.")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn sync_skipped_badge(&self, code: &str) -> &'static str {
+        match (self, code) {
+            (Self::English, "temporary_name") => "Temporary",
+            (Self::Turkish, "temporary_name") => "Geçici",
+            (Self::English, "symlink") => "Symlink",
+            (Self::Turkish, "symlink") => "Sembolik bağ",
+            (Self::English, "special_file") => "Special file",
+            (Self::Turkish, "special_file") => "Özel dosya",
+            (Self::English, "invalid_name") => "Invalid name",
+            (Self::Turkish, "invalid_name") => "Geçersiz ad",
+            (Self::English, _) => "Skipped",
+            (Self::Turkish, _) => "Atlandı",
+        }
+    }
+
+    pub fn sync_skipped_reason(&self, code: &str) -> &'static str {
+        match (self, code) {
+            (Self::English, "temporary_name") => "Temporary file name; not synced.",
+            (Self::Turkish, "temporary_name") => "Geçici dosya adı; eşitlenmez.",
+            (Self::English, "symlink") => "Symbolic link; not synced.",
+            (Self::Turkish, "symlink") => "Sembolik bağ; eşitlenmez.",
+            (Self::English, "special_file") => {
+                "Special file (pipe, socket, or device); not synced."
+            }
+            (Self::Turkish, "special_file") => "Özel dosya (boru, soket veya aygıt); eşitlenmez.",
+            (Self::English, "invalid_name") => "File name is not supported for syncing.",
+            (Self::Turkish, "invalid_name") => "Dosya adı eşitleme için desteklenmiyor.",
+            (Self::English, _) => "Not synced.",
+            (Self::Turkish, _) => "Eşitlenmiyor.",
+        }
+    }
+
     pub fn translate_error(&self, err: &str) -> String {
         let clean = err.trim();
         match self {
@@ -1509,6 +1842,8 @@ impl Language {
                     || clean.contains("already exists in Google Drive")
                 {
                     "Bu isimde bir kasa bulut depolamada zaten mevcut. Lütfen farklı bir kasa adı seçin veya mevcut kasayı kurtarın.".to_string()
+                } else if clean.contains("vault folder is missing in the cloud") {
+                    "Kasa klasörü bulutta yok; büyük olasılıkla orada silindi, taşındı veya adı değiştirildi. Bu bilgisayarda hiçbir şey değiştirilmedi. Devam etmek için klasörü geri getirin.".to_string()
                 } else if clean.contains("Invalid master password") {
                     "Geçersiz ana şifre. Lütfen şifrenizi kontrol edin.".to_string()
                 } else if clean.contains("Invalid recovery key") {
@@ -1530,6 +1865,25 @@ impl Language {
                 } else if clean.contains("already contains a different vault") {
                     "Yeni depolamada aynı isimde farklı bir kasa var; sağlayıcı değiştirilmedi."
                         .to_string()
+                } else if let Some((count, _)) =
+                    clean.split_once(" files are not uploaded to the current storage yet")
+                {
+                    format!("{count} dosya şu anki depolamaya henüz yüklenmedi. Yükleme bitene kadar bekleyin veya bu dosyaları kasanın dışına taşıyın, sonra yeniden deneyin.")
+                } else if clean.contains("The vault could not be stopped") {
+                    "Kasa durdurulamadığı için depolama değiştirilmedi. Lütfen yeniden deneyin."
+                        .to_string()
+                } else if let Some((_, detail)) =
+                    clean.split_once("Failed to upload the vault identity: ")
+                {
+                    format!("Kasanın kimlik dosyası yeni depolamaya yüklenemedi: {detail}")
+                } else if let Some((_, detail)) =
+                    clean.split_once("Could not check for files that are not uploaded: ")
+                {
+                    format!("Yüklenmemiş dosya olup olmadığı denetlenemedi: {detail}")
+                } else if let Some((_, detail)) =
+                    clean.split_once("Could not set aside the uploads of an earlier vault: ")
+                {
+                    format!("Önceki bir kasadan kalan yüklemeler kenara alınamadı: {detail}")
                 } else if let Some((_, detail)) =
                     clean.split_once("Could not check cloud storage for an existing vault: ")
                 {
@@ -1605,6 +1959,16 @@ impl Language {
                         .to_string()
                 } else if clean.contains("Invalid custom folder name") {
                     "Geçersiz kasa klasör adı (en fazla 128 bayt, '/', '\\' veya '.aksync_' olmadan girin).".to_string()
+                } else if let Some(name) = clean
+                    .strip_prefix("Custom sync folder '")
+                    .and_then(|s| s.strip_suffix("' not found"))
+                {
+                    format!("'{name}' özel eşitleme klasörü bulunamadı.")
+                } else if let Some(name) = clean
+                    .strip_prefix("Unknown sync folder '")
+                    .and_then(|s| s.strip_suffix('\''))
+                {
+                    format!("Bilinmeyen eşitleme klasörü: '{name}'.")
                 } else if clean.contains("Bandwidth limit must be") {
                     "Bant genişliği sınırı 0 ile 10485760 KB/s arasında olmalıdır.".to_string()
                 } else if clean.contains("Failed to clear sync activity log") {

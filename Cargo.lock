@@ -2513,13 +2513,14 @@ dependencies = [
 
 [[package]]
 name = "mycloud-crypto"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "argon2",
  "blake2",
  "chacha20poly1305",
  "data-encoding",
  "hex",
+ "libc",
  "rand",
  "thiserror 1.0.69",
  "zeroize",
@@ -2527,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "mycloud-daemon"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2549,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "mycloud-fuse"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2566,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "mycloud-gui"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "image",
  "serde",
@@ -2580,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "mycloud-gui-frontend"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "console_error_panic_hook",
  "gloo-timers",

@@ -91,6 +91,7 @@ Select standard folders (`Documents`, `Desktop`, `Pictures`, ...) or add any oth
 - **Mass-deletion guard:** If a sync would delete more files than the limit (100 by default), it stops and notifies you.
 - **Unreadable is not deleted:** A file or folder that cannot be read, for example during a network problem, is never treated as deleted; it is tried again in the next cycle.
 - **Another vault is not a deletion:** The sync state belongs to one vault. After switching to another account or vault, both sides are merged and nothing is deleted.
+- **Upload-only mode:** Each synced home or custom folder can be switched from two-way sync to **Upload only**. Files in an upload-only folder are backed up to the vault, and AkSync never modifies, replaces, or deletes them on the computer; changes made on other computers are not applied locally, and local deletions move to the vault's `Trash`.
 
 ---
 
@@ -102,11 +103,11 @@ The cryptographic engine ([`crates/mycloud-crypto`](crates/mycloud-crypto)) impl
 | :--- | :--- | :--- |
 | **Key Derivation (KDF)** | `Argon2id` | Derives a 256-bit Key Encryption Key (`KEK`) from the user's master passphrase and a 128-bit random salt. |
 | **Envelope Encryption (DEK/KEK)** | `XChaCha20-Poly1305` | A randomly generated 256-bit Data Master Key (`DMK`) is wrapped (`wrapped_dmk`) under both the passphrase-derived `KEK` and a 52-character Base32 **Recovery Key**. Enables **instant (~0.01s) passphrase rotation** without re-encrypting stored files. |
-| **Subkey Domain Separation** | `BLAKE2b-MAC-512` | Derives five independent 256-bit subkeys from the `DMK`: `k_data` (chunk payload), `k_hdr` (header authentication), `k_name` (filenames & `DirIV`), `k_name_mac` (deterministic filename MAC / SIV authentication), and `k_canary` (vault verification token). |
+| **Subkey Domain Separation** | `BLAKE2b-MAC-512` | Derives six independent 256-bit subkeys from the `DMK`: `k_data` (chunk payload), `k_hdr` (header authentication), `k_name` (filenames), `k_name_mac` (deterministic filename MAC / SIV authentication), `k_canary` (vault verification token), and `k_dir_id` (`DirIV` of new folders). |
 | **Authenticated File Header (64 B)** | `AKS3` + `BLAKE2b-256` | `Magic ("AKS3", 4 B)` + `Version (0x03, 1 B)` + `Flags (3 B)` + `Random FileID (24 B)` + `Keyed BLAKE2b-256 MAC (32 B)`. Verified in constant time. |
 | **Chunk AEAD (64 KiB Plaintext)** | `XChaCha20-Poly1305` | Each 64 KiB chunk is encrypted with a fresh 24-byte `OsRng` nonce and a 16-byte Poly1305 authentication tag (`65,576 B` on disk). Partial writes (*Read-Modify-Write*) always regenerate a fresh random chunk nonce. |
 | **Contextual AAD (33 B)** | Per-Chunk Binding | Every chunk's Poly1305 tag authenticates `file_id (24 B) \|\| LE64(chunk_index) (8 B) \|\| is_last (1 B)`. Defeats in-file block reordering, cross-file chunk splicing, and truncation attacks, returning `libc::EIO` on any mismatch. |
-| **Directory-Bound Filenames** | `DirIV` + `Base32` | Each directory contains an encrypted `.aksync_diriv` storing a unique 16-byte `dir_id`. Filenames are encrypted with `k_name` using `dir_id` as AAD, enabling `O(1)` atomic directory renames. Filenames exceeding 119 bytes (up to POSIX `255 B`) use `AKS_LN_<hash>` + `.name` sidecars. |
+| **Directory-Bound Filenames** | `DirIV` + `Base32` | Each directory contains an authenticated `.aksync_diriv` storing a 24-byte `dir_id`. It is random for the vault root; for new folders it is derived with `k_dir_id` from the parent's `dir_id` and the folder name, so two computers that create the same folder at the same time agree on it. Filenames are encrypted with `k_name` using `dir_id` as AAD, enabling `O(1)` atomic directory renames. Filenames exceeding 119 bytes (up to POSIX `255 B`) use `AKS_LN_<hash>` + `.name` sidecars. |
 
 ### Passphrase and Recovery Key
 - **Passphrase:** Opens the vault on a computer where it is already set up. The salt and the passphrase-wrapped key are stored only in the local `config.toml`, never in the cloud, so someone with access to your cloud account cannot try to guess your passphrase.

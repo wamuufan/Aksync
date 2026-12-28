@@ -46,6 +46,34 @@ is_mounted() {
     grep -qF " $1 " /proc/self/mountinfo
 }
 
+# Prints the caches of rclone below the cache directory that hold files which are not uploaded yet
+caches_with_uploads() {
+    local meta
+    find "${CACHE_DIR}" -xdev -type d -name vfsMeta -prune -print0 2>/dev/null \
+        | while IFS= read -r -d '' meta; do
+            # rclone notes "Dirty": true for a file until its upload is finished
+            if grep -rqsE '"Dirty": *true' "${meta}"; then
+                printf '%s\0' "$(dirname "${meta}")"
+            fi
+        done
+}
+
+# Deletes the cache directory except for the given caches in it
+remove_cache_except() {
+    local entry kept is_kept
+    find "${CACHE_DIR:?}" -xdev -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' entry; do
+        is_kept=0
+        for kept in "$@"; do
+            case "${kept}/" in
+                "${entry}/"*) is_kept=1 ;;
+            esac
+        done
+        if [ "${is_kept}" -eq 0 ]; then
+            rm -rf --one-file-system "${entry:?}"
+        fi
+    done
+}
+
 echo "[INFO] Stopping running AkSync processes..."
 # The daemon stops the rest in the right order and gives rclone time to finish uploads
 pkill -TERM -u "${OWN_UID}" -x "mycloud-gui|mycloud-daemon" >/dev/null 2>&1 || true
@@ -84,8 +112,34 @@ case "${REPLY}" in
             echo "[INFO] Log out and in again, then remove the directories above by hand."
             exit 1
         fi
-        rm -rf --one-file-system "${CONFIG_DIR:?}" "${CACHE_DIR:?}" "${STATE_DIR:?}"
-        echo "[INFO] Local configuration, cache and sync state removed."
+        UNFINISHED=()
+        while IFS= read -r -d '' cache; do
+            UNFINISHED+=("${cache}")
+        done < <(caches_with_uploads)
+        if [ "${#UNFINISHED[@]}" -eq 0 ]; then
+            rm -rf --one-file-system "${CONFIG_DIR:?}" "${CACHE_DIR:?}" "${STATE_DIR:?}"
+            echo "[INFO] Local configuration, cache and sync state removed."
+        else
+            KEEP_CONFIG=0
+            echo "[WARN] Some files were not uploaded to the cloud yet. The only copy may be in these caches, which are kept:"
+            for cache in "${UNFINISHED[@]}"; do
+                echo "         ${cache}"
+                case "${cache##*/}" in
+                    # Encrypted files, which are worth nothing without the key and the name of the cache
+                    rclone_vault_*) KEEP_CONFIG=1 ;;
+                esac
+            done
+            remove_cache_except "${UNFINISHED[@]}"
+            rm -rf --one-file-system "${STATE_DIR:?}"
+            if [ "${KEEP_CONFIG}" -eq 1 ]; then
+                echo "[WARN] ${CONFIG_DIR} is kept as well, because it holds the key for them."
+                echo "[INFO] Install AkSync again and unlock the vault to finish the uploads."
+            else
+                rm -rf --one-file-system "${CONFIG_DIR:?}"
+                echo "[INFO] The files themselves are in the folder 'vfs' there. Copy them, then delete the caches by hand."
+            fi
+            echo "[INFO] Everything else was removed."
+        fi
         ;;
     *)
         echo "[INFO] Local configuration, cache and sync state preserved."

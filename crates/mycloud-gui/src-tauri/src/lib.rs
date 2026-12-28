@@ -12,6 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tracing::info;
 
+mod single_instance;
+
 /// High-level synchronization states matching mycloud-daemon
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +28,43 @@ pub enum SyncState {
     Offline,
 }
 
+/// Summary of pending work, problems, and skipped items returned inside `GetStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SyncSummary {
+    pub pending_files: u64,
+    pub pending_bytes: u64,
+    pub problems: u64,
+    pub skipped: u64,
+    pub cloud_unreachable: bool,
+    pub last_complete_secs: Option<u64>,
+}
+
+/// Single problem or skipped item returned by `GetSyncDetails`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncIssueEntry {
+    pub scope: String,
+    pub folder: String,
+    #[serde(default)]
+    pub path: String,
+    pub code: String,
+    #[serde(default)]
+    pub count: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+/// Response payload for `GetSyncDetails`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SyncDetailsPayload {
+    #[serde(default)]
+    pub summary: SyncSummary,
+    #[serde(default)]
+    pub problems: Vec<SyncIssueEntry>,
+    #[serde(default)]
+    pub skipped: Vec<SyncIssueEntry>,
+}
+
 /// Daemon status response payload
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatusPayload {
@@ -34,6 +73,8 @@ pub struct DaemonStatusPayload {
     pub fuse_pid: Option<u32>,
     pub raw_mount_path: String,
     pub target_mount_path: String,
+    #[serde(default)]
+    pub sync: Option<SyncSummary>,
 }
 
 /// Setup status response payload
@@ -104,6 +145,8 @@ pub struct SyncFolderInfo {
     pub abs_path: String,
     pub selected: bool,
     pub icon: String,
+    #[serde(default)]
+    pub upload_only: bool,
 }
 
 /// User-configured custom directory outside standard XDG home folders
@@ -112,6 +155,8 @@ pub struct CustomSyncFolder {
     pub alias: String,
     pub local_path: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub upload_only: bool,
 }
 
 /// Custom Google Drive API credentials for rclone
@@ -161,6 +206,10 @@ pub struct SyncActivityEntry {
     pub rel_path: String,
     pub size_bytes: u64,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub count: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u64>,
 }
 
 /// Bandwidth limit and metered-connection settings payload
@@ -212,6 +261,7 @@ pub enum DaemonIpcResponse {
     NetworkSettings(NetworkSettingsPayload),
     TrashStats(TrashStatsPayload),
     SyncActivity(Vec<SyncActivityEntry>),
+    SyncDetails(SyncDetailsPayload),
     CloudProviderStatus(CloudProviderStatusPayload),
     RemoteVaults(Vec<String>),
     Ok(String),
@@ -243,14 +293,51 @@ pub struct SystemThemeInfo {
     pub is_fallback: bool,
 }
 
+/// Translated labels for the system tray context menu.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrayLabels {
+    pub open_window: String,
+    pub hide_window: String,
+    pub open_folder: String,
+    pub sync_now: String,
+    pub pause: String,
+    pub resume: String,
+    pub quit: String,
+}
+
+impl Default for TrayLabels {
+    fn default() -> Self {
+        Self {
+            open_window: "Open Dashboard".to_string(),
+            hide_window: "Hide Dashboard".to_string(),
+            open_folder: "Open Vault Folder".to_string(),
+            sync_now: "Sync Now".to_string(),
+            pause: "Pause Sync".to_string(),
+            resume: "Resume Sync".to_string(),
+            quit: "Quit AkSync".to_string(),
+        }
+    }
+}
+
+fn merge_tray_label(dst: &mut String, candidate: &str) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() {
+        dst.clear();
+        dst.extend(trimmed.chars().take(128));
+    }
+}
+
 /// Shared state inside the Tauri GUI application
 pub struct GuiState {
     pub socket_path: PathBuf,
     pub is_paused: AtomicBool,
+    pub is_window_open: AtomicBool,
     pub dashboard_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
     pub folder_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
     pub sync_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
     pub pause_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub quit_item: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub tray_labels: std::sync::Mutex<TrayLabels>,
 }
 
 impl Default for GuiState {
@@ -270,21 +357,105 @@ impl GuiState {
         Self {
             socket_path,
             is_paused: AtomicBool::new(false),
+            is_window_open: AtomicBool::new(true),
             dashboard_item: std::sync::Mutex::new(None),
             folder_item: std::sync::Mutex::new(None),
             sync_item: std::sync::Mutex::new(None),
             pause_item: std::sync::Mutex::new(None),
+            quit_item: std::sync::Mutex::new(None),
+            tray_labels: std::sync::Mutex::new(TrayLabels::default()),
         }
     }
 
-    /// Dynamically updates "Open Dashboard" / "Hide Dashboard" tray menu label
+    fn current_tray_labels(&self) -> TrayLabels {
+        self.tray_labels
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Stores translated tray menu labels and applies them immediately to all menu items.
+    pub fn set_tray_labels(&self, incoming: TrayLabels) {
+        let labels = {
+            let mut guard = match self.tray_labels.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            merge_tray_label(&mut guard.open_window, &incoming.open_window);
+            merge_tray_label(&mut guard.hide_window, &incoming.hide_window);
+            merge_tray_label(&mut guard.open_folder, &incoming.open_folder);
+            merge_tray_label(&mut guard.sync_now, &incoming.sync_now);
+            merge_tray_label(&mut guard.pause, &incoming.pause);
+            merge_tray_label(&mut guard.resume, &incoming.resume);
+            merge_tray_label(&mut guard.quit, &incoming.quit);
+            guard.clone()
+        };
+
+        let is_open = self.is_window_open.load(Ordering::SeqCst);
+        let is_paused = self.is_paused.load(Ordering::SeqCst);
+
+        if let Ok(guard) = self.dashboard_item.lock() {
+            if let Some(ref item) = *guard {
+                let text = if is_open {
+                    &labels.hide_window
+                } else {
+                    &labels.open_window
+                };
+                let _ = item.set_text(text);
+            }
+        }
+        if let Ok(guard) = self.folder_item.lock() {
+            if let Some(ref item) = *guard {
+                let _ = item.set_text(&labels.open_folder);
+            }
+        }
+        if let Ok(guard) = self.sync_item.lock() {
+            if let Some(ref item) = *guard {
+                let _ = item.set_text(&labels.sync_now);
+            }
+        }
+        if let Ok(guard) = self.pause_item.lock() {
+            if let Some(ref item) = *guard {
+                let text = if is_paused {
+                    &labels.resume
+                } else {
+                    &labels.pause
+                };
+                let _ = item.set_text(text);
+            }
+        }
+        if let Ok(guard) = self.quit_item.lock() {
+            if let Some(ref item) = *guard {
+                let _ = item.set_text(&labels.quit);
+            }
+        }
+    }
+
+    /// Dynamically updates the Pause / Resume tray menu label using the stored translations.
+    pub fn update_pause_item_label(&self, is_paused: bool) {
+        let labels = self.current_tray_labels();
+        if let Ok(guard) = self.pause_item.lock() {
+            if let Some(ref item) = *guard {
+                let label = if is_paused {
+                    &labels.resume
+                } else {
+                    &labels.pause
+                };
+                let _ = item.set_text(label);
+            }
+        }
+    }
+
+    /// Dynamically updates open/hide dashboard tray menu label using the stored translations.
     pub fn update_dashboard_item_label(&self, is_open: bool) {
+        self.is_window_open.store(is_open, Ordering::SeqCst);
+        let labels = self.current_tray_labels();
         if let Ok(guard) = self.dashboard_item.lock() {
             if let Some(ref item) = *guard {
                 let label = if is_open {
-                    "Hide Dashboard"
+                    &labels.hide_window
                 } else {
-                    "Open Dashboard"
+                    &labels.open_window
                 };
                 let _ = item.set_text(label);
             }
@@ -294,6 +465,7 @@ impl GuiState {
     /// Dynamically updates enabled/disabled state of tray actions. `mounted` tells whether the vault is still
     /// mounted in the `Error` state, i.e. only a sync run failed and can be repeated.
     pub fn update_tray_state(&self, state: &SyncState, mounted: bool) {
+        let labels = self.current_tray_labels();
         let is_unlocked = match state {
             SyncState::Idle | SyncState::Syncing | SyncState::Paused => true,
             SyncState::Error(_) => mounted,
@@ -314,9 +486,9 @@ impl GuiState {
                 let _ = item.set_enabled(is_unlocked);
                 let is_paused = matches!(state, SyncState::Paused);
                 let label = if is_paused {
-                    "Resume Sync"
+                    &labels.resume
                 } else {
-                    "Pause Sync"
+                    &labels.pause
                 };
                 let _ = item.set_text(label);
             }
@@ -378,8 +550,8 @@ fn ipc_timeout(cmd: &str) -> std::time::Duration {
     // Only the command name counts, not text the user typed into the payload
     let head = cmd.split("\"data\"").next().unwrap_or(cmd);
     let secs = if head.contains("ConfigureCloudProvider") {
-        // Browser login, connection check and vault check
-        420
+        // Browser login, connection check, vault check and stopping the vault before the storage changes
+        900
     } else if SLOW.iter().any(|name| head.contains(name)) {
         240
     } else if head.contains("EmptyTrash") {
@@ -433,6 +605,7 @@ pub mod commands {
                     fuse_pid: None,
                     raw_mount_path: format!("{home}/.cache/mycloud/raw_vault"),
                     target_mount_path: format!("{home}/.local/share/mycloud/vault"),
+                    sync: None,
                 })
             }
         }
@@ -812,12 +985,7 @@ pub mod commands {
         let cmd = format!("{{\"cmd\":\"SetPaused\",\"data\":{paused}}}");
         let msg = parse_ok_response(&state.query_daemon(&cmd).await?)?;
         state.is_paused.store(paused, Ordering::SeqCst);
-        if let Ok(guard) = state.pause_item.lock() {
-            if let Some(ref item) = *guard {
-                let label = if paused { "Resume Sync" } else { "Pause Sync" };
-                let _ = item.set_text(label);
-            }
-        }
+        state.update_pause_item_label(paused);
         Ok(msg)
     }
 
@@ -1054,6 +1222,41 @@ pub mod commands {
         }
     }
 
+    /// Switches a synced folder between two-way sync and upload-only backup
+    #[tauri::command]
+    pub async fn set_upload_only(
+        scope: String,
+        folder: String,
+        upload_only: bool,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<String, String> {
+        if !matches!(scope.as_str(), "home" | "custom") || folder.is_empty() {
+            return Err(format!("Unknown sync folder '{scope}/{folder}'"));
+        }
+        let cmd = serde_json::to_string(&serde_json::json!({
+            "cmd": "SetUploadOnly",
+            "data": {
+                "scope": scope,
+                "folder": folder,
+                "upload_only": upload_only
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match state.query_daemon(&cmd).await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::Ok(msg) => Ok(msg),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
     async fn try_folder_picker(bin: &str, args: &[&str]) -> Result<Option<Option<String>>, String> {
         match tokio::process::Command::new(bin).args(args).output().await {
             Ok(output) => {
@@ -1120,6 +1323,12 @@ pub mod commands {
         )
     }
 
+    /// Updates the translated system tray menu labels and applies them immediately.
+    #[tauri::command]
+    pub fn set_tray_labels(labels: TrayLabels, state: tauri::State<'_, Arc<GuiState>>) {
+        state.set_tray_labels(labels);
+    }
+
     /// Retrieves whether hidden files should be synchronized
     #[tauri::command]
     pub async fn get_sync_hidden_files(
@@ -1135,7 +1344,7 @@ pub mod commands {
                     _ => Err("Unexpected response type from daemon".to_string()),
                 }
             }
-            Err(_) => Ok(false),
+            Err(e) => Err(format!("Daemon offline: {e}")),
         }
     }
 
@@ -1286,6 +1495,25 @@ pub mod commands {
                 }
             }
             Err(e) => Err(format!("Failed to contact daemon: {e}")),
+        }
+    }
+
+    /// Retrieves detailed lists of sync problems and skipped items from the daemon
+    #[tauri::command]
+    pub async fn get_sync_details(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<SyncDetailsPayload, String> {
+        match state.query_daemon("{\"cmd\":\"GetSyncDetails\"}").await {
+            Ok(raw_json) => {
+                let parsed: DaemonIpcResponse = serde_json::from_str(&raw_json)
+                    .map_err(|e| format!("JSON parse error: {e}"))?;
+                match parsed {
+                    DaemonIpcResponse::SyncDetails(payload) => Ok(payload),
+                    DaemonIpcResponse::Err(e) => Err(e),
+                    _ => Err("Unexpected response type from daemon".to_string()),
+                }
+            }
+            Err(e) => Err(format!("Daemon offline: {e}")),
         }
     }
 
@@ -2276,13 +2504,56 @@ pub fn generate_cloud_sync_icon(is_dark: bool) -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, 24, 24)
 }
 
+fn show_main_window(app: &tauri::AppHandle) -> bool {
+    let state: tauri::State<'_, Arc<GuiState>> = app.state();
+    let Some(window) = app
+        .get_webview_window("main")
+        .or_else(|| app.webview_windows().values().next().cloned())
+    else {
+        return false;
+    };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    state.update_dashboard_item_label(true);
+    true
+}
+
+fn show_main_window_on_main_thread(app: &tauri::AppHandle) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let shown = show_main_window(&handle);
+            let _ = tx.send(shown);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or(false)
+}
+
 // ----------------- Application Entrypoint -----------------
 
 pub fn run() {
     tracing_subscriber::fmt::init();
     info!("Starting AkSync GUI with System Tray");
 
+    let instance_guard = match single_instance::acquire_or_notify(
+        single_instance::Config::default_for_dir(single_instance::default_instance_dir()),
+    ) {
+        single_instance::Acquisition::NotifiedExisting => {
+            info!("Existing AkSync window notified; exiting");
+            return;
+        }
+        single_instance::Acquisition::Primary(guard) => Some(Arc::new(guard)),
+        single_instance::Acquisition::StartWithoutLock => None,
+    };
+
     let gui_state = Arc::new(GuiState::new());
+    let guard_for_setup = instance_guard.clone();
 
     let app = tauri::Builder::default()
         .manage(Arc::clone(&gui_state))
@@ -2294,25 +2565,40 @@ pub fn run() {
                     .get_webview_window("main")
                     .and_then(|w| w.is_visible().ok())
                     .unwrap_or(true);
+                gui_state
+                    .is_window_open
+                    .store(is_initially_visible, Ordering::SeqCst);
+                let defaults = gui_state.current_tray_labels();
                 let initial_label = if is_initially_visible {
-                    "Hide Dashboard"
+                    defaults.hide_window.as_str()
                 } else {
-                    "Open Dashboard"
+                    defaults.open_window.as_str()
                 };
                 let settings_item =
                     MenuItem::with_id(app, "settings", initial_label, true, None::<&str>)?;
                 let folder_item = MenuItem::with_id(
                     app,
                     "open_folder",
-                    "Open Vault Folder",
+                    defaults.open_folder.as_str(),
                     false,
                     None::<&str>,
                 )?;
-                let sync_item =
-                    MenuItem::with_id(app, "trigger_sync", "Sync Now", false, None::<&str>)?;
-                let pause_item =
-                    MenuItem::with_id(app, "toggle_pause", "Pause Sync", false, None::<&str>)?;
-                let quit_item = MenuItem::with_id(app, "quit", "Quit AkSync", true, None::<&str>)?;
+                let sync_item = MenuItem::with_id(
+                    app,
+                    "trigger_sync",
+                    defaults.sync_now.as_str(),
+                    false,
+                    None::<&str>,
+                )?;
+                let pause_item = MenuItem::with_id(
+                    app,
+                    "toggle_pause",
+                    defaults.pause.as_str(),
+                    false,
+                    None::<&str>,
+                )?;
+                let quit_item =
+                    MenuItem::with_id(app, "quit", defaults.quit.as_str(), true, None::<&str>)?;
 
                 // Store menu item handles in GuiState for dynamic state synchronization
                 if let Ok(mut guard) = gui_state.dashboard_item.lock() {
@@ -2326,6 +2612,16 @@ pub fn run() {
                 }
                 if let Ok(mut guard) = gui_state.pause_item.lock() {
                     *guard = Some(pause_item.clone());
+                }
+                if let Ok(mut guard) = gui_state.quit_item.lock() {
+                    *guard = Some(quit_item.clone());
+                }
+
+                if let Some(ref guard) = guard_for_setup {
+                    let app_handle = app.handle().clone();
+                    if guard.set_on_show(move || show_main_window_on_main_thread(&app_handle)) {
+                        show_main_window(app.handle());
+                    }
                 }
 
                 let menu = Menu::with_items(
@@ -2361,10 +2657,7 @@ pub fn run() {
                                     let _ = window.hide();
                                     state.update_dashboard_item_label(false);
                                 } else {
-                                    let _ = window.show();
-                                    let _ = window.unminimize();
-                                    let _ = window.set_focus();
-                                    state.update_dashboard_item_label(true);
+                                    show_main_window(app);
                                 }
                             }
                         }
@@ -2421,10 +2714,7 @@ pub fn run() {
                                     let _ = window.hide();
                                     state.update_dashboard_item_label(false);
                                 } else {
-                                    let _ = window.show();
-                                    let _ = window.unminimize();
-                                    let _ = window.set_focus();
-                                    state.update_dashboard_item_label(true);
+                                    show_main_window(app);
                                 }
                             }
                         }
@@ -2450,6 +2740,7 @@ pub fn run() {
             commands::unlock_vault,
             commands::get_transfer_stats,
             commands::toggle_pause,
+            commands::set_tray_labels,
             commands::trigger_sync,
             commands::open_cloud_folder,
             commands::get_system_theme_info,
@@ -2459,6 +2750,7 @@ pub fn run() {
             commands::add_custom_sync_folder,
             commands::toggle_custom_sync_folder,
             commands::remove_custom_sync_folder,
+            commands::set_upload_only,
             commands::pick_local_folder,
             commands::get_sync_hidden_files,
             commands::set_sync_hidden_files,
@@ -2473,6 +2765,7 @@ pub fn run() {
             commands::get_trash_stats,
             commands::empty_trash,
             commands::get_sync_activity,
+            commands::get_sync_details,
             commands::clear_sync_activity,
             commands::lock_vault,
             commands::change_passphrase,
@@ -2485,7 +2778,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|_app_handle, _event| {});
+    let guard_for_exit = instance_guard;
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(ref guard) = guard_for_exit {
+                guard.cleanup();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2581,6 +2881,55 @@ mod tests {
     }
 
     #[test]
+    fn test_sync_protocol_backward_compatibility_and_unknown_codes() {
+        let legacy_status: DaemonStatusPayload = serde_json::from_str(
+            r#"{"state":"idle","rclone_pid":null,"fuse_pid":null,"raw_mount_path":"/a","target_mount_path":"/b"}"#,
+        )
+        .unwrap();
+        assert!(legacy_status.sync.is_none());
+
+        let new_status: DaemonStatusPayload = serde_json::from_str(
+            r#"{"state":"idle","rclone_pid":1,"fuse_pid":2,"raw_mount_path":"/a","target_mount_path":"/b","sync":{"pending_files":3,"pending_bytes":1024,"problems":2,"skipped":1,"cloud_unreachable":true,"last_complete_secs":null}}"#,
+        )
+        .unwrap();
+        let sync = new_status.sync.unwrap();
+        assert_eq!(sync.pending_files, 3);
+        assert_eq!(sync.pending_bytes, 1024);
+        assert_eq!(sync.problems, 2);
+        assert_eq!(sync.skipped, 1);
+        assert!(sync.cloud_unreachable);
+        assert_eq!(sync.last_complete_secs, None);
+
+        let details: DaemonIpcResponse = serde_json::from_str(
+            r#"{"status":"SyncDetails","data":{"summary":{"problems":1,"skipped":1},"problems":[{"scope":"home","folder":"Documents","path":"x.txt","code":"future_unknown_code"}],"skipped":[{"scope":"home","folder":"Documents","path":"a.part","code":"temporary_name"}]}}"#,
+        )
+        .unwrap();
+        match details {
+            DaemonIpcResponse::SyncDetails(payload) => {
+                assert_eq!(payload.problems.len(), 1);
+                assert_eq!(payload.problems[0].code, "future_unknown_code");
+                assert_eq!(payload.skipped.len(), 1);
+                assert_eq!(payload.skipped[0].code, "temporary_name");
+            }
+            _ => panic!("expected SyncDetails response"),
+        }
+
+        let blocked_new: SyncActivityEntry = serde_json::from_str(
+            r#"{"timestamp_secs":1,"kind":"blocked","scope":"home","folder":"Documents","rel_path":"","size_bytes":0,"detail":null,"count":150,"limit":100}"#,
+        )
+        .unwrap();
+        assert_eq!(blocked_new.count, Some(150));
+        assert_eq!(blocked_new.limit, Some(100));
+
+        let blocked_old: SyncActivityEntry = serde_json::from_str(
+            r#"{"timestamp_secs":1,"kind":"blocked","scope":"home","folder":"Documents","rel_path":"","size_bytes":0,"detail":"legacy detail"}"#,
+        )
+        .unwrap();
+        assert_eq!(blocked_old.count, None);
+        assert_eq!(blocked_old.detail.as_deref(), Some("legacy detail"));
+    }
+
+    #[test]
     fn test_open_external_url_allowlist() {
         assert!(commands::validate_external_url("https://github.com/wamuufan/Aksync").is_ok());
         assert!(commands::validate_external_url(
@@ -2592,5 +2941,41 @@ mod tests {
         assert!(commands::validate_external_url("file:///etc/passwd").is_err());
         assert!(commands::validate_external_url("javascript:alert(1)").is_err());
         assert!(commands::open_external_url("https://evil.example.org".to_string()).is_err());
+    }
+
+    #[test]
+    fn test_upload_only_defaults_and_serializes() {
+        let legacy_home: SyncFolderInfo = serde_json::from_str(
+            r#"{"name":"Documents","rel_path":"Documents","abs_path":"/home/u/Documents","selected":true,"icon":"folder"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_home.upload_only);
+        let home_json: serde_json::Value = serde_json::to_value(&legacy_home).unwrap();
+        assert_eq!(
+            home_json.get("upload_only"),
+            Some(&serde_json::json!(false))
+        );
+
+        let upload_only_home: SyncFolderInfo = serde_json::from_str(
+            r#"{"name":"Pictures","rel_path":"Pictures","abs_path":"/home/u/Pictures","selected":true,"icon":"image","upload_only":true}"#,
+        )
+        .unwrap();
+        assert!(upload_only_home.upload_only);
+
+        let legacy_custom: CustomSyncFolder =
+            serde_json::from_str(r#"{"alias":"Work","local_path":"/data/Work","enabled":true}"#)
+                .unwrap();
+        assert!(!legacy_custom.upload_only);
+        let custom_json: serde_json::Value = serde_json::to_value(&legacy_custom).unwrap();
+        assert_eq!(
+            custom_json.get("upload_only"),
+            Some(&serde_json::json!(false))
+        );
+
+        let upload_only_custom: CustomSyncFolder = serde_json::from_str(
+            r#"{"alias":"Archive","local_path":"/data/Archive","enabled":true,"upload_only":true}"#,
+        )
+        .unwrap();
+        assert!(upload_only_custom.upload_only);
     }
 }
