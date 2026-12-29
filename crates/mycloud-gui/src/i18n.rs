@@ -1,10 +1,65 @@
+use leptos::{ReadSignal, SignalGet};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     English,
     Turkish,
 }
 
+/// A text that follows the chosen language, for the components.
+pub fn tr(
+    lang: ReadSignal<Language>,
+    text: fn(&Language) -> &'static str,
+) -> impl Fn() -> &'static str + Copy + 'static {
+    move || text(&lang.get())
+}
+
 impl Language {
+    pub const ALL: [Self; 2] = [Self::English, Self::Turkish];
+
+    /// Name of the language in itself, so that everybody finds their own
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Turkish => "Türkçe",
+        }
+    }
+
+    pub fn nav_pages(&self) -> &'static str {
+        match self {
+            Self::English => "Pages",
+            Self::Turkish => "Sayfalar",
+        }
+    }
+
+    pub fn cancel_btn(&self) -> &'static str {
+        match self {
+            Self::English => "Cancel",
+            Self::Turkish => "Vazgeç",
+        }
+    }
+
+    pub fn cannot_be_undone(&self) -> &'static str {
+        match self {
+            Self::English => "This cannot be undone.",
+            Self::Turkish => "Bu işlem geri alınamaz.",
+        }
+    }
+
+    pub fn settings_empty_trash_question(&self) -> &'static str {
+        match self {
+            Self::English => "Delete everything in the Trash of the vault?",
+            Self::Turkish => "Kasanın çöp kutusundaki her şey silinsin mi?",
+        }
+    }
+
+    pub fn versions_delete_question(&self) -> &'static str {
+        match self {
+            Self::English => "Delete all old versions?",
+            Self::Turkish => "Tüm eski sürümler silinsin mi?",
+        }
+    }
+
     pub fn state_setup_required(&self) -> &'static str {
         match self {
             Self::English => "Setup Required",
@@ -142,8 +197,12 @@ impl Language {
 
     pub fn synced_home_folders_subtitle(&self) -> &'static str {
         match self {
-            Self::English => "Selected folders are kept in two-way sync with the encrypted vault; deletions apply to both sides",
-            Self::Turkish => "Seçili klasörler şifreli kasayla çift yönlü eşitlenir; silme işlemleri iki tarafa da uygulanır",
+            Self::English => {
+                "Selected folders are kept in the encrypted vault, in the direction chosen for each"
+            }
+            Self::Turkish => {
+                "Seçili klasörler, her biri için seçilen yönde şifreli kasayla eşitlenir"
+            }
         }
     }
 
@@ -200,6 +259,278 @@ impl Language {
         match self {
             Self::English => "Upload only: files in this folder are backed up, and AkSync never changes, replaces or deletes them here. Changes that other computers make in the vault are not taken over. A file that you delete here goes to the Trash of the vault.",
             Self::Turkish => "Yalnızca yükle: bu klasördeki dosyalar yedeklenir; AkSync buradaki dosyaları asla değiştirmez, yerine başkasını koymaz veya silmez. Diğer bilgisayarların kasada yaptığı değişiklikler buraya alınmaz. Burada sildiğiniz dosya kasanın çöp kutusuna gider.",
+        }
+    }
+
+    pub fn versions_section(&self) -> &'static str {
+        match self {
+            Self::English => "Old Versions of Files",
+            Self::Turkish => "Dosyaların Eski Sürümleri",
+        }
+    }
+
+    pub fn versions_desc(&self) -> &'static str {
+        match self {
+            Self::English => "When a file in a synced folder changes, its previous version is kept in the Trash of the vault, in the folder _versions: at most 10 per file and one per hour, for files up to 500 MB.",
+            Self::Turkish => "Eşitlenen klasördeki bir dosya değişince önceki sürümü kasanın çöp kutusundaki _versions klasöründe saklanır: dosya başına en çok 10, saatte en çok bir sürüm; 500 MB üstü dosyalar saklanmaz.",
+        }
+    }
+
+    pub fn versions_unsupported(&self) -> &'static str {
+        match self {
+            Self::English => "This cloud cannot copy files by itself, so no old versions are kept in the vault.",
+            Self::Turkish => "Bu bulut dosyaları kendi içinde kopyalayamıyor; bu yüzden kasada eski sürüm saklanmaz.",
+        }
+    }
+
+    pub fn versions_enabled_label(&self) -> &'static str {
+        match self {
+            Self::English => "Keep old versions",
+            Self::Turkish => "Eski sürümleri sakla",
+        }
+    }
+
+    pub fn versions_days_label(&self) -> &'static str {
+        match self {
+            Self::English => "Keep for (days)",
+            Self::Turkish => "Saklama süresi (gün)",
+        }
+    }
+
+    pub fn versions_size_label(&self) -> &'static str {
+        match self {
+            Self::English => "Total size (MiB)",
+            Self::Turkish => "Toplam boyut (MiB)",
+        }
+    }
+
+    pub fn versions_zero_hint(&self) -> &'static str {
+        match self {
+            Self::English => "0 = unlimited",
+            Self::Turkish => "0 = sınırsız",
+        }
+    }
+
+    pub fn versions_usage_label(&self) -> &'static str {
+        match self {
+            Self::English => "In use",
+            Self::Turkish => "Kullanım",
+        }
+    }
+
+    pub fn versions_delete_btn(&self) -> &'static str {
+        match self {
+            Self::English => "Delete old versions",
+            Self::Turkish => "Eski sürümleri sil",
+        }
+    }
+
+    pub fn save_btn(&self) -> &'static str {
+        match self {
+            Self::English => "Save",
+            Self::Turkish => "Kaydet",
+        }
+    }
+
+    pub fn settings_unsaved_msg(&self) -> &'static str {
+        match self {
+            Self::English => "Some settings are not saved yet.",
+            Self::Turkish => "Kaydedilmemiş ayarlar var.",
+        }
+    }
+
+    pub fn settings_discard_btn(&self) -> &'static str {
+        match self {
+            Self::English => "Discard",
+            Self::Turkish => "Vazgeç",
+        }
+    }
+
+    pub fn settings_saved_msg(&self) -> &'static str {
+        match self {
+            Self::English => "Settings saved.",
+            Self::Turkish => "Ayarlar kaydedildi.",
+        }
+    }
+
+    pub fn scale_system(&self) -> &'static str {
+        match self {
+            Self::English => "System default",
+            Self::Turkish => "Sistem varsayılanı",
+        }
+    }
+
+    pub fn switch_on(&self) -> &'static str {
+        match self {
+            Self::English => "On",
+            Self::Turkish => "Açık",
+        }
+    }
+
+    pub fn switch_off(&self) -> &'static str {
+        match self {
+            Self::English => "Off",
+            Self::Turkish => "Kapalı",
+        }
+    }
+
+    pub fn sync_hidden_label(&self) -> &'static str {
+        match self {
+            Self::English => "Sync hidden files",
+            Self::Turkish => "Gizli dosyaları eşitle",
+        }
+    }
+
+    pub fn folder_settings_btn(&self) -> &'static str {
+        match self {
+            Self::English => "Folder settings",
+            Self::Turkish => "Klasör ayarları",
+        }
+    }
+
+    pub fn folder_settings_badge(&self) -> &'static str {
+        match self {
+            Self::English => "Own settings",
+            Self::Turkish => "Özel ayarlı",
+        }
+    }
+
+    pub fn folder_settings_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Empty fields follow the general settings.",
+            Self::Turkish => "Boş alanlar genel ayarları izler.",
+        }
+    }
+
+    pub fn folder_settings_deletions_label(&self) -> &'static str {
+        match self {
+            Self::English => "Deletions at once",
+            Self::Turkish => "Tek seferde silme sınırı",
+        }
+    }
+
+    pub fn folder_settings_deletions_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Above this the folder is not synced. 0 = unlimited",
+            Self::Turkish => "Aşılırsa klasör eşitlenmez. 0 = sınırsız",
+        }
+    }
+
+    pub fn folder_settings_trash_group(&self) -> &'static str {
+        match self {
+            Self::English => "Trash",
+            Self::Turkish => "Çöp kutusu",
+        }
+    }
+
+    pub fn folder_settings_versions_group(&self) -> &'static str {
+        match self {
+            Self::English => "Old versions",
+            Self::Turkish => "Eski sürümler",
+        }
+    }
+
+    pub fn folder_settings_keep_label(&self) -> &'static str {
+        match self {
+            Self::English => "Keep",
+            Self::Turkish => "Sakla",
+        }
+    }
+
+    pub fn folder_settings_title(&self, folder: &str) -> String {
+        match self {
+            Self::English => format!("Settings of “{folder}”"),
+            Self::Turkish => format!("“{folder}” ayarları"),
+        }
+    }
+
+    /// The choice to follow the general setting, with what that is now
+    pub fn folder_settings_general_switch(&self, is_on: bool) -> String {
+        let state = if is_on {
+            self.switch_on()
+        } else {
+            self.switch_off()
+        };
+        match self {
+            Self::English => format!("General ({state})"),
+            Self::Turkish => format!("Genel ayar ({state})"),
+        }
+    }
+
+    pub fn folder_settings_general_number(&self, value: &str) -> String {
+        match self {
+            Self::English => format!("General: {value}"),
+            Self::Turkish => format!("Genel: {value}"),
+        }
+    }
+
+    pub fn versions_deleted_msg(&self) -> &'static str {
+        match self {
+            Self::English => "Old versions deleted.",
+            Self::Turkish => "Eski sürümler silindi.",
+        }
+    }
+
+    pub fn activity_version_kept_detail(&self) -> &'static str {
+        match self {
+            Self::English => "The old version is in the Trash of the vault",
+            Self::Turkish => "Eski sürüm kasanın çöp kutusunda",
+        }
+    }
+
+    pub fn activity_version_not_kept_detail(&self) -> &'static str {
+        match self {
+            Self::English => "The old version was not kept",
+            Self::Turkish => "Eski sürüm saklanmadı",
+        }
+    }
+
+    pub fn new_folders_direction_label(&self) -> &'static str {
+        match self {
+            Self::English => "Direction of new folders",
+            Self::Turkish => "Yeni klasörlerin yönü",
+        }
+    }
+
+    pub fn new_folders_direction_desc(&self) -> &'static str {
+        match self {
+            Self::English => "Applies to folders that you add from now on. Folders that are already set up keep their direction.",
+            Self::Turkish => "Bundan sonra ekleyeceğiniz klasörler için geçerlidir. Kurulu klasörlerin yönü değişmez.",
+        }
+    }
+
+    pub fn sync_settings_section(&self) -> &'static str {
+        match self {
+            Self::English => "Synchronization",
+            Self::Turkish => "Eşitleme",
+        }
+    }
+
+    pub fn direction_question_title(&self) -> &'static str {
+        match self {
+            Self::English => "Download these folders here, too?",
+            Self::Turkish => "Bu klasörler buraya da indirilsin mi?",
+        }
+    }
+
+    pub fn direction_question_text(&self) -> &'static str {
+        match self {
+            Self::English => "The vault already has files in these new folders. The selected ones are synced in both directions, so their files are downloaded to this computer. The others are only uploaded.",
+            Self::Turkish => "Bu yeni klasörlerin kasada zaten dosyaları var. Seçili olanlar çift yönlü eşitlenir ve dosyaları bu bilgisayara indirilir. Diğerleri yalnızca yüklenir.",
+        }
+    }
+
+    pub fn direction_question_download(&self) -> &'static str {
+        match self {
+            Self::English => "Download selected",
+            Self::Turkish => "Seçilenleri indir",
+        }
+    }
+
+    pub fn direction_question_none(&self) -> &'static str {
+        match self {
+            Self::English => "Upload only",
+            Self::Turkish => "Hiçbirini indirme",
         }
     }
 
@@ -567,13 +898,6 @@ impl Language {
         match self {
             Self::English => "Interface Scale",
             Self::Turkish => "Arayüz Ölçeği",
-        }
-    }
-
-    pub fn settings_ui_scale_desc(&self) -> &'static str {
-        match self {
-            Self::English => "Adjust text and widget sizing (Ctrl + / Ctrl - / Ctrl 0)",
-            Self::Turkish => "Metin ve bileşen boyutlandırması (Ctrl + / Ctrl - / Ctrl 0)",
         }
     }
 
@@ -1057,31 +1381,10 @@ impl Language {
         }
     }
 
-    pub fn settings_empty_trash_confirm_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Delete permanently? Click again",
-            Self::Turkish => "Kalıcı olarak silinsin mi? Tekrar tıklayın",
-        }
-    }
-
     pub fn settings_emptying_trash_btn(&self) -> &'static str {
         match self {
             Self::English => "Emptying...",
             Self::Turkish => "Boşaltılıyor...",
-        }
-    }
-
-    pub fn settings_save_rules_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Save Rules",
-            Self::Turkish => "Kuralları Kaydet",
-        }
-    }
-
-    pub fn settings_safety_saved_msg(&self) -> &'static str {
-        match self {
-            Self::English => "Trash & deletion protection rules saved.",
-            Self::Turkish => "Çöp kutusu ve silme koruma kuralları kaydedildi.",
         }
     }
 
@@ -1251,20 +1554,6 @@ impl Language {
         }
     }
 
-    pub fn settings_save_network_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Save Network Settings",
-            Self::Turkish => "Ağ Ayarlarını Kaydet",
-        }
-    }
-
-    pub fn settings_network_saved_msg(&self) -> &'static str {
-        match self {
-            Self::English => "Network & bandwidth settings saved and applied.",
-            Self::Turkish => "Ağ ve bant genişliği ayarları kaydedildi ve uygulandı.",
-        }
-    }
-
     // --- About & Update Check Translations ---
 
     pub fn settings_about_section(&self) -> &'static str {
@@ -1292,13 +1581,6 @@ impl Language {
         }
     }
 
-    pub fn settings_about_author_label(&self) -> &'static str {
-        match self {
-            Self::English => "Author",
-            Self::Turkish => "Geliştirici",
-        }
-    }
-
     pub fn settings_about_compiler_label(&self) -> &'static str {
         match self {
             Self::English => "Compiler",
@@ -1315,8 +1597,8 @@ impl Language {
 
     pub fn settings_about_target_label(&self) -> &'static str {
         match self {
-            Self::English => "Target / Profile",
-            Self::Turkish => "Hedef / Profil",
+            Self::English => "Target",
+            Self::Turkish => "Hedef",
         }
     }
 
@@ -1380,33 +1662,26 @@ impl Language {
 
     pub fn activity_title(&self) -> &'static str {
         match self {
-            Self::English => "Sync Activity",
-            Self::Turkish => "Eşitleme Etkinliği",
+            Self::English => "History",
+            Self::Turkish => "Geçmiş",
         }
     }
 
     pub fn activity_subtitle(&self) -> &'static str {
         match self {
             Self::English => {
-                "Recent file transfers, conflicts, and deletions recorded during sync (up to 200 entries)"
+                "The last 1,000 uploads, 1,000 downloads and 1,000 other events. An upload is listed when the cloud has confirmed it."
             }
             Self::Turkish => {
-                "Eşitleme sırasında kaydedilen son dosya aktarımları, çakışmalar ve silmeler (en fazla 200 kayıt)"
+                "Son 1.000 yükleme, 1.000 indirme ve 1.000 diğer olay. Yükleme, bulut dosyayı onaylayınca listeye girer."
             }
-        }
-    }
-
-    pub fn activity_refresh_btn(&self) -> &'static str {
-        match self {
-            Self::English => "Refresh",
-            Self::Turkish => "Yenile",
         }
     }
 
     pub fn activity_clear_btn(&self) -> &'static str {
         match self {
-            Self::English => "Clear Log",
-            Self::Turkish => "Günlüğü Temizle",
+            Self::English => "Clear history",
+            Self::Turkish => "Geçmişi Temizle",
         }
     }
 
@@ -1424,10 +1699,136 @@ impl Language {
         }
     }
 
-    pub fn activity_filter_transfers(&self) -> &'static str {
+    pub fn activity_filter_uploads(&self) -> &'static str {
         match self {
-            Self::English => "Transfers",
-            Self::Turkish => "Aktarımlar",
+            Self::English => "Upload history",
+            Self::Turkish => "Yükleme geçmişi",
+        }
+    }
+
+    pub fn activity_filter_downloads(&self) -> &'static str {
+        match self {
+            Self::English => "Download history",
+            Self::Turkish => "İndirme geçmişi",
+        }
+    }
+
+    pub fn activity_filter_deleted_changed(&self) -> &'static str {
+        match self {
+            Self::English => "Deleted and changed",
+            Self::Turkish => "Silinen ve Değişenler",
+        }
+    }
+
+    pub fn activity_badge_replaced_in_vault(&self) -> &'static str {
+        match self {
+            Self::English => "Changed in the vault",
+            Self::Turkish => "Kasada değişti",
+        }
+    }
+
+    pub fn activity_badge_replaced_local(&self) -> &'static str {
+        match self {
+            Self::English => "Changed here",
+            Self::Turkish => "Burada değişti",
+        }
+    }
+
+    pub fn activity_replaced_local_detail(&self) -> &'static str {
+        match self {
+            Self::English => "The old version is in the Trash of this computer",
+            Self::Turkish => "Eski sürüm bu bilgisayarın çöp kutusunda",
+        }
+    }
+
+    pub fn activity_show_more(&self, count: u64) -> String {
+        match self {
+            Self::English => format!("Show more ({count})"),
+            Self::Turkish => format!("Daha fazla göster ({count})"),
+        }
+    }
+
+    pub fn transfers_title(&self) -> &'static str {
+        match self {
+            Self::English => "In progress",
+            Self::Turkish => "Şu an",
+        }
+    }
+
+    pub fn transfers_none(&self) -> &'static str {
+        match self {
+            Self::English => "Nothing is being transferred.",
+            Self::Turkish => "Şu an aktarılan veya bekleyen dosya yok.",
+        }
+    }
+
+    pub fn transfers_uploads(&self, count: u64) -> String {
+        match self {
+            Self::English => format!("Uploads ({count})"),
+            Self::Turkish => format!("Yüklenenler ve bekleyenler ({count})"),
+        }
+    }
+
+    pub fn transfers_downloads(&self, count: u64) -> String {
+        match self {
+            Self::English => format!("Downloads ({count})"),
+            Self::Turkish => format!("İndirilenler ve bekleyenler ({count})"),
+        }
+    }
+
+    pub fn transfers_show_all(&self, count: u64) -> String {
+        match self {
+            Self::English => format!("Show {count} more"),
+            Self::Turkish => format!("{count} dosya daha göster"),
+        }
+    }
+
+    pub fn transfers_show_less(&self) -> &'static str {
+        match self {
+            Self::English => "Show less",
+            Self::Turkish => "Daha az göster",
+        }
+    }
+
+    pub fn transfers_more(&self, count: u64) -> String {
+        match self {
+            Self::English => format!("and {count} more files"),
+            Self::Turkish => format!("ve {count} dosya daha"),
+        }
+    }
+
+    pub fn percent(&self, value: u8) -> String {
+        match self {
+            Self::English => format!("{value}%"),
+            Self::Turkish => format!("%{value}"),
+        }
+    }
+
+    pub fn transfer_running(&self) -> &'static str {
+        match self {
+            Self::English => "Running",
+            Self::Turkish => "Aktarılıyor",
+        }
+    }
+
+    pub fn transfer_waiting(&self) -> &'static str {
+        match self {
+            Self::English => "Waiting",
+            Self::Turkish => "Bekliyor",
+        }
+    }
+
+    pub fn transfer_confirming(&self) -> &'static str {
+        match self {
+            Self::English => "Being confirmed",
+            Self::Turkish => "Onay bekliyor",
+        }
+    }
+
+    pub fn transfer_retrying(&self) -> &'static str {
+        match self {
+            Self::English => "Trying again",
+            Self::Turkish => "Yeniden denenecek",
         }
     }
 
@@ -1438,17 +1839,10 @@ impl Language {
         }
     }
 
-    pub fn activity_filter_trash(&self) -> &'static str {
-        match self {
-            Self::English => "Trash / Deleted",
-            Self::Turkish => "Çöp / Silinenler",
-        }
-    }
-
     pub fn activity_empty(&self) -> &'static str {
         match self {
-            Self::English => "No sync activity recorded yet.",
-            Self::Turkish => "Henüz kaydedilmiş bir eşitleme etkinliği yok.",
+            Self::English => "Nothing has happened yet.",
+            Self::Turkish => "Henüz kayıt yok.",
         }
     }
 
@@ -1549,8 +1943,8 @@ impl Language {
 
     pub fn activity_cleared_msg(&self) -> &'static str {
         match self {
-            Self::English => "Sync activity log cleared.",
-            Self::Turkish => "Eşitleme etkinlik günlüğü temizlendi.",
+            Self::English => "History cleared.",
+            Self::Turkish => "Geçmiş temizlendi.",
         }
     }
 
@@ -1612,6 +2006,22 @@ impl Language {
                 }
             }
             Self::Turkish => format!("{count} öğe eşitlenemedi"),
+        }
+    }
+
+    /// Shown while the vault opens and rclone goes through the files that are not uploaded yet
+    pub fn status_checking_waiting(&self, count: u64) -> String {
+        match self {
+            Self::English => {
+                if count == 1 {
+                    "Opening the vault: checking 1 file that waits for upload".to_string()
+                } else {
+                    format!("Opening the vault: checking {count} files that wait for upload. This can take a few minutes.")
+                }
+            }
+            Self::Turkish => format!(
+                "Kasa açılıyor: yüklenmeyi bekleyen {count} dosya kontrol ediliyor. Birkaç dakika sürebilir."
+            ),
         }
     }
 
@@ -1847,6 +2257,8 @@ impl Language {
                     .and_then(|(_, rest)| rest.split_once(" is too old, AkSync needs "))
                 {
                     format!("Kurulu rclone sürümü ({version}) çok eski. AkSync için 1.68 veya daha yenisi gerekir; rclone'u güncelleyin.")
+                } else if clean.starts_with("Mount at ") && clean.contains(" timed out after ") {
+                    "Kasa zamanında açılamadı. Yeniden deneniyor.".to_string()
                 } else if clean.contains("vault folder is missing in the cloud") {
                     "Kasa klasörü bulutta yok; büyük olasılıkla orada silindi, taşındı veya adı değiştirildi. Bu bilgisayarda hiçbir şey değiştirilmedi. Devam etmek için klasörü geri getirin.".to_string()
                 } else if clean.contains("Invalid master password") {

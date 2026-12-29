@@ -1,0 +1,18 @@
+[package]
+name = "mycloud-theme"
+version.workspace = true
+edition = "2024"
+license = "BSD-2-Clause"
+description = "The desktop's colors and fonts, shared by the native shell and the WASM interface"
+
+[features]
+# Reads the running desktop. Only for the native shell.
+detect = ["dep:gtk"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+# Must be the version Tauri itself uses (see Cargo.lock); two versions cannot be linked together.
+gtk = { version = "0.18", optional = true }
+
+[dev-dependencies]
+serde_json = "1.0"

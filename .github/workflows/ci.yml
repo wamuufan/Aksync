@@ -1,0 +1,107 @@
+# Checks every push. It never packages or releases anything; that is the job of release.yml.
+# The name "CI" and the file name ci.yml are used by release.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", LICENSE]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push makes the running check pointless
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Format & Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust Toolchain (stable + wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Check Format
+        run: cargo fmt --check
+
+      - name: Cache Cargo Registry and Build Artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install Linux System Dependencies (FUSE3, WebKit2GTK, GTK3, Ayatana)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libfuse3-dev \
+            fuse3 \
+            libssl-dev \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Lint Programs
+        run: cargo clippy --workspace --exclude mycloud-gui-frontend --all-targets --locked -- -D warnings
+
+      - name: Lint Window (WebAssembly)
+        run: cargo clippy -p mycloud-gui-frontend --target wasm32-unknown-unknown --locked -- -D warnings
+
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux System Dependencies (FUSE3, WebKit2GTK, GTK3, Ayatana)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libfuse3-dev \
+            fuse3 \
+            libssl-dev \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      # AkSync needs 1.68, and Ubuntu 24.04 has 1.60
+      - name: Install rclone
+        run: |
+          VERSION=v1.76.1
+          curl -fsSLO "https://downloads.rclone.org/${VERSION}/rclone-${VERSION}-linux-amd64.deb"
+          curl -fsSL "https://downloads.rclone.org/${VERSION}/SHA256SUMS" \
+            | grep " rclone-${VERSION}-linux-amd64.deb$" | sha256sum --check
+          sudo apt-get install -y "./rclone-${VERSION}-linux-amd64.deb"
+          rm "rclone-${VERSION}-linux-amd64.deb"
+
+      - name: Install Rust Toolchain (stable + wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Registry and Build Artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run Workspace Unit & Integration Tests
+        run: cargo test --workspace --exclude mycloud-gui-frontend --locked --no-fail-fast

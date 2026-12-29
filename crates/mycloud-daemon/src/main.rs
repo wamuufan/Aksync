@@ -1,10 +1,15 @@
 pub mod config;
+pub mod direction;
+pub mod folder_settings;
 pub mod home_sync;
 pub mod ipc;
+pub mod log_file;
 pub mod process;
 #[cfg(test)]
 mod storage_tests;
+pub mod transfers;
 pub mod vault_identity;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -23,7 +28,7 @@ use config::DaemonConfig;
 use ipc::{DaemonSharedState, IpcServer, SyncState};
 use process::{ProcessConfig, ProcessManager};
 
-/// Command-line configuration for the MyCloud daemon
+/// Command-line configuration for the AkSync daemon
 #[derive(Parser, Debug)]
 #[command(
     name = "mycloud-daemon",
@@ -62,6 +67,10 @@ struct Cli {
     /// Unix Domain Socket path for IPC
     #[arg(long, default_value = "~/.cache/mycloud/mycloud.sock")]
     socket_path: String,
+
+    /// File for the output of the daemon and of the programs that it starts (default: the terminal)
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 
     /// Path to config.toml
     #[arg(long)]
@@ -542,9 +551,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
 
-    tracing_subscriber::fmt::init();
-
     let cli = Cli::parse();
+    log_file::start(cli.log_file.as_deref());
+    if let Some(path) = cli.log_file.clone() {
+        tokio::spawn(log_file::keep_small(path));
+    }
     let optimizations = config::OptimizationConfig::load_embedded();
 
     let mount_path = expand_home_dir(&cli.mount_path);
@@ -615,7 +626,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         (None, Err(_)) => expand_home_dir("~/.cache/mycloud/raw_vault"),
     };
 
-    info!("Starting MyCloud Synchronization Daemon");
+    info!(target: "aksync", "Starting the daemon, version {}", env!("CARGO_PKG_VERSION"));
     info!("RAW_MOUNT_PATH: {:?}", raw_path);
     info!("TARGET_MOUNT_PATH: {:?}", mount_path);
     info!("IPC Socket: {:?}", socket_path);
@@ -809,7 +820,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     supervisor.stop(requested_at, std::future::pending()).await;
 
-    info!("MyCloud Daemon shutdown complete");
+    info!(target: "aksync", "The daemon has stopped");
     match ipc_failure {
         Some(reason) => Err(reason.into()),
         None => Ok(()),

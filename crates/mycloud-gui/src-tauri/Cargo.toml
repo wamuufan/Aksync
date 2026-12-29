@@ -17,6 +17,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", default-features = false , features = [] }
 
 [dependencies]
+mycloud-theme = { path = "../../mycloud-theme", features = ["detect"] }
 tauri = { version = "2", default-features = false, features = ["tray-icon", "compression", "dynamic-acl", "wry", "image-png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

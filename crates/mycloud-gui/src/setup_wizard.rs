@@ -1,5 +1,7 @@
-use crate::i18n::Language;
+use crate::i18n::{tr, Language};
+use crate::icons::Icon;
 use crate::tauri_bridge::{self, CloudProviderConfigRequest, CloudProviderStatusPayload};
+use crate::widgets::{ButtonLabel, Disclosure, Field, Notice, NoticeKind, OutcomeNotice, Spinner};
 use leptos::*;
 use std::collections::BTreeMap;
 
@@ -10,6 +12,11 @@ pub fn non_empty_opt(s: &str) -> Option<String> {
     } else {
         Some(t.to_string())
     }
+}
+
+/// The place in the cloud as rclone writes it
+pub fn remote_address(remote: &str, root_prefix: Option<&str>) -> String {
+    format!("{remote}:{}", root_prefix.unwrap_or_default())
 }
 
 pub fn is_known_managed_provider(p: &str) -> bool {
@@ -207,27 +214,7 @@ pub fn ProviderConfigFields(
     is_settings: bool,
 ) -> impl IntoView {
     let show_oauth_advanced = create_rw_signal(false);
-    let input_cls = if is_settings {
-        "pref-input"
-    } else {
-        "wizard-input"
-    };
-    let label_cls = if is_settings { "pref-input-label" } else { "" };
-    let label_style = if is_settings {
-        ""
-    } else {
-        "font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);"
-    };
-    let row_cls = if is_settings {
-        "pref-input-row"
-    } else {
-        "wizard-input-group"
-    };
-    let row_style = if is_settings {
-        ""
-    } else {
-        "margin-bottom: 0; gap: 0.3rem;"
-    };
+    let t = move |text: fn(&Language) -> &'static str| tr(lang, text);
 
     let on_refresh_remotes = move |_| {
         form.refreshing_remotes.set(true);
@@ -245,389 +232,239 @@ pub fn ProviderConfigFields(
         });
     };
 
-    view! {
-        <div style="display: flex; flex-direction: column; gap: 0.65rem;">
-            <div class=row_cls style=row_style>
-                <label class=label_cls style=label_style>
-                    {move || lang.get().wizard_provider_label()}
-                </label>
+    let text_field = move |label: fn(&Language) -> &'static str,
+                           placeholder: TextProp,
+                           value: RwSignal<String>| {
+        view! {
+            <Field label=t(label)>
+                <input
+                    type="text"
+                    placeholder=move || placeholder.get()
+                    prop:value=value
+                    on:input=move |ev| value.set(event_target_value(&ev))
+                    disabled=is_busy
+                />
+            </Field>
+        }
+    };
+    let secret_field = move |label: fn(&Language) -> &'static str,
+                             placeholder: TextProp,
+                             value: RwSignal<String>| {
+        view! {
+            <Field label=t(label)>
+                <input
+                    type="password"
+                    placeholder=move || placeholder.get()
+                    prop:value=value
+                    on:input=move |ev| value.set(event_target_value(&ev))
+                    disabled=is_busy
+                />
+            </Field>
+        }
+    };
+    // `options`: the value for the daemon and the visible name
+    let choice_field = move |label: fn(&Language) -> &'static str,
+                             options: Vec<(&'static str, TextProp)>,
+                             value: Signal<String>,
+                             on_change: Callback<String>| {
+        view! {
+            <Field label=t(label)>
                 <select
-                    class=input_cls
-                    prop:value=move || form.selected_provider.get()
-                    disabled=move || is_busy.get()
-                    on:change=move |ev| {
-                        form.select_provider(event_target_value(&ev));
-                    }
+                    disabled=is_busy
+                    on:change=move |ev| on_change.call(event_target_value(&ev))
                 >
-                    <option value="drive" selected=move || form.selected_provider.get() == "drive">"Google Drive"</option>
-                    <option value="onedrive" selected=move || form.selected_provider.get() == "onedrive">"Microsoft OneDrive"</option>
-                    <option value="dropbox" selected=move || form.selected_provider.get() == "dropbox">"Dropbox"</option>
-                    <option value="s3" selected=move || form.selected_provider.get() == "s3">{move || lang.get().wizard_provider_s3()}</option>
-                    <option value="webdav" selected=move || form.selected_provider.get() == "webdav">{move || lang.get().wizard_provider_webdav()}</option>
-                    <option value="pcloud" selected=move || form.selected_provider.get() == "pcloud">"pCloud"</option>
-                    <option value="box" selected=move || form.selected_provider.get() == "box">"Box"</option>
-                    <option value="existing" selected=move || form.selected_provider.get() == "existing">{move || lang.get().wizard_provider_existing()}</option>
+                    {options
+                        .into_iter()
+                        .map(|(code, name)| view! {
+                            <option value=code prop:selected=move || value.with(|value| value == code)>
+                                {move || name.get()}
+                            </option>
+                        })
+                        .collect_view()}
                 </select>
-            </div>
+            </Field>
+        }
+    };
+    let root_prefix_field = move || {
+        text_field(
+            Language::wizard_root_prefix_label,
+            t(Language::wizard_root_prefix_placeholder).into(),
+            form.root_prefix,
+        )
+    };
+    const HIDDEN_SECRET: &str = "••••••••••••••••";
 
-            {move || {
-                let prov = form.selected_provider.get();
-                match prov.as_str() {
-                    "s3" => view! {
-                        <>
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_s3_provider_label()}
-                                </label>
-                                <select
-                                    class=input_cls
-                                    prop:value=move || form.s3_provider.get()
-                                    disabled=move || is_busy.get()
-                                    on:change=move |ev| form.s3_provider.set(event_target_value(&ev))
-                                >
-                                    <option value="AWS" selected=move || form.s3_provider.get() == "AWS">"Amazon Web Services (AWS S3)"</option>
-                                    <option value="Cloudflare" selected=move || form.s3_provider.get() == "Cloudflare">"Cloudflare R2"</option>
-                                    <option value="Backblaze" selected=move || form.s3_provider.get() == "Backblaze">"Backblaze B2 (S3)"</option>
-                                    <option value="Wasabi" selected=move || form.s3_provider.get() == "Wasabi">"Wasabi"</option>
-                                    <option value="Minio" selected=move || form.s3_provider.get() == "Minio">"MinIO / Self-Hosted"</option>
-                                    <option value="Other" selected=move || form.s3_provider.get() == "Other">"Other S3 Compatible"</option>
-                                </select>
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_s3_bucket_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder=move || lang.get().wizard_s3_bucket_placeholder()
-                                    prop:value=form.root_prefix
-                                    on:input=move |ev| form.root_prefix.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_s3_endpoint_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder=move || lang.get().wizard_s3_endpoint_placeholder()
-                                    prop:value=form.s3_endpoint
-                                    on:input=move |ev| form.s3_endpoint.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_s3_region_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder=move || lang.get().wizard_s3_region_placeholder()
-                                    prop:value=form.s3_region
-                                    on:input=move |ev| form.s3_region.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_s3_access_key_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder="AKIA..."
-                                    prop:value=form.s3_access_key_id
-                                    on:input=move |ev| form.s3_access_key_id.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_s3_secret_key_label()}
-                                </label>
-                                <input
-                                    type="password"
-                                    class=input_cls
-                                    placeholder="••••••••••••••••"
-                                    prop:value=form.s3_secret_access_key
-                                    on:input=move |ev| form.s3_secret_access_key.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-                        </>
-                    }.into_view(),
-                    "webdav" => view! {
-                        <>
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_webdav_url_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder=move || lang.get().wizard_webdav_url_placeholder()
-                                    prop:value=form.webdav_url
-                                    on:input=move |ev| form.webdav_url.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_webdav_vendor_label()}
-                                </label>
-                                <select
-                                    class=input_cls
-                                    prop:value=move || form.webdav_vendor.get()
-                                    disabled=move || is_busy.get()
-                                    on:change=move |ev| form.webdav_vendor.set(event_target_value(&ev))
-                                >
-                                    <option value="nextcloud" selected=move || form.webdav_vendor.get() == "nextcloud">"Nextcloud"</option>
-                                    <option value="owncloud" selected=move || form.webdav_vendor.get() == "owncloud">"ownCloud"</option>
-                                    <option value="other" selected=move || form.webdav_vendor.get() == "other">"Standard WebDAV (Other)"</option>
-                                </select>
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_webdav_user_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder=move || lang.get().wizard_webdav_user_label()
-                                    prop:value=form.webdav_user
-                                    on:input=move |ev| form.webdav_user.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_webdav_password_label()}
-                                </label>
-                                <input
-                                    type="password"
-                                    class=input_cls
-                                    placeholder="••••••••••••••••"
-                                    prop:value=form.webdav_password
-                                    on:input=move |ev| form.webdav_password.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_root_prefix_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder=move || lang.get().wizard_root_prefix_placeholder()
-                                    prop:value=form.root_prefix
-                                    on:input=move |ev| form.root_prefix.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-                        </>
-                    }.into_view(),
-                    "existing" => view! {
-                        <>
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_existing_remote_label()}
-                                </label>
-                                <div style="display: flex; gap: 0.5rem; align-items: center;">
-                                    <select
-                                        class=input_cls
-                                        style="flex: 1;"
-                                        prop:value=move || form.existing_remote.get()
-                                        disabled=move || is_busy.get() || form.available_remotes.get().is_empty()
-                                        on:change=move |ev| form.existing_remote.set(event_target_value(&ev))
-                                    >
-                                        {move || {
-                                            let remotes = form.available_remotes.get();
-                                            if remotes.is_empty() {
-                                                view! { <option value="">{lang.get().wizard_existing_empty()}</option> }.into_view()
-                                            } else {
-                                                remotes.into_iter().map(|r| {
-                                                    let r_val = r.clone();
-                                                    let r_check = r.clone();
-                                                    view! {
-                                                        <option value=r_val selected=move || form.existing_remote.get() == r_check>{r}</option>
-                                                    }
-                                                }).collect_view()
-                                            }
-                                        }}
-                                    </select>
-                                    <button
-                                        type="button"
-                                        class="btn"
-                                        disabled=move || is_busy.get() || form.refreshing_remotes.get()
-                                        on:click=on_refresh_remotes
-                                    >
-                                        <svg class=move || if form.refreshing_remotes.get() { "spin-anim" } else { "" } width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/>
-                                        </svg>
-                                        <span>{move || lang.get().wizard_existing_refresh_btn()}</span>
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div class=row_cls style=row_style>
-                                <label class=label_cls style=label_style>
-                                    {move || lang.get().wizard_root_prefix_label()}
-                                </label>
-                                <input
-                                    type="text"
-                                    class=format!("{input_cls} selectable-text")
-                                    placeholder=move || lang.get().wizard_root_prefix_placeholder()
-                                    prop:value=form.root_prefix
-                                    on:input=move |ev| form.root_prefix.set(event_target_value(&ev))
-                                    disabled=move || is_busy.get()
-                                />
-                            </div>
-                        </>
-                    }.into_view(),
-                    _ => {
-                        let supports_custom_oauth =
-                            matches!(prov.as_str(), "drive" | "onedrive" | "dropbox");
-                        let is_drive = prov == "drive";
-                        view! {
-                            <>
-                                <div class=row_cls style=row_style>
-                                    <label class=label_cls style=label_style>
-                                        {move || lang.get().wizard_root_prefix_label()}
-                                    </label>
-                                    <input
-                                        type="text"
-                                        class=format!("{input_cls} selectable-text")
-                                        placeholder=move || lang.get().wizard_root_prefix_placeholder()
-                                        prop:value=form.root_prefix
-                                        on:input=move |ev| form.root_prefix.set(event_target_value(&ev))
-                                        disabled=move || is_busy.get()
-                                    />
-                                </div>
-
-                                {if supports_custom_oauth {
-                                    if is_settings {
-                                        view! {
-                                            <>
-                                                <div class=row_cls style=row_style>
-                                                    <label class=label_cls style=label_style>
-                                                        {move || lang.get().settings_client_id_label()}
-                                                    </label>
-                                                    <input
-                                                        type="text"
-                                                        class=format!("{input_cls} selectable-text")
-                                                        placeholder="xxxx.apps.googleusercontent.com"
-                                                        prop:value=form.client_id
-                                                        on:input=move |ev| form.client_id.set(event_target_value(&ev))
-                                                        disabled=move || is_busy.get()
-                                                    />
-                                                </div>
-                                                <div class=row_cls style=row_style>
-                                                    <label class=label_cls style=label_style>
-                                                        {move || lang.get().settings_client_secret_label()}
-                                                    </label>
-                                                    <input
-                                                        type="password"
-                                                        class=input_cls
-                                                        placeholder="GOCSPX-xxxxxxxxxxxxxxxx"
-                                                        prop:value=form.client_secret
-                                                        on:input=move |ev| form.client_secret.set(event_target_value(&ev))
-                                                        disabled=move || is_busy.get()
-                                                    />
-                                                </div>
-                                                {if is_drive {
-                                                    view! {
-                                                        <p style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.4; margin: 0;">
-                                                            {move || lang.get().settings_api_reauth_hint()}
-                                                        </p>
-                                                    }.into_view()
-                                                } else {
-                                                    ().into_view()
-                                                }}
-                                            </>
-                                        }.into_view()
-                                    } else {
-                                        view! {
-                                            <div style="margin-top: 0.2rem;">
-                                                <button
-                                                    type="button"
-                                                    class="accordion-header-btn"
-                                                    on:click=move |_| show_oauth_advanced.update(|v| *v = !*v)
-                                                >
-                                                    <span style="font-weight: 600; font-size: 0.85rem; display: flex; align-items: center;">
-                                                        <span class=move || if show_oauth_advanced.get() { "accordion-chevron open" } else { "accordion-chevron" } style="display: inline-flex; align-items: center;">
-                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                                                <polyline points="9 18 15 12 9 6"/>
-                                                            </svg>
-                                                        </span>
-                                                        {move || lang.get().wizard_advanced_api_expander()}
-                                                    </span>
-                                                </button>
-
-                                                <div class=move || if show_oauth_advanced.get() { "soft-collapse-wrapper expanded" } else { "soft-collapse-wrapper" }>
-                                                    <div class="soft-collapse-inner">
-                                                        <div style="padding: 0.85rem; background: rgba(0, 0, 0, 0.15); border: 1px solid var(--card-border); border-radius: var(--radius-box, 6px); display: flex; flex-direction: column; gap: 0.65rem;">
-                                                            {if is_drive {
-                                                                view! {
-                                                                    <p style="font-size: 0.8rem; color: var(--text-secondary); line-height: 1.4; margin: 0;">
-                                                                        {move || lang.get().settings_custom_api_desc()}
-                                                                    </p>
-                                                                }.into_view()
-                                                            } else {
-                                                                ().into_view()
-                                                            }}
-                                                            <div class="wizard-input-group" style="margin-bottom: 0; gap: 0.3rem;">
-                                                                <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);">
-                                                                    {move || lang.get().settings_client_id_label()}
-                                                                </label>
-                                                                <input
-                                                                    type="text"
-                                                                    class="wizard-input selectable-text"
-                                                                    placeholder=move || lang.get().optional_placeholder()
-                                                                    prop:value=form.client_id
-                                                                    on:input=move |ev| form.client_id.set(event_target_value(&ev))
-                                                                    disabled=move || is_busy.get()
-                                                                />
-                                                            </div>
-                                                            <div class="wizard-input-group" style="margin-bottom: 0; gap: 0.3rem;">
-                                                                <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-secondary);">
-                                                                    {move || lang.get().settings_client_secret_label()}
-                                                                </label>
-                                                                <input
-                                                                    type="password"
-                                                                    class="wizard-input"
-                                                                    placeholder=move || lang.get().optional_placeholder()
-                                                                    prop:value=form.client_secret
-                                                                    on:input=move |ev| form.client_secret.set(event_target_value(&ev))
-                                                                    disabled=move || is_busy.get()
-                                                                />
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        }.into_view()
+    let s3_fields = move || {
+        view! {
+            {choice_field(
+                Language::wizard_s3_provider_label,
+                vec![
+                    ("AWS", "Amazon Web Services (AWS S3)".into()),
+                    ("Cloudflare", "Cloudflare R2".into()),
+                    ("Backblaze", "Backblaze B2 (S3)".into()),
+                    ("Wasabi", "Wasabi".into()),
+                    ("Minio", "MinIO / Self-Hosted".into()),
+                    ("Other", "Other S3 Compatible".into()),
+                ],
+                form.s3_provider.into(),
+                Callback::new(move |provider| form.s3_provider.set(provider)),
+            )}
+            {text_field(
+                Language::wizard_s3_bucket_label,
+                t(Language::wizard_s3_bucket_placeholder).into(),
+                form.root_prefix,
+            )}
+            {text_field(
+                Language::wizard_s3_endpoint_label,
+                t(Language::wizard_s3_endpoint_placeholder).into(),
+                form.s3_endpoint,
+            )}
+            {text_field(
+                Language::wizard_s3_region_label,
+                t(Language::wizard_s3_region_placeholder).into(),
+                form.s3_region,
+            )}
+            {text_field(Language::wizard_s3_access_key_label, "AKIA...".into(), form.s3_access_key_id)}
+            {secret_field(
+                Language::wizard_s3_secret_key_label,
+                HIDDEN_SECRET.into(),
+                form.s3_secret_access_key,
+            )}
+        }
+    };
+    let webdav_fields = move || {
+        view! {
+            {text_field(
+                Language::wizard_webdav_url_label,
+                t(Language::wizard_webdav_url_placeholder).into(),
+                form.webdav_url,
+            )}
+            {choice_field(
+                Language::wizard_webdav_vendor_label,
+                vec![
+                    ("nextcloud", "Nextcloud".into()),
+                    ("owncloud", "ownCloud".into()),
+                    ("other", "Standard WebDAV (Other)".into()),
+                ],
+                form.webdav_vendor.into(),
+                Callback::new(move |vendor| form.webdav_vendor.set(vendor)),
+            )}
+            {text_field(
+                Language::wizard_webdav_user_label,
+                t(Language::wizard_webdav_user_label).into(),
+                form.webdav_user,
+            )}
+            {secret_field(
+                Language::wizard_webdav_password_label,
+                HIDDEN_SECRET.into(),
+                form.webdav_password,
+            )}
+            {root_prefix_field()}
+        }
+    };
+    let existing_fields = move || {
+        view! {
+            <Field label=t(Language::wizard_existing_remote_label)>
+                <div class="with-button">
+                    <select
+                        aria-label=t(Language::wizard_existing_remote_label)
+                        disabled=move || is_busy.get() || form.available_remotes.with(Vec::is_empty)
+                        on:change=move |ev| form.existing_remote.set(event_target_value(&ev))
+                    >
+                        {move || {
+                            let remotes = form.available_remotes.get();
+                            if remotes.is_empty() {
+                                return view! { <option value="">{lang.get().wizard_existing_empty()}</option> }
+                                    .into_view();
+                            }
+                            remotes
+                                .into_iter()
+                                .map(|remote| {
+                                    let name = remote.clone();
+                                    let is_selected =
+                                        move || form.existing_remote.with(|selected| *selected == name);
+                                    view! {
+                                        <option value=remote.clone() prop:selected=is_selected>{remote}</option>
                                     }
-                                } else {
-                                    ().into_view()
-                                }}
-                            </>
-                        }.into_view()
-                    }
+                                })
+                                .collect_view()
+                        }}
+                    </select>
+                    <button
+                        type="button"
+                        disabled=move || is_busy.get() || form.refreshing_remotes.get()
+                        on:click=on_refresh_remotes
+                    >
+                        <ButtonLabel
+                            icon=Icon::Sync
+                            text=t(Language::wizard_existing_refresh_btn)
+                            busy=form.refreshing_remotes
+                        />
+                    </button>
+                </div>
+            </Field>
+            {root_prefix_field()}
+        }
+    };
+    let oauth_keys = move |id_placeholder: TextProp, secret_placeholder: TextProp| {
+        view! {
+            {text_field(Language::settings_client_id_label, id_placeholder, form.client_id)}
+            {secret_field(Language::settings_client_secret_label, secret_placeholder, form.client_secret)}
+        }
+    };
+    let oauth_fields = move |provider: &str| {
+        let has_own_keys = matches!(provider, "drive" | "onedrive" | "dropbox");
+        let is_drive = provider == "drive";
+        let keys = has_own_keys.then(|| {
+            if is_settings {
+                view! {
+                    {oauth_keys("xxxx.apps.googleusercontent.com".into(), "GOCSPX-xxxxxxxxxxxxxxxx".into())}
+                    {is_drive.then(|| view! { <p class="muted">{t(Language::settings_api_reauth_hint)}</p> })}
                 }
+                .into_view()
+            } else {
+                let optional = move || t(Language::optional_placeholder).into();
+                view! {
+                    <Disclosure
+                        title=t(Language::wizard_advanced_api_expander)
+                        open=show_oauth_advanced
+                        on_toggle=move |()| show_oauth_advanced.update(|open| *open = !*open)
+                    >
+                        {is_drive.then(|| view! { <p class="muted">{t(Language::settings_custom_api_desc)}</p> })}
+                        {oauth_keys(optional(), optional())}
+                    </Disclosure>
+                }
+                .into_view()
+            }
+        });
+        view! {
+            {root_prefix_field()}
+            {keys}
+        }
+    };
+
+    view! {
+        <div class="form">
+            {choice_field(
+                Language::wizard_provider_label,
+                vec![
+                    ("drive", "Google Drive".into()),
+                    ("onedrive", "Microsoft OneDrive".into()),
+                    ("dropbox", "Dropbox".into()),
+                    ("s3", t(Language::wizard_provider_s3).into()),
+                    ("webdav", t(Language::wizard_provider_webdav).into()),
+                    ("pcloud", "pCloud".into()),
+                    ("box", "Box".into()),
+                    ("existing", t(Language::wizard_provider_existing).into()),
+                ],
+                form.selected_provider.into(),
+                Callback::new(move |provider| form.select_provider(provider)),
+            )}
+            {move || match form.selected_provider.get().as_str() {
+                "s3" => s3_fields().into_view(),
+                "webdav" => webdav_fields().into_view(),
+                "existing" => existing_fields().into_view(),
+                provider => oauth_fields(provider).into_view(),
             }}
         </div>
     }
@@ -835,7 +672,7 @@ where
     };
 
     // Step 2 (Existing Vault): Verify 52-char recovery key
-    let on_verify_recovery_key = move |_| {
+    let on_verify_recovery_key = move |_: ev::MouseEvent| {
         let v_name = selected_vault.get_untracked();
         let key = recovery_key_input.get_untracked().trim().to_string();
         if key.is_empty() {
@@ -861,7 +698,7 @@ where
     };
 
     // Step 2 (Existing Vault): Link and unlock vault with new local password
-    let on_link_and_unlock_vault = move |_| {
+    let on_link_and_unlock_vault = move |_: ev::MouseEvent| {
         let v_name = selected_vault.get_untracked();
         let key = recovery_key_input.get_untracked().trim().to_string();
         let pw = existing_new_pw.get_untracked();
@@ -897,7 +734,7 @@ where
     };
 
     // Step 2 (New Vault): Initialize new vault with custom name & password
-    let on_create_new_vault = move |_| {
+    let on_create_new_vault = move |_: ev::MouseEvent| {
         let v_name = new_vault_name.get_untracked().trim().to_string();
         let pw = password.get_untracked();
         let confirm = confirm_password.get_untracked();
@@ -962,7 +799,7 @@ where
     };
 
     // Step 3: Finish backup and unlock vault
-    let on_finish_step3 = move |_| {
+    let on_finish_step3 = move |_: ev::MouseEvent| {
         if recovery_countdown.get_untracked() == 0 && !step3_unlocking.get_untracked() {
             set_step3_unlocking.set(true);
             set_step3_error.set(None);
@@ -987,574 +824,255 @@ where
         }
     };
 
-    view! {
-        <div class="wizard-container">
-            <div class="wizard-header">
-                <h2 class="wizard-title">
-                    {move || lang.get().wizard_title()}
-                </h2>
-                <p class="wizard-subtitle">
-                    {move || lang.get().wizard_subtitle()}
-                </p>
-            </div>
-
-            // ==================== STEP 1: Cloud Storage ====================
-            <div
-                class=move || {
-                    if current_step.get() == 1 {
-                        "wizard-card wizard-card-active"
-                    } else if current_step.get() > 1 {
-                        "wizard-card wizard-card-done"
+    let t = move |text: fn(&Language) -> &'static str| tr(lang, text);
+    let translated = move |error: ReadSignal<Option<String>>| {
+        Signal::derive(move || {
+            let lang = lang.get();
+            error.get().map(|e| (true, lang.translate_error(&e)))
+        })
+    };
+    let new_vault_form = move || {
+        view! {
+            <Field label=t(Language::wizard_vault_name_placeholder)>
+                <input
+                    type="text"
+                    prop:value=new_vault_name
+                    on:input=move |ev| set_new_vault_name.set(event_target_value(&ev))
+                    disabled=step2_create_loading
+                />
+            </Field>
+            <Field label=t(Language::wizard_password_placeholder)>
+                <input
+                    type="password"
+                    prop:value=password
+                    on:input=move |ev| set_password.set(event_target_value(&ev))
+                    disabled=step2_create_loading
+                />
+            </Field>
+            <Field label=t(Language::wizard_confirm_placeholder)>
+                <input
+                    type="password"
+                    prop:value=confirm_password
+                    on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
+                    disabled=step2_create_loading
+                />
+            </Field>
+            <button class="primary" on:click=on_create_new_vault disabled=step2_create_loading>
+                <ButtonLabel
+                    icon=Icon::Lock
+                    text=move || if step2_create_loading.get() {
+                        lang.get().wizard_initializing()
                     } else {
-                        "wizard-card"
+                        lang.get().wizard_init_vault()
                     }
-                }
-                style=move || if current_step.get() == 1 { "display: block;" } else { "display: none;" }
+                    busy=step2_create_loading
+                />
+            </button>
+            <OutcomeNotice outcome=translated(step2_create_error)/>
+        }
+    };
+    let vault_choice = move || {
+        let vaults = remote_vaults.get();
+        if vaults.len() < 2 {
+            return view! {
+                <div class="list">
+                    <div class="list-row">{Icon::Folder}<strong>{selected_vault}</strong></div>
+                </div>
+            }
+            .into_view();
+        }
+        view! {
+            <select on:change=move |ev| {
+                set_selected_vault.set(event_target_value(&ev));
+                set_recovery_verified.set(false);
+                set_existing_vault_error.set(None);
+            }>
+                {vaults
+                    .into_iter()
+                    .map(|vault| {
+                        let name = vault.clone();
+                        let is_selected = move || selected_vault.with(|selected| *selected == name);
+                        view! { <option value=vault.clone() prop:selected=is_selected>{vault}</option> }
+                    })
+                    .collect_view()}
+            </select>
+        }
+        .into_view()
+    };
+    let recovery_form = move || {
+        if recovery_verified.get() {
+            return view! {
+                <Notice kind=NoticeKind::Positive text=t(Language::wizard_key_verified_msg)/>
+                <Field label=t(Language::new_password_placeholder)>
+                    <input
+                        type="password"
+                        prop:value=existing_new_pw
+                        on:input=move |ev| set_existing_new_pw.set(event_target_value(&ev))
+                        disabled=linking_loading
+                    />
+                </Field>
+                <Field label=t(Language::wizard_confirm_placeholder)>
+                    <input
+                        type="password"
+                        prop:value=existing_confirm_pw
+                        on:input=move |ev| set_existing_confirm_pw.set(event_target_value(&ev))
+                        disabled=linking_loading
+                    />
+                </Field>
+                <button class="primary" on:click=on_link_and_unlock_vault disabled=linking_loading>
+                    <ButtonLabel icon=Icon::Unlock text=t(Language::wizard_link_vault_btn) busy=linking_loading/>
+                </button>
+            };
+        }
+        view! {
+            <input
+                type="text"
+                placeholder=t(Language::recovery_key_placeholder)
+                prop:value=recovery_key_input
+                on:input=move |ev| set_recovery_key_input.set(event_target_value(&ev))
+                disabled=recovery_verifying
+            />
+            <button class="primary" on:click=on_verify_recovery_key disabled=recovery_verifying>
+                <ButtonLabel icon=Icon::Key text=t(Language::wizard_verify_key_btn) busy=recovery_verifying/>
+            </button>
+        }
+    };
+    let vault_step = move || {
+        if scanning_vaults.get() {
+            return view! {
+                <div class="busy"><Spinner/><span>{t(Language::wizard_scanning_vaults)}</span></div>
+            }
+            .into_view();
+        }
+        if remote_vaults.with(Vec::is_empty) {
+            return new_vault_form().into_view();
+        }
+        // One of the two is always open
+        view! {
+            <Disclosure
+                title=t(Language::wizard_existing_vault_title)
+                open=Signal::derive(move || !show_create_new.get())
+                on_toggle=move |()| set_show_create_new.set(false)
             >
-                <div class="wizard-step-header">
-                    <span class="wizard-step-title">
-                        {move || lang.get().wizard_step1_badge()}
-                    </span>
+                <p class="muted">{t(Language::wizard_existing_vault_desc)}</p>
+                <div>
+                    <span class="badge positive">{t(Language::wizard_badge_found_in_cloud)}</span>
+                </div>
+                {vault_choice}
+                {recovery_form}
+                <OutcomeNotice outcome=translated(existing_vault_error)/>
+            </Disclosure>
+            <Disclosure
+                title=t(Language::wizard_create_new_expander)
+                open=show_create_new
+                on_toggle=move |()| set_show_create_new.set(true)
+            >
+                {new_vault_form()}
+            </Disclosure>
+        }
+        .into_view()
+    };
+    let provider_step = move || {
+        if !provider_connected.get() {
+            return view! {
+                <ProviderConfigFields lang=lang form=provider_form is_busy=step1_loading is_settings=false/>
+                <button class="primary" on:click=on_connect_provider disabled=step1_loading>
+                    <ButtonLabel
+                        icon=Icon::Cloud
+                        text=move || {
+                            let provider = provider_form.selected_provider.get();
+                            if step1_loading.get() {
+                                provider_loading_label(lang.get(), &provider)
+                            } else {
+                                provider_button_label(lang.get(), &provider)
+                            }
+                        }
+                        busy=step1_loading
+                    />
+                </button>
+            };
+        }
+        view! {
+            <Notice
+                kind=NoticeKind::Positive
+                text=move || connected_provider_label.with(|name| lang.get().wizard_provider_connected_msg(name))
+            >
+                <code>{move || remote_address(&connected_remote_name.get(), connected_root_prefix.get().as_deref())}</code>
+            </Notice>
+            <button class="primary" on:click=on_go_to_step2>
+                <ButtonLabel icon=Icon::ArrowRight text=t(Language::wizard_next_step_btn)/>
+            </button>
+            <button on:click=move |_| {
+                set_provider_connected.set(false);
+                set_step1_error.set(None);
+            }>
+                {t(Language::wizard_change_provider_btn)}
+            </button>
+        }
+    };
+    let copy_key = move |_| {
+        copy_text_to_clipboard(&generated_recovery_key.get_untracked());
+        set_key_copied.set(true);
+        leptos::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(2000).await;
+            set_key_copied.set(false);
+        });
+    };
+
+    view! {
+        <div>
+            <header>
+                {Icon::Cloud}
+                <h1>{t(Language::wizard_title)}</h1>
+                <p class="muted">{t(Language::wizard_subtitle)}</p>
+            </header>
+
+            <section class="step" hidden=move || current_step.get() != 1>
+                <div class="step-title">
+                    <h2>{t(Language::wizard_step1_badge)}</h2>
                     {move || if provider_connected.get() {
-                        view! { <span class="system-badge" style="color: var(--color-success);">{lang.get().wizard_badge_connected()}</span> }
+                        view! { <span class="badge positive">{lang.get().wizard_badge_connected()}</span> }
                     } else {
-                        view! { <span class="system-badge" style="color: var(--accent-color);">{lang.get().state_setup_required()}</span> }
+                        view! { <span class="badge accent">{lang.get().state_setup_required()}</span> }
                     }}
                 </div>
-                <div class="wizard-step-desc">
-                    {move || lang.get().wizard_step1_desc()}
-                </div>
+                <p class="muted">{t(Language::wizard_step1_desc)}</p>
+                {provider_step}
+                <OutcomeNotice outcome=translated(step1_error)/>
+            </section>
 
-                // If not yet connected
-                {move || if !provider_connected.get() {
-                    view! {
-                        <div style="margin-top: 0.75rem; display: flex; flex-direction: column; gap: 0.85rem;">
-                            <ProviderConfigFields
-                                lang=lang
-                                form=provider_form
-                                is_busy=step1_loading
-                                is_settings=false
-                            />
+            <section class="step" hidden=move || current_step.get() != 2>
+                <h2>{t(Language::wizard_step2_badge)}</h2>
+                <p class="muted">{t(Language::wizard_step2_desc)}</p>
+                {vault_step}
+            </section>
 
-                            <button
-                                class="btn btn-primary"
-                                style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 0.5rem;"
-                                on:click=on_connect_provider
-                                disabled=move || step1_loading.get()
-                            >
-                                {move || {
-                                    let prov = provider_form.selected_provider.get();
-                                    if step1_loading.get() {
-                                        view! {
-                                            <>
-                                                <span class="spinner"></span>
-                                                <span>{provider_loading_label(lang.get(), &prov)}</span>
-                                            </>
-                                        }
-                                    } else {
-                                        view! {
-                                            <>
-                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                                    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
-                                                </svg>
-                                                <span>{provider_button_label(lang.get(), &prov)}</span>
-                                            </>
-                                        }
-                                    }
-                                }}
-                            </button>
-
-                            {move || step1_error.get().map(|err| {
-                                view! {
-                                    <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0.25rem;">
-                                        {lang.get().translate_error(&err)}
-                                    </div>
-                                }
-                            })}
-                        </div>
-                    }.into_view()
-                } else {
-                    view! {
-                        <div style="margin-top: 1rem; display: flex; flex-direction: column; gap: 0.75rem;">
-                            <div class="wizard-status-msg wizard-msg-success" style="margin: 0; display: flex; flex-direction: column; gap: 0.35rem;">
-                                <span>{move || lang.get().wizard_provider_connected_msg(&connected_provider_label.get())}</span>
-                                <span style="font-family: ui-monospace, monospace; font-size: 0.78rem; opacity: 0.9;">
-                                    {move || {
-                                        let r = connected_remote_name.get();
-                                        match connected_root_prefix.get() {
-                                            Some(p) if !p.is_empty() => format!("{r}:{p}"),
-                                            _ => format!("{r}:"),
-                                        }
-                                    }}
-                                </span>
-                            </div>
-                            <button
-                                class="btn btn-primary"
-                                style="width: 100%;"
-                                on:click=on_go_to_step2
-                            >
-                                <span>{move || lang.get().wizard_next_step_btn()}</span>
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
-                                </svg>
-                            </button>
-                            {move || step1_error.get().map(|err| view! {
-                                <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0;">
-                                    {lang.get().translate_error(&err)}
-                                </div>
-                            })}
-                            <button
-                                type="button"
-                                class="btn"
-                                style="width: 100%;"
-                                on:click=move |_| {
-                                    set_provider_connected.set(false);
-                                    set_step1_error.set(None);
-                                }
-                            >
-                                <span>{move || lang.get().wizard_change_provider_btn()}</span>
-                            </button>
-                        </div>
-                    }.into_view()
-                }}
-            </div>
-
-            // ==================== STEP 2: Cryptographic Vault Configuration ====================
-            <div
-                class=move || {
-                    if current_step.get() == 2 {
-                        "wizard-card wizard-card-active"
-                    } else if current_step.get() > 2 {
-                        "wizard-card wizard-card-done"
+            <section class="step" hidden=move || current_step.get() != 3>
+                <h2>{t(Language::wizard_step3_badge)}</h2>
+                <Notice kind=NoticeKind::Warning text=t(Language::wizard_recovery_title)/>
+                <p class="muted">{t(Language::wizard_recovery_desc)}</p>
+                <code class="recovery-key">{generated_recovery_key}</code>
+                <button on:click=copy_key>
+                    {move || if key_copied.get() {
+                        view! { <ButtonLabel icon=Icon::Check text=t(Language::wizard_key_copied_btn)/> }
                     } else {
-                        "wizard-card"
-                    }
-                }
-                style=move || if current_step.get() == 2 { "display: block;" } else { "display: none;" }
-            >
-                <div class="wizard-step-header">
-                    <span class="wizard-step-title">
-                        {move || lang.get().wizard_step2_badge()}
-                    </span>
-                </div>
-                <div class="wizard-step-desc">
-                    {move || lang.get().wizard_step2_desc()}
-                </div>
-
-                // Scanning spinner
-                {move || if scanning_vaults.get() {
-                    view! {
-                        <div style="display: flex; align-items: center; justify-content: center; gap: 0.75rem; padding: 2rem 0; color: var(--text-secondary);">
-                            <span class="spinner"></span>
-                            <span>{lang.get().wizard_scanning_vaults()}</span>
-                        </div>
-                    }.into_view()
-                } else if !remote_vaults.get().is_empty() {
-                    // CASE 1: At least one vault found in the cloud
-                    view! {
-                        <div style="margin-top: 1rem;">
-                            // Header: Existing Vault Detected
-                            <button
-                                type="button"
-                                class="accordion-header-btn"
-                                on:click=move |_| set_show_create_new.set(false)
-                            >
-                                <span style="font-weight: 600; font-size: 0.88rem; display: flex; align-items: center;">
-                                    <span class=move || if !show_create_new.get() { "accordion-chevron open" } else { "accordion-chevron" } style="display: inline-flex; align-items: center;">
-                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                            <polyline points="9 18 15 12 9 6"/>
-                                        </svg>
-                                    </span>
-                                    {lang.get().wizard_existing_vault_title()}
-                                </span>
-                                <span class="system-badge" style="color: var(--color-success);">{lang.get().wizard_badge_found_in_cloud()}</span>
-                            </button>
-
-                            // Body: Existing Vault (Mutually Exclusive Soft Accordion)
-                            <div class=move || if !show_create_new.get() { "soft-collapse-wrapper expanded" } else { "soft-collapse-wrapper" }>
-                                <div class="soft-collapse-inner">
-                                    <div style="padding: 1rem; background: rgba(0, 0, 0, 0.18); border: 1px solid var(--border-color); border-radius: var(--radius-box, 6px); display: flex; flex-direction: column; gap: 0.75rem;">
-                                        <p style="font-size: 0.8rem; color: var(--text-secondary); margin: 0; line-height: 1.4;">
-                                            {lang.get().wizard_existing_vault_desc()}
-                                        </p>
-
-                                        // Vault selector (badge if single, select if multiple)
-                                        {move || {
-                                            let vaults = remote_vaults.get();
-                                            if vaults.len() > 1 {
-                                                view! {
-                                                    <div>
-                                                        <select
-                                                            class="wizard-input"
-                                                            on:change=move |ev| {
-                                                                let val = event_target_value(&ev);
-                                                                set_selected_vault.set(val);
-                                                                set_recovery_verified.set(false);
-                                                                set_existing_vault_error.set(None);
-                                                            }
-                                                        >
-                                                            {vaults.into_iter().map(|v| {
-                                                                let v_clone = v.clone();
-                                                                let is_sel = {
-                                                                    let v_check = v_clone.clone();
-                                                                    move || selected_vault.get() == v_check
-                                                                };
-                                                                view! { <option value=v_clone selected=is_sel>{v}</option> }
-                                                            }).collect_view()}
-                                                        </select>
-                                                    </div>
-                                                }.into_view()
-                                            } else {
-                                                view! {
-                                                    <div style="padding: 0.5rem 0.75rem; background: rgba(255, 255, 255, 0.05); border-radius: 6px; font-weight: 600; font-size: 0.9rem; display: flex; align-items: center; gap: 0.5rem;">
-                                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                                            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
-                                                        </svg>
-                                                        <span>{move || selected_vault.get()}</span>
-                                                    </div>
-                                                }.into_view()
-                                            }
-                                        }}
-
-                                        // If the recovery key has not been verified yet
-                                        {move || if !recovery_verified.get() {
-                                            view! {
-                                                <div style="display: flex; flex-direction: column; gap: 0.5rem;">
-                                                    <input
-                                                        type="text"
-                                                        class="wizard-input selectable-text"
-                                                        placeholder=move || lang.get().recovery_key_placeholder()
-                                                        prop:value=recovery_key_input
-                                                        on:input=move |ev| set_recovery_key_input.set(event_target_value(&ev))
-                                                        disabled=move || recovery_verifying.get()
-                                                    />
-                                                    <button
-                                                        class="btn btn-primary"
-                                                        style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 0.5rem;"
-                                                        on:click=on_verify_recovery_key
-                                                        disabled=move || recovery_verifying.get()
-                                                    >
-                                                        {move || if recovery_verifying.get() {
-                                                            view! {
-                                                                <>
-                                                                    <span class="spinner"></span>
-                                                                    <span>"..."</span>
-                                                                </>
-                                                            }
-                                                        } else {
-                                                            view! {
-                                                                <>
-                                                                    <span>{lang.get().wizard_verify_key_btn()}</span>
-                                                                </>
-                                                            }
-                                                        }}
-                                                    </button>
-                                                </div>
-                                            }.into_view()
-                                        } else {
-                                            // Recovery key verified; show new password fields
-                                            view! {
-                                                <div style="display: flex; flex-direction: column; gap: 0.6rem;">
-                                                    <div class="wizard-status-msg wizard-msg-success" style="font-size: 0.8rem; margin: 0 0 0.4rem 0;">
-                                                        {lang.get().wizard_key_verified_msg()}
-                                                    </div>
-                                                    <input
-                                                        type="password"
-                                                        class="wizard-input"
-                                                        placeholder=move || lang.get().new_password_placeholder()
-                                                        prop:value=existing_new_pw
-                                                        on:input=move |ev| set_existing_new_pw.set(event_target_value(&ev))
-                                                        disabled=move || linking_loading.get()
-                                                    />
-                                                    <input
-                                                        type="password"
-                                                        class="wizard-input"
-                                                        placeholder=move || lang.get().wizard_confirm_placeholder()
-                                                        prop:value=existing_confirm_pw
-                                                        on:input=move |ev| set_existing_confirm_pw.set(event_target_value(&ev))
-                                                        disabled=move || linking_loading.get()
-                                                    />
-                                                    <button
-                                                        class="btn btn-primary"
-                                                        style="width: 100%; display: flex; align-items: center; justify-content: center; gap: 0.5rem;"
-                                                        on:click=on_link_and_unlock_vault
-                                                        disabled=move || linking_loading.get()
-                                                    >
-                                                        {move || if linking_loading.get() {
-                                                            view! {
-                                                                <>
-                                                                    <span class="spinner"></span>
-                                                                    <span>"..."</span>
-                                                                </>
-                                                            }
-                                                        } else {
-                                                            view! {
-                                                                <>
-                                                                    <span>{lang.get().wizard_link_vault_btn()}</span>
-                                                                </>
-                                                            }
-                                                        }}
-                                                    </button>
-                                                </div>
-                                            }.into_view()
-                                        }}
-
-                                        {move || existing_vault_error.get().map(|err| {
-                                            view! {
-                                                <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0.5rem;">
-                                                    {lang.get().translate_error(&err)}
-                                                </div>
-                                            }
-                                        })}
-                                    </div>
-                                </div>
-                            </div>
-
-                            // Bottom section: Expandable "Create New Vault" panel
-                            <div style="margin-top: 0.75rem;">
-                                <button
-                                    type="button"
-                                    class="accordion-header-btn"
-                                    on:click=move |_| set_show_create_new.set(true)
-                                >
-                                    <span style="font-weight: 600; font-size: 0.88rem; display: flex; align-items: center;">
-                                        <span class=move || if show_create_new.get() { "accordion-chevron open" } else { "accordion-chevron" } style="display: inline-flex; align-items: center;">
-                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                                <polyline points="9 18 15 12 9 6"/>
-                                            </svg>
-                                        </span>
-                                        {move || lang.get().wizard_create_new_expander()}
-                                    </span>
-                                </button>
-
-                                <div class=move || if show_create_new.get() { "soft-collapse-wrapper expanded" } else { "soft-collapse-wrapper" }>
-                                    <div class="soft-collapse-inner">
-                                        <div style="padding: 1rem; background: rgba(0, 0, 0, 0.18); border: 1px solid var(--border-color); border-radius: var(--radius-box, 6px);">
-                                            <div class="wizard-input-group">
-                                                <input
-                                                    type="text"
-                                                    class="wizard-input"
-                                                    placeholder=move || lang.get().wizard_vault_name_placeholder()
-                                                    prop:value=new_vault_name
-                                                    on:input=move |ev| set_new_vault_name.set(event_target_value(&ev))
-                                                    disabled=move || step2_create_loading.get()
-                                                />
-                                                <input
-                                                    type="password"
-                                                    class="wizard-input"
-                                                    placeholder=move || lang.get().wizard_password_placeholder()
-                                                    prop:value=password
-                                                    on:input=move |ev| set_password.set(event_target_value(&ev))
-                                                    disabled=move || step2_create_loading.get()
-                                                />
-                                                <input
-                                                    type="password"
-                                                    class="wizard-input"
-                                                    placeholder=move || lang.get().wizard_confirm_placeholder()
-                                                    prop:value=confirm_password
-                                                    on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
-                                                    disabled=move || step2_create_loading.get()
-                                                />
-                                            </div>
-
-                                            <button
-                                                class="btn btn-primary"
-                                                style="width: 100%;"
-                                                on:click=on_create_new_vault
-                                                disabled=move || step2_create_loading.get()
-                                            >
-                                                {move || if step2_create_loading.get() {
-                                                    view! {
-                                                        <>
-                                                            <span class="spinner"></span>
-                                                            <span>{lang.get().wizard_initializing()}</span>
-                                                        </>
-                                                    }
-                                                } else {
-                                                    view! {
-                                                        <>
-                                                            <span>{lang.get().wizard_init_vault()}</span>
-                                                        </>
-                                                    }
-                                                }}
-                                            </button>
-
-                                            {move || step2_create_error.get().map(|err| {
-                                                view! {
-                                                    <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0.5rem;">
-                                                        {lang.get().translate_error(&err)}
-                                                    </div>
-                                                }
-                                            })}
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    }.into_view()
-                } else {
-                    // CASE 2: No vaults in the cloud -> Direct New Vault Creation Form
-                    view! {
-                        <div style="margin-top: 1rem;">
-                            <div class="wizard-input-group">
-                                <input
-                                    type="text"
-                                    class="wizard-input"
-                                    placeholder=move || lang.get().wizard_vault_name_placeholder()
-                                    prop:value=new_vault_name
-                                    on:input=move |ev| set_new_vault_name.set(event_target_value(&ev))
-                                    disabled=move || step2_create_loading.get()
-                                />
-                                <input
-                                    type="password"
-                                    class="wizard-input"
-                                    placeholder=move || lang.get().wizard_password_placeholder()
-                                    prop:value=password
-                                    on:input=move |ev| set_password.set(event_target_value(&ev))
-                                    disabled=move || step2_create_loading.get()
-                                />
-                                <input
-                                    type="password"
-                                    class="wizard-input"
-                                    placeholder=move || lang.get().wizard_confirm_placeholder()
-                                    prop:value=confirm_password
-                                    on:input=move |ev| set_confirm_password.set(event_target_value(&ev))
-                                    disabled=move || step2_create_loading.get()
-                                />
-                            </div>
-
-                            <button
-                                class="btn btn-primary"
-                                style="width: 100%;"
-                                on:click=on_create_new_vault
-                                disabled=move || step2_create_loading.get()
-                            >
-                                {move || if step2_create_loading.get() {
-                                    view! {
-                                        <>
-                                            <span class="spinner"></span>
-                                            <span>{lang.get().wizard_initializing()}</span>
-                                        </>
-                                    }
-                                } else {
-                                    view! {
-                                        <>
-                                            <span>{lang.get().wizard_init_vault()}</span>
-                                        </>
-                                    }
-                                }}
-                            </button>
-
-                            {move || step2_create_error.get().map(|err| {
-                                view! {
-                                    <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0.5rem;">
-                                        {lang.get().translate_error(&err)}
-                                    </div>
-                                }
-                            })}
-                        </div>
-                    }.into_view()
-                }}
-            </div>
-
-            // ==================== STEP 3: Back Up Recovery Key ====================
-            <div
-                class=move || {
-                    if current_step.get() == 3 {
-                        "wizard-card wizard-card-active"
-                    } else {
-                        "wizard-card"
-                    }
-                }
-                style=move || if current_step.get() == 3 { "display: block;" } else { "display: none;" }
-            >
-                <div class="wizard-step-header">
-                    <span class="wizard-step-title">
-                        {move || lang.get().wizard_step3_badge()}
-                    </span>
-                </div>
-
-                <div class="recovery-key-box" style="margin-top: 10px; padding: 14px; background: rgba(0, 0, 0, 0.2); border: 1px solid var(--accent-color); border-radius: 8px;">
-                    <h4 style="margin: 0 0 6px 0; color: var(--accent-color); font-size: 0.95rem;">
-                        {move || lang.get().wizard_recovery_title()}
-                    </h4>
-                    <p style="font-size: 0.82rem; margin: 0 0 10px 0; color: var(--text-secondary); line-height: 1.4;">
-                        {move || lang.get().wizard_recovery_desc()}
-                    </p>
-                    <div style="padding: 10px; background: rgba(0, 0, 0, 0.35); border-radius: 6px; font-family: monospace; font-size: 0.95rem; word-break: break-all; user-select: all; text-align: center; margin-bottom: 12px; border: 1px dashed var(--accent-color); font-weight: 700; letter-spacing: 1px;">
-                        <code class="selectable-text">{move || generated_recovery_key.get()}</code>
-                    </div>
-
-                    // Copy Button
-                    <button
-                        type="button"
-                        class="btn"
-                        style="width: 100%; margin-bottom: 0.65rem; display: flex; align-items: center; justify-content: center; gap: 0.45rem;"
-                        on:click=move |_| {
-                            let k = generated_recovery_key.get_untracked();
-                            copy_text_to_clipboard(&k);
-                            set_key_copied.set(true);
-                            leptos::spawn_local(async move {
-                                gloo_timers::future::TimeoutFuture::new(2000).await;
-                                set_key_copied.set(false);
-                            });
-                        }
-                    >
-                        {move || if key_copied.get() {
-                            view! {
-                                <>
-                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--color-success)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                        <polyline points="20 6 9 17 4 12"/>
-                                    </svg>
-                                    <span style="color: var(--color-success); font-weight: 600;">{lang.get().wizard_key_copied_btn()}</span>
-                                </>
-                            }.into_view()
-                        } else {
-                            view! {
-                                <>
-                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                        <rect width="8" height="4" x="8" y="2" rx="1" ry="1"/>
-                                        <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
-                                    </svg>
-                                    <span>{lang.get().wizard_copy_key_btn()}</span>
-                                </>
-                            }.into_view()
-                        }}
-                    </button>
-
-                    <button
-                        class="btn btn-primary"
-                        style=move || {
-                            if recovery_countdown.get() > 0 || step3_unlocking.get() {
-                                "width: 100%; opacity: 0.65; cursor: not-allowed;"
-                            } else {
-                                "width: 100%;"
-                            }
-                        }
-                        disabled=move || { recovery_countdown.get() > 0 || step3_unlocking.get() }
-                        on:click=on_finish_step3
-                    >
-                        {move || {
-                            let rem = recovery_countdown.get();
-                            if rem > 0 {
-                                lang.get().wizard_recovery_countdown_btn(rem)
-                            } else if step3_unlocking.get() {
-                                lang.get().wizard_initializing().to_string()
-                            } else {
-                                lang.get().wizard_recovery_confirm_btn().to_string()
-                            }
-                        }}
-                    </button>
-
-                    {move || step3_error.get().map(|err| {
-                        view! {
-                            <div class="wizard-status-msg wizard-msg-error" style="margin-top: 0.6rem;">
-                                {err}
-                            </div>
-                        }
-                    })}
-                </div>
-            </div>
+                        view! { <ButtonLabel icon=Icon::Clipboard text=t(Language::wizard_copy_key_btn)/> }
+                    }}
+                </button>
+                <button
+                    class="primary"
+                    // The braces are needed: `>` would end the tag
+                    disabled=move || { recovery_countdown.get() > 0 || step3_unlocking.get() }
+                    on:click=on_finish_step3
+                >
+                    {move || match recovery_countdown.get() {
+                        0 if step3_unlocking.get() => lang.get().wizard_initializing().to_string(),
+                        0 => lang.get().wizard_recovery_confirm_btn().to_string(),
+                        remaining => lang.get().wizard_recovery_countdown_btn(remaining),
+                    }}
+                </button>
+                <OutcomeNotice outcome=translated(step3_error)/>
+            </section>
         </div>
     }
 }

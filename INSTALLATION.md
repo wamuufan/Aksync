@@ -80,15 +80,26 @@ cd /tmp/aksync-install/aksync-linux-x86_64
 
 ## Building and Releasing with GitHub Actions
 
-The *Build and Release* workflow never publishes anything on its own:
+Two workflows on the *Actions* page do this:
 
-- **Test build:** every push to `main` builds and tests the project. The package is attached to that run on the *Actions* page for 14 days; no release is created.
-- **Release:**
-  1. Raise the first number of `version` in the root `Cargo.toml` (`7.0.0` -> `8.0.0`), run `cargo check` so that `Cargo.lock` follows, then commit and push.
-  2. *Actions* -> *Build and Release* -> *Run workflow*, tick **Create a draft release**.
-  3. Open the draft on the *Releases* page, edit the notes, and press **Publish release**.
+- **CI** checks the format, lints and runs all tests on every push to `main`. It packages and releases nothing.
+- **Release** runs only when you start it with *Run workflow*. It builds, tests and packages the program and has two fields:
 
-The draft is visible only to you, and the tag (`v8`) is created when you publish. Running step 2 again before publishing replaces the files and keeps your edited notes. The workflow stops if the version is already published.
+| Field | Values | Meaning |
+| :--- | :--- | :--- |
+| `release` | `Test build only` (default), `Draft release`, `Publish release` | Whether a release is made, and whether it is public at once |
+| `version` | empty, or a whole number such as `9` | Empty takes the next number |
+
+Every run keeps its package on the *Actions* page for 14 days, so `Test build only` gives you something to install and try.
+
+To release:
+
+1. Raise the first number of `version` in the root `Cargo.toml` (`8.0.0` -> `9.0.0`), run `cargo check` so that `Cargo.lock` follows, then commit and push.
+2. Wait until *CI* has passed for that commit. The release is refused if it failed or is still running.
+3. *Actions* -> *Release* -> *Run workflow*, choose **Draft release**.
+4. Open the draft on the *Releases* page, edit the notes, and press **Publish release**.
+
+The draft is visible only to you, and the tag (`v9`) is created when you publish. Running step 3 again with the number of the draft replaces its files and keeps your edited notes. A published version cannot be used again.
 
 ---
 

@@ -17,6 +17,9 @@ if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
     RUNTIME_RAW_MOUNT="${XDG_RUNTIME_DIR}/mycloud/raw_vault"
 fi
 
+# Warnings and errors of all AkSync programs. The daemon keeps the file small.
+LOG_FILE="${XDG_STATE_HOME:-${HOME}/.local/state}/aksync/aksync.log"
+
 STARTED_DAEMON=0
 DAEMON_PID=""
 CLEANED_UP=0
@@ -231,7 +234,7 @@ if ! pgrep -u "${OWN_UID}" -x "mycloud-daemon" >/dev/null 2>&1; then
     # Clean up any stale or hanging FUSE mounts before starting
     unmount_fuse_mounts
 
-    "${BIN_DIR}/mycloud-daemon" 9>&- >/dev/null 2>&1 &
+    "${BIN_DIR}/mycloud-daemon" --log-file "${LOG_FILE}" 9>&- >/dev/null 2>&1 &
     DAEMON_PID=$!
     STARTED_DAEMON=1
 
@@ -253,7 +256,11 @@ fi
 release_launcher_lock
 
 # Launch the desktop GUI in the foreground
-"${BIN_DIR}/mycloud-gui" 9>&- || true
+if [ -t 1 ] || [ ! -w "${LOG_FILE}" ]; then
+    "${BIN_DIR}/mycloud-gui" 9>&- || true
+else
+    "${BIN_DIR}/mycloud-gui" 9>&- >>"${LOG_FILE}" 2>&1 || true
+fi
 
 # Clean up daemon, FUSE, and rclone processes when the GUI exits
 cleanup

@@ -329,43 +329,6 @@ pub async fn open_cloud_folder() -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SystemThemeInfo {
-    pub desktop_env: String,
-    pub theme_name: String,
-    pub is_dark: bool,
-    pub accent_color: String,
-    pub window_bg: String,
-    pub view_bg: String,
-    pub card_bg: String,
-    pub text_primary: String,
-    pub text_secondary: String,
-    pub border_color: String,
-    pub is_fallback: bool,
-}
-
-pub async fn get_system_theme_info() -> SystemThemeInfo {
-    let dummy = SystemThemeInfo {
-        desktop_env: "Standard Desktop".to_string(),
-        theme_name: "Default (Fallback)".to_string(),
-        is_dark: true,
-        accent_color: "#3daee9".to_string(),
-        window_bg: "#232629".to_string(),
-        view_bg: "#1b1e20".to_string(),
-        card_bg: "#31363b".to_string(),
-        text_primary: "#eff0f1".to_string(),
-        text_secondary: "#bdc3c7".to_string(),
-        border_color: "rgba(255, 255, 255, 0.12)".to_string(),
-        is_fallback: true,
-    };
-
-    let empty_args = JsValue::from_str("{}");
-    match tauri_invoke("get_system_theme_info", empty_args).await {
-        Ok(js_val) => serde_wasm_bindgen::from_value(js_val).unwrap_or(dummy),
-        Err(_) => dummy,
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncFolderInfo {
     pub name: String,
     pub rel_path: String,
@@ -498,6 +461,168 @@ pub async fn set_upload_only(
             .map_err(|e| format!("Failed to parse response: {e}")),
         Err(e) => Err(js_error_to_string(e)),
     }
+}
+
+/// A new folder that the vault already has files of
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectionQuestion {
+    pub scope: String,
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DirectionAnswer {
+    pub scope: String,
+    pub folder: String,
+    pub download: bool,
+}
+
+/// Calls a command of the native shell and reads its reply.
+async fn call<A: Serialize, R: serde::de::DeserializeOwned>(
+    command: &str,
+    args: &A,
+) -> Result<R, String> {
+    let args = args
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|e| format!("Failed to serialize arguments: {e}"))?;
+    let reply = tauri_invoke(command, args)
+        .await
+        .map_err(js_error_to_string)?;
+    serde_wasm_bindgen::from_value(reply).map_err(|e| format!("Failed to parse response: {e}"))
+}
+
+#[derive(Serialize)]
+struct NoArgs {}
+
+pub async fn get_new_folders_upload_only() -> Result<bool, String> {
+    call("get_new_folders_upload_only", &NoArgs {}).await
+}
+
+pub async fn set_new_folders_upload_only(upload_only: bool) -> Result<bool, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        upload_only: bool,
+    }
+    call("set_new_folders_upload_only", &Args { upload_only }).await
+}
+
+/// Settings and use of the old versions in the vault Trash
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionSettings {
+    pub is_enabled: bool,
+    pub retention_days: u32,
+    pub max_size_mb: u64,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    /// `None` while nobody has asked the cloud
+    pub is_supported: Option<bool>,
+}
+
+pub async fn get_version_settings() -> Result<VersionSettings, String> {
+    call("get_version_settings", &NoArgs {}).await
+}
+
+pub async fn set_version_settings(
+    is_enabled: bool,
+    retention_days: u32,
+    max_size_mb: u64,
+) -> Result<VersionSettings, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        is_enabled: bool,
+        retention_days: u32,
+        max_size_mb: u64,
+    }
+    let args = Args {
+        is_enabled,
+        retention_days,
+        max_size_mb,
+    };
+    call("set_version_settings", &args).await
+}
+
+pub async fn delete_old_versions() -> Result<VersionSettings, String> {
+    call("delete_old_versions", &NoArgs {}).await
+}
+
+/// The settings of one folder. `None`: the general setting applies
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FolderSettings {
+    pub sync_hidden_files: Option<bool>,
+    pub max_delete_threshold: Option<u32>,
+    pub trash_retention_days: Option<u32>,
+    pub trash_max_size_mb: Option<u64>,
+    pub keep_versions: Option<bool>,
+    pub version_retention_days: Option<u32>,
+    pub version_max_size_mb: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct FolderSettingsEntry {
+    pub scope: String,
+    pub folder: String,
+    #[serde(flatten)]
+    pub settings: FolderSettings,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AllFolderSettings {
+    pub general: FolderSettings,
+    /// Only the folders that have settings of their own
+    pub folders: Vec<FolderSettingsEntry>,
+}
+
+impl AllFolderSettings {
+    pub fn of(&self, scope: &str, folder: &str) -> FolderSettings {
+        let mut folders = self.folders.iter();
+        folders
+            .find(|entry| entry.scope == scope && entry.folder == folder)
+            .map(|entry| entry.settings)
+            .unwrap_or_default()
+    }
+}
+
+pub async fn get_folder_settings() -> Result<AllFolderSettings, String> {
+    call("get_folder_settings", &NoArgs {}).await
+}
+
+/// Replaces all settings of a folder.
+pub async fn set_folder_settings(
+    scope: String,
+    folder: String,
+    settings: FolderSettings,
+) -> Result<AllFolderSettings, String> {
+    #[derive(Serialize)]
+    struct Args {
+        scope: String,
+        folder: String,
+        settings: FolderSettings,
+    }
+    let args = Args {
+        scope,
+        folder,
+        settings,
+    };
+    call("set_folder_settings", &args).await
+}
+
+pub async fn get_transfers() -> Result<Transfers, String> {
+    call("get_transfers", &NoArgs {}).await
+}
+
+pub async fn get_direction_questions() -> Result<Vec<DirectionQuestion>, String> {
+    call("get_direction_questions", &NoArgs {}).await
+}
+
+pub async fn answer_direction_questions(answers: Vec<DirectionAnswer>) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Args {
+        answers: Vec<DirectionAnswer>,
+    }
+    call("answer_direction_questions", &Args { answers }).await
 }
 
 pub async fn pick_local_folder() -> Result<Option<String>, String> {
@@ -718,13 +843,11 @@ struct SetNetworkSettingsArgs {
 pub struct AboutInfoPayload {
     pub app_name: String,
     pub version: String,
-    pub authors: String,
     pub license: String,
     pub repository_url: String,
     pub rustc_version: String,
     pub build_timestamp: String,
     pub target_triple: String,
-    pub build_profile: String,
     pub tech_stack: String,
 }
 
@@ -806,6 +929,41 @@ pub enum SyncActivityKind {
     DeletedLocal,
     Conflict,
     Blocked,
+    ReplacedInVault,
+    ReplacedLocal,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    Running,
+    Waiting,
+    Retrying,
+    Confirming,
+}
+
+/// One file that is being transferred or waits for it
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferItem {
+    /// Path in the vault
+    pub path: String,
+    pub state: TransferState,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub percent: Option<u8>,
+}
+
+/// The first files of a list, and how many there are
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferList {
+    pub total: u64,
+    pub items: Vec<TransferItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Transfers {
+    pub uploads: TransferList,
+    pub downloads: TransferList,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

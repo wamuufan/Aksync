@@ -4,6 +4,7 @@ members = [
     "crates/mycloud-crypto",
     "crates/mycloud-fuse",
     "crates/mycloud-daemon",
+    "crates/mycloud-theme",
     "crates/mycloud-gui",
     "crates/mycloud-gui/src-tauri",
 ]
@@ -11,7 +12,7 @@ members = [
 # The only source of the version number. For each release raise only the first number (7.0.0 -> 8.0.0);
 # the release tag is derived from it (v7, v8, ...).
 [workspace.package]
-version = "8.0.0"
+version = "9.0.0"
 
 # ==============================================================================
 # Profiles and disk usage

@@ -4444,7 +4444,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
 
-    tracing_subscriber::fmt::init();
+    // Warnings and errors go to the log file of the launcher
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,fuser=error"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .init();
 
     let args = Args::parse();
 

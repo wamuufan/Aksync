@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "mycloud-crypto"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "argon2",
  "blake2",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "mycloud-daemon"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2550,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "mycloud-fuse"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2567,9 +2567,10 @@ dependencies = [
 
 [[package]]
 name = "mycloud-gui"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "image",
+ "mycloud-theme",
  "serde",
  "serde_json",
  "tauri",
@@ -2581,16 +2582,27 @@ dependencies = [
 
 [[package]]
 name = "mycloud-gui-frontend"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "console_error_panic_hook",
  "gloo-timers",
  "js-sys",
  "leptos",
+ "mycloud-theme",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "mycloud-theme"
+version = "9.0.0"
+dependencies = [
+ "gtk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -12,6 +12,9 @@ use tracing::{info, warn};
 use zeroize::Zeroize;
 
 use crate::config::DaemonConfig;
+use crate::folder_settings::{
+    check_delete_threshold, check_trash_limits, FolderSettings, FolderSettingsEntry, OwnSettings,
+};
 use mycloud_crypto::{CryptoEngine, KeyDerivation};
 
 #[cfg(unix)]
@@ -218,6 +221,18 @@ pub struct StorageSafetySettingsPayload {
     pub max_delete_threshold: u32,
 }
 
+/// Settings and use of the old versions in the vault Trash
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionSettingsPayload {
+    pub is_enabled: bool,
+    pub retention_days: u32,
+    pub max_size_mb: u64,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    /// Whether the cloud can copy files by itself; `None` while nobody has asked it
+    pub is_supported: Option<bool>,
+}
+
 /// Vault Trash usage statistics payload
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TrashStatsPayload {
@@ -242,6 +257,8 @@ pub enum IpcCommand {
     GetSyncDetails,
     CheckSetupStatus,
     GetTransferStats,
+    /// The files that are being transferred now or wait for it
+    GetTransfers,
     GetSyncFolders,
     SetSyncFolders(Vec<String>),
     GetCustomSyncFolders,
@@ -264,6 +281,16 @@ pub enum IpcCommand {
         folder: String,
         upload_only: bool,
     },
+    /// Whether newly added folders are only uploaded
+    GetNewFoldersUploadOnly,
+    SetNewFoldersUploadOnly(bool),
+    /// New folders that the vault already has files of
+    GetDirectionQuestions,
+    AnswerDirectionQuestions(Vec<crate::direction::DirectionAnswer>),
+    /// Settings that single folders have instead of the general ones
+    GetFolderSettings,
+    /// Replaces all settings of one folder
+    SetFolderSettings(FolderSettingsEntry),
     GetSyncHiddenFiles,
     SetSyncHiddenFiles(bool),
     GetDriveApiCredentials,
@@ -276,7 +303,15 @@ pub enum IpcCommand {
         pause_on_metered: bool,
     },
     GetTrashStats,
+    /// Deletes the deleted files for good. Old versions stay.
     EmptyTrash,
+    GetVersionSettings,
+    SetVersionSettings {
+        is_enabled: bool,
+        retention_days: u32,
+        max_size_mb: u64,
+    },
+    DeleteOldVersions,
     GetSyncActivity,
     ClearSyncActivity,
     GetCloudProviderStatus,
@@ -303,13 +338,18 @@ impl IpcCommand {
                 | Self::GetSyncDetails
                 | Self::CheckSetupStatus
                 | Self::GetTransferStats
+                | Self::GetTransfers
                 | Self::GetSyncFolders
                 | Self::GetCustomSyncFolders
+                | Self::GetNewFoldersUploadOnly
+                | Self::GetDirectionQuestions
+                | Self::GetFolderSettings
                 | Self::GetSyncHiddenFiles
                 | Self::GetDriveApiCredentials
                 | Self::GetStorageSafetySettings
                 | Self::GetNetworkSettings
                 | Self::GetTrashStats
+                | Self::GetVersionSettings
                 | Self::GetSyncActivity
                 | Self::GetCloudProviderStatus
                 | Self::Shutdown
@@ -333,13 +373,18 @@ pub enum IpcResponse {
     SyncDetails(crate::home_sync::SyncDetails),
     SetupStatus(SetupStatusPayload),
     TransferStats(TransferStatsPayload),
+    Transfers(crate::transfers::Transfers),
     SyncFolders(Vec<crate::home_sync::SyncFolderInfo>),
     CustomSyncFolders(Vec<crate::config::CustomSyncFolder>),
+    NewFoldersUploadOnly(bool),
+    DirectionQuestions(Vec<crate::direction::DirectionQuestion>),
+    FolderSettings(FolderSettingsPayload),
     SyncHiddenFiles(bool),
     DriveApiCredentials(DriveApiCredentialsPayload),
     StorageSafetySettings(StorageSafetySettingsPayload),
     NetworkSettings(NetworkSettingsPayload),
     TrashStats(TrashStatsPayload),
+    VersionSettings(VersionSettingsPayload),
     SyncActivity(Vec<crate::home_sync::SyncActivityEntry>),
     CloudProviderStatus(CloudProviderStatusPayload),
     RemoteVaults(Vec<String>),
@@ -523,8 +568,187 @@ fn mark_selected(manifest_path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("Could not prepare the folder for syncing: {e}"))
 }
 
-/// Stops a running cycle after a folder was deselected. The user may delete its files now, which must not look
-/// like a deletion in the vault. The next cycle syncs the other folders.
+/// Remembers that a new folder is only uploaded by default, before the configuration is saved.
+fn mark_new_direction(
+    vault: &std::path::Path,
+    folder: &crate::home_sync::FolderKey,
+) -> Result<(), String> {
+    crate::direction::mark_new(vault, folder)
+        .map_err(|e| format!("Could not prepare the folder for syncing: {e}"))
+}
+
+/// The settings of old versions and how many there are
+async fn version_settings(state: &Arc<DaemonSharedState>) -> Result<IpcResponse, String> {
+    let is_unlocked = is_vault_unlocked(state).await;
+    let stats = if is_unlocked {
+        let vault = state.target_mount_path.clone();
+        tokio::task::spawn_blocking(move || crate::home_sync::compute_trash_stats(&vault))
+            .await
+            .map_err(|e| format!("Trash stats task failed: {e}"))??
+    } else {
+        crate::home_sync::TrashStats::default()
+    };
+    let mount = crate::process::RAW_MOUNT.current();
+    let dates = mount.and_then(|mount| mount.known_dates());
+    let cfg = state.daemon_config.read().await;
+    Ok(IpcResponse::VersionSettings(VersionSettingsPayload {
+        is_enabled: cfg.keep_versions,
+        retention_days: cfg.version_retention_days,
+        max_size_mb: cfg.version_max_size_mb,
+        file_count: stats.version_count,
+        total_bytes: stats.version_bytes,
+        is_supported: dates.map(|dates| dates.copies),
+    }))
+}
+
+async fn set_version_settings(
+    state: &Arc<DaemonSharedState>,
+    is_enabled: bool,
+    retention_days: u32,
+    max_size_mb: u64,
+) -> Result<IpcResponse, String> {
+    check_trash_limits(retention_days, max_size_mb)?;
+    state
+        .update_config(|cfg| {
+            cfg.keep_versions = is_enabled;
+            cfg.version_retention_days = retention_days;
+            cfg.version_max_size_mb = max_size_mb;
+            Ok(())
+        })
+        .await?;
+    // The next cycle applies the limits
+    crate::home_sync::reset_trash_prune_throttle();
+    version_settings(state).await
+}
+
+async fn delete_old_versions(state: &Arc<DaemonSharedState>) -> Result<IpcResponse, String> {
+    if !is_vault_unlocked(state).await {
+        return Err("Cannot empty trash while vault is locked or unmounted".to_string());
+    }
+    let vault = state.target_mount_path.clone();
+    let require_fuse = state.rclone_bin != "true";
+    let removed = tokio::task::spawn_blocking(move || {
+        let part = crate::home_sync::TrashPart::OldVersions;
+        crate::home_sync::empty_vault_trash(&vault, part, require_fuse)
+    })
+    .await
+    .map_err(|e| format!("Empty trash task failed: {e}"))??;
+    info!("Deleted {} old versions", removed.file_count);
+    if removed.failed_count > 0 {
+        return Err(format!(
+            "{} file(s) could not be removed from the trash",
+            removed.failed_count
+        ));
+    }
+    version_settings(state).await
+}
+
+/// The general settings and those that single folders have of their own
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderSettingsPayload {
+    pub general: FolderSettings,
+    pub folders: Vec<FolderSettingsEntry>,
+}
+
+async fn folder_settings(state: &Arc<DaemonSharedState>) -> IpcResponse {
+    let cfg = state.daemon_config.read().await;
+    IpcResponse::FolderSettings(FolderSettingsPayload {
+        general: FolderSettings::general(&cfg),
+        folders: cfg.folder_settings.clone(),
+    })
+}
+
+async fn set_folder_settings(
+    state: &Arc<DaemonSharedState>,
+    entry: FolderSettingsEntry,
+) -> Result<IpcResponse, String> {
+    let FolderSettingsEntry {
+        scope,
+        folder,
+        settings,
+    } = entry;
+    settings.check()?;
+    let key = crate::direction::parse_folder(&scope, &folder)?;
+    let has_switched_off = state
+        .update_config(|cfg| {
+            if scope == "custom" && !cfg.custom_sync_folders.iter().any(|c| c.alias == folder) {
+                return Err(format!("Custom sync folder '{folder}' not found"));
+            }
+            let before = cfg.clone();
+            cfg.set_folder_settings(&key, settings);
+            note_hidden_files(&state.target_mount_path, &before, cfg)
+        })
+        .await?;
+    if has_switched_off {
+        cancel_cycle_with_old_folders();
+    }
+    apply_new_limits(state).await;
+    info!("Changed the settings of the folder '{scope}/{folder}'");
+    if is_vault_unlocked(state).await {
+        spawn_sync_from_state(state).await;
+    }
+    Ok(folder_settings(state).await)
+}
+
+/// Called before a configuration is saved that may sync hidden files in other folders than before. Where they are
+/// synced from now on, known ones may have been deleted while nobody looked at them, which is no deletion in the
+/// vault. Returns true if they are no longer synced in some folder: a running cycle has to stop then, because the user
+/// may delete them now.
+fn note_hidden_files(
+    vault: &std::path::Path,
+    before: &DaemonConfig,
+    after: &DaemonConfig,
+) -> Result<bool, String> {
+    let home = after.selected_sync_folders.iter().map(|folder| {
+        let path = crate::home_sync::get_manifest_path(vault, folder);
+        (crate::home_sync::FolderKey::home(folder), path)
+    });
+    let custom = after.custom_sync_folders.iter().map(|custom| {
+        let path = crate::home_sync::get_custom_manifest_path(vault, &custom.alias);
+        (crate::home_sync::FolderKey::custom(&custom.alias), path)
+    });
+    let mut has_switched_off = false;
+    for (folder, manifest_path) in home.chain(custom) {
+        match (
+            before.syncs_hidden_files(&folder),
+            after.syncs_hidden_files(&folder),
+        ) {
+            (false, true) => mark_selected(&manifest_path)?,
+            (true, false) => has_switched_off = true,
+            (true, true) | (false, false) => {}
+        }
+    }
+    Ok(has_switched_off)
+}
+
+/// Lets the next cycle apply new limits to the Trash; it knows whether what the vault shows can be trusted. Also ends
+/// the error state after blocked deletions, which may be allowed now.
+async fn apply_new_limits(state: &Arc<DaemonSharedState>) {
+    crate::home_sync::reset_trash_prune_throttle();
+    let current = state.sync_state.borrow().clone();
+    let is_blocked =
+        matches!(&current, SyncState::Error(msg) if msg.starts_with("Mass deletion blocked"));
+    if is_blocked && is_vault_unlocked(state).await {
+        state.set_sync_state(SyncState::Idle);
+    }
+}
+
+/// Forgets the question about the direction of a folder. If that fails, the user is asked once more.
+fn forget_direction_question(vault: &std::path::Path, folder: &crate::home_sync::FolderKey) {
+    if let Err(e) = crate::direction::forget(vault, folder) {
+        warn!("Could not forget the question about {folder:?}: {e}");
+    }
+}
+
+/// The selected folders that are only uploaded
+fn selected_upload_only(cfg: &DaemonConfig) -> Vec<crate::home_sync::FolderKey> {
+    let custom = cfg.custom_sync_folders.iter().filter(|c| c.enabled);
+    let selected = crate::home_sync::folder_keys(&cfg.selected_sync_folders, custom);
+    let custom = cfg.custom_sync_folders.iter().filter(|c| c.upload_only);
+    let upload_only = crate::home_sync::folder_keys(&cfg.upload_only_folders, custom);
+    selected.intersection(&upload_only).cloned().collect()
+}
+
 fn set_upload_only(
     cfg: &mut DaemonConfig,
     scope: &str,
@@ -551,6 +775,8 @@ fn set_upload_only(
     }
 }
 
+/// Stops a running cycle after a folder was deselected. The user may delete its files now, which must not look
+/// like a deletion in the vault. The next cycle syncs the other folders.
 fn cancel_cycle_with_old_folders() {
     crate::home_sync::note_deselection();
 }
@@ -618,6 +844,12 @@ impl SyncJob {
                 trash_retention_days: cfg.trash_retention_days,
                 trash_max_size_mb: cfg.trash_max_size_mb,
                 max_delete_threshold: cfg.max_delete_threshold,
+                versions: crate::versions::VersionPolicy {
+                    is_enabled: cfg.keep_versions,
+                    retention_days: cfg.version_retention_days,
+                    max_size_mb: cfg.version_max_size_mb,
+                },
+                own: OwnSettings::new(&cfg.folder_settings),
             },
             selection,
         })
@@ -1180,13 +1412,19 @@ impl IpcServer {
                     let r_pid = *state.rclone_pid.read().await;
                     let f_pid = *state.fuse_pid.read().await;
                     let raw_path = state.raw_mount_path.read().await.display().to_string();
+                    let mut sync = state.sync_status.summary();
+                    if current_state == SyncState::Connecting && sync.pending_files == 0 {
+                        // No cycle has run yet, and rclone may need minutes for these files before it mounts
+                        let mount = crate::process::RAW_MOUNT.current();
+                        sync.pending_files = mount.map_or(0, |mount| mount.leftover_files());
+                    }
                     IpcResponse::Status {
                         state: current_state,
                         rclone_pid: r_pid,
                         fuse_pid: f_pid,
                         raw_mount_path: raw_path,
                         target_mount_path: state.target_mount_path.display().to_string(),
-                        sync: state.sync_status.summary(),
+                        sync,
                     }
                 }
                 Ok(IpcCommand::GetSyncDetails) => {
@@ -1209,6 +1447,17 @@ impl IpcServer {
                 Ok(IpcCommand::GetTransferStats) => {
                     let stats = state.rclone_stats.read().await.clone();
                     IpcResponse::TransferStats(stats)
+                }
+                Ok(IpcCommand::GetTransfers) => {
+                    let (vault, mount) = if is_vault_unlocked(&state).await {
+                        let mount = crate::process::RAW_MOUNT.current();
+                        (&state.target_mount_path, mount)
+                    } else {
+                        (&state.target_mount_path, None)
+                    };
+                    let status = &state.sync_status;
+                    let transfers = crate::home_sync::current_transfers(status, vault, mount).await;
+                    IpcResponse::Transfers(transfers)
                 }
                 Ok(IpcCommand::GetSyncFolders) => {
                     let (selected, upload_only) = {
@@ -1240,6 +1489,14 @@ impl IpcServer {
                             }
                             for folder in sanitized_folders.iter().filter(is_new) {
                                 mark_selected(&crate::home_sync::get_manifest_path(vault, folder))?;
+                                if cfg.new_folders_upload_only
+                                    && !cfg.upload_only_folders.contains(folder)
+                                    && !crate::direction::was_set_up(vault, folder)
+                                {
+                                    let key = crate::home_sync::FolderKey::home(folder);
+                                    mark_new_direction(vault, &key)?;
+                                    cfg.upload_only_folders.push(folder.clone());
+                                }
                             }
                             let is_deselected =
                                 |folder: &String| !sanitized_folders.contains(folder);
@@ -1312,7 +1569,16 @@ impl IpcServer {
                                         &state.target_mount_path,
                                         &validated.alias,
                                     ))?;
-                                    cfg.custom_sync_folders.push(validated);
+                                    let key = crate::home_sync::FolderKey::custom(&validated.alias);
+                                    let upload_only = cfg.new_folders_upload_only;
+                                    if upload_only {
+                                        mark_new_direction(&state.target_mount_path, &key)?;
+                                    }
+                                    cfg.custom_sync_folders
+                                        .push(crate::config::CustomSyncFolder {
+                                            upload_only,
+                                            ..validated
+                                        });
                                     Ok(cfg.custom_sync_folders.clone())
                                 })
                                 .await;
@@ -1377,11 +1643,61 @@ impl IpcServer {
                         .await;
                     match changed {
                         Ok(()) => {
+                            if let Ok(key) = crate::direction::parse_folder(&scope, &folder) {
+                                forget_direction_question(&state.target_mount_path, &key);
+                            }
                             if upload_only {
                                 // The running cycle may still change the folder
                                 cancel_cycle_with_old_folders();
                             }
                             info!("Folder '{scope}/{folder}' is only uploaded: {upload_only}");
+                            if is_vault_unlocked(&state).await {
+                                spawn_sync_from_state(&state).await;
+                            }
+                            IpcResponse::Ok("Sync direction updated".to_string())
+                        }
+                        Err(e) => IpcResponse::Err(e),
+                    }
+                }
+                Ok(IpcCommand::GetNewFoldersUploadOnly) => {
+                    let cfg = state.daemon_config.read().await;
+                    IpcResponse::NewFoldersUploadOnly(cfg.new_folders_upload_only)
+                }
+                Ok(IpcCommand::SetNewFoldersUploadOnly(upload_only)) => {
+                    let saved = state
+                        .update_config(|cfg| {
+                            cfg.new_folders_upload_only = upload_only;
+                            Ok(())
+                        })
+                        .await;
+                    match saved {
+                        Ok(()) => IpcResponse::NewFoldersUploadOnly(upload_only),
+                        Err(e) => IpcResponse::Err(e),
+                    }
+                }
+                Ok(IpcCommand::GetDirectionQuestions) => {
+                    let folders = selected_upload_only(&*state.daemon_config.read().await);
+                    let vault = &state.target_mount_path;
+                    IpcResponse::DirectionQuestions(crate::direction::questions(vault, &folders))
+                }
+                Ok(IpcCommand::AnswerDirectionQuestions(answers)) => {
+                    let changed = state
+                        .update_config(|cfg| {
+                            let mut keys = Vec::with_capacity(answers.len());
+                            for answer in &answers {
+                                let (scope, folder) = (&answer.scope, &answer.folder);
+                                keys.push(crate::direction::parse_folder(scope, folder)?);
+                                set_upload_only(cfg, scope, folder, !answer.download)?;
+                            }
+                            Ok(keys)
+                        })
+                        .await;
+                    match changed {
+                        Ok(keys) => {
+                            for key in &keys {
+                                forget_direction_question(&state.target_mount_path, key);
+                            }
+                            info!("The direction of {} new folders is decided", keys.len());
                             if is_vault_unlocked(&state).await {
                                 spawn_sync_from_state(&state).await;
                             }
@@ -1398,6 +1714,9 @@ impl IpcServer {
                             if cfg.custom_sync_folders.len() == before_len {
                                 return Err(format!("Custom sync folder '{alias}' not found"));
                             }
+                            // Another folder may get this name later
+                            let key = crate::home_sync::FolderKey::custom(&alias);
+                            cfg.set_folder_settings(&key, FolderSettings::default());
                             Ok(cfg.custom_sync_folders.clone())
                         })
                         .await;
@@ -1410,10 +1729,21 @@ impl IpcServer {
                                     &state.target_mount_path,
                                     &alias,
                                 ));
+                            forget_direction_question(
+                                &state.target_mount_path,
+                                &crate::home_sync::FolderKey::custom(&alias),
+                            );
                             info!("Removed custom sync folder '{}'", alias);
                             select_folders(&state, &*state.daemon_config.read().await);
                             IpcResponse::CustomSyncFolders(updated_list)
                         }
+                        Err(e) => IpcResponse::Err(e),
+                    }
+                }
+                Ok(IpcCommand::GetFolderSettings) => folder_settings(&state).await,
+                Ok(IpcCommand::SetFolderSettings(entry)) => {
+                    match set_folder_settings(&state, entry).await {
+                        Ok(reply) => reply,
                         Err(e) => IpcResponse::Err(e),
                     }
                 }
@@ -1428,29 +1758,14 @@ impl IpcServer {
                     let vault = &state.target_mount_path;
                     let saved = state
                         .update_config(|cfg| {
-                            if enabled && !cfg.sync_hidden_files {
-                                // Known hidden files may have been deleted while nobody looked at them
-                                for folder in &cfg.selected_sync_folders {
-                                    mark_selected(&crate::home_sync::get_manifest_path(
-                                        vault, folder,
-                                    ))?;
-                                }
-                                for folder in &cfg.custom_sync_folders {
-                                    mark_selected(&crate::home_sync::get_custom_manifest_path(
-                                        vault,
-                                        &folder.alias,
-                                    ))?;
-                                }
-                            }
-                            let is_switched_off = cfg.sync_hidden_files && !enabled;
+                            let before = cfg.clone();
                             cfg.sync_hidden_files = enabled;
-                            Ok(is_switched_off)
+                            note_hidden_files(vault, &before, cfg)
                         })
                         .await;
                     match saved {
                         Ok(is_switched_off) => {
                             if is_switched_off {
-                                // Hidden files that are deleted from now on are not deleted in the vault
                                 cancel_cycle_with_old_folders();
                             }
                             info!("Updated sync_hidden_files setting to: {}", enabled);
@@ -1516,18 +1831,11 @@ impl IpcServer {
                     })
                 }
                 Ok(IpcCommand::SetStorageSafetySettings(payload)) => {
-                    if payload.trash_retention_days > 3650 {
-                        IpcResponse::Err(
-                            "Trash retention days must be between 0 and 3650".to_string(),
-                        )
-                    } else if payload.trash_max_size_mb > 1_048_576 {
-                        IpcResponse::Err(
-                            "Max trash size must be between 0 and 1048576 MiB".to_string(),
-                        )
-                    } else if payload.max_delete_threshold > 1_000_000 {
-                        IpcResponse::Err(
-                            "Max delete threshold must be between 0 and 1000000".to_string(),
-                        )
+                    let checked =
+                        check_trash_limits(payload.trash_retention_days, payload.trash_max_size_mb)
+                            .and_then(|()| check_delete_threshold(payload.max_delete_threshold));
+                    if let Err(e) = checked {
+                        IpcResponse::Err(e)
                     } else {
                         let saved = state
                             .update_config(|cfg| {
@@ -1540,16 +1848,7 @@ impl IpcServer {
                         if let Err(e) = saved {
                             IpcResponse::Err(e)
                         } else {
-                            // The next cycle applies them to the Trash. It knows whether what the vault shows can
-                            // be trusted.
-                            crate::home_sync::reset_trash_prune_throttle();
-
-                            let current = state.sync_state.borrow().clone();
-                            let is_blocked = matches!(&current, SyncState::Error(msg) if msg.starts_with("Mass deletion blocked"));
-                            if is_blocked && is_vault_unlocked(&state).await {
-                                state.set_sync_state(SyncState::Idle);
-                            }
-
+                            apply_new_limits(&state).await;
                             IpcResponse::Ok("Storage safety settings saved".to_string())
                         }
                     }
@@ -1640,6 +1939,19 @@ impl IpcServer {
                         }
                     }
                 }
+                Ok(IpcCommand::GetVersionSettings) => version_settings(&state)
+                    .await
+                    .unwrap_or_else(IpcResponse::Err),
+                Ok(IpcCommand::SetVersionSettings {
+                    is_enabled,
+                    retention_days,
+                    max_size_mb,
+                }) => set_version_settings(&state, is_enabled, retention_days, max_size_mb)
+                    .await
+                    .unwrap_or_else(IpcResponse::Err),
+                Ok(IpcCommand::DeleteOldVersions) => delete_old_versions(&state)
+                    .await
+                    .unwrap_or_else(IpcResponse::Err),
                 Ok(IpcCommand::EmptyTrash) => {
                     if !is_vault_unlocked(&state).await {
                         IpcResponse::Err(
@@ -1649,7 +1961,8 @@ impl IpcServer {
                         let target_mount = state.target_mount_path.clone();
                         let require_fuse = state.rclone_bin != "true";
                         match tokio::task::spawn_blocking(move || {
-                            crate::home_sync::empty_vault_trash(&target_mount, require_fuse)
+                            let part = crate::home_sync::TrashPart::DeletedFiles;
+                            crate::home_sync::empty_vault_trash(&target_mount, part, require_fuse)
                         })
                         .await
                         {
@@ -3289,6 +3602,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_server_roundtrip() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
         let temp_sock =
             std::env::temp_dir().join(format!("test_mycloud_{}.sock", std::process::id()));
         let temp_cfg =
@@ -3855,6 +4169,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_vault_password_never_stored_in_webdav_password() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
         let temp_sock = std::env::temp_dir().join(format!(
             "mycloud_ipc_test_pw_leak_{}.sock",
             std::process::id()
@@ -4026,6 +4341,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ipc_multi_provider_status_and_validation() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
         let temp_sock = std::env::temp_dir().join(format!(
             "mycloud_ipc_test_provider_{}.sock",
             std::process::id()
@@ -4425,6 +4741,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_settings_of_a_folder_replace_the_general_ones() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_own_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("local")).unwrap();
+        let state = test_state(&dir);
+        state.daemon_config.write().await.custom_sync_folders =
+            vec![crate::config::CustomSyncFolder {
+                alias: "Work".to_string(),
+                local_path: dir.join("local").to_string_lossy().to_string(),
+                enabled: true,
+                upload_only: false,
+            }];
+        let mark = crate::home_sync::get_custom_manifest_path(&state.target_mount_path, "Work")
+            .with_extension("selected");
+        let set = async |folder: &str, settings| {
+            let entry = FolderSettingsEntry {
+                scope: "custom".to_string(),
+                folder: folder.to_string(),
+                settings,
+            };
+            set_folder_settings(&state, entry).await
+        };
+        crate::home_sync::take_cancel_request();
+        let hidden = FolderSettings {
+            sync_hidden_files: Some(true),
+            max_delete_threshold: Some(7),
+            ..FolderSettings::default()
+        };
+        assert!(set("Other", hidden).await.is_err());
+        let refused = FolderSettings {
+            trash_retention_days: Some(9999),
+            ..hidden
+        };
+        assert!(set("Work", refused).await.is_err());
+        assert!(!mark.exists());
+
+        let Ok(IpcResponse::FolderSettings(reply)) = set("Work", hidden).await else {
+            panic!("unexpected reply");
+        };
+        assert_eq!(reply.general.sync_hidden_files, Some(false));
+        assert_eq!(reply.folders[0].settings, hidden);
+        assert!(mark.exists());
+        assert!(!crate::home_sync::take_cancel_request());
+        let saved = DaemonConfig::load_from(&state.config_path).unwrap();
+        assert_eq!(saved.folder_settings, reply.folders);
+
+        // The folder does not follow the general setting any more, so nothing changes for it
+        std::fs::remove_file(&mark).unwrap();
+        for enabled in [true, false] {
+            let vault = &state.target_mount_path;
+            let changed = state.update_config(|cfg| {
+                let before = cfg.clone();
+                cfg.sync_hidden_files = enabled;
+                note_hidden_files(vault, &before, cfg)
+            });
+            assert_eq!(changed.await, Ok(false));
+        }
+        assert!(!mark.exists());
+
+        // A running cycle must not take hidden files that are deleted from now on for deletions
+        set("Work", FolderSettings::default()).await.unwrap();
+        assert!(crate::home_sync::take_cancel_request());
+        assert!(state.daemon_config.read().await.folder_settings.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn test_no_cycle_can_be_triggered_before_the_vault_is_mounted() {
         let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
         let dir = std::env::temp_dir().join(format!("mycloud_ipc_trigger_{}", std::process::id()));
@@ -4591,7 +4974,8 @@ mod tests {
             "[[custom_sync_folders]]\nalias = \"Work\"\nlocal_path = \"/w\"\nenabled = true\n";
         let mut cfg: DaemonConfig = toml::from_str(old).unwrap();
         assert!(!cfg.custom_sync_folders[0].upload_only);
-        assert!(!toml::to_string(&cfg).unwrap().contains("upload_only"));
+        assert!(cfg.upload_only_folders.is_empty());
+        assert!(cfg.new_folders_upload_only, "only for folders added later");
 
         for _ in 0..2 {
             set_upload_only(&mut cfg, "home", "Documents", true).unwrap();
@@ -4612,6 +4996,95 @@ mod tests {
         let command =
             r#"{"cmd":"SetUploadOnly","data":{"scope":"home","folder":"D","upload_only":true}}"#;
         assert!(serde_json::from_str::<IpcCommand>(command).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_only_new_folders_get_the_default_direction() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_default_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::create_dir_all(dir.join("sync_state")).unwrap();
+        let state = test_state(&dir);
+        let vault = state.target_mount_path.clone();
+        // Synced in both directions before, then deselected
+        std::fs::write(crate::home_sync::get_manifest_path(&vault, "Music"), "{}").unwrap();
+        state.daemon_config.write().await.selected_sync_folders = vec!["Documents".to_string()];
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let client = tokio::sync::Mutex::new(BufReader::new(client));
+        let send = |command: IpcCommand| {
+            let client = &client;
+            async move {
+                let mut client = client.lock().await;
+                let line = serde_json::to_string(&command).unwrap() + "\n";
+                client.write_all(line.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                client.read_line(&mut line).await.unwrap();
+                serde_json::from_str::<IpcResponse>(&line).unwrap()
+            }
+        };
+        let select = |names: &[&str]| {
+            IpcCommand::SetSyncFolders(names.iter().map(|name| name.to_string()).collect())
+        };
+
+        send(select(&["Documents", "Music", "Pictures", "Videos"])).await;
+        let config = || async { state.daemon_config.read().await.clone() };
+        assert_eq!(config().await.upload_only_folders, ["Pictures", "Videos"]);
+        send(IpcCommand::AddCustomSyncFolder {
+            alias: "Photos".to_string(),
+            local_path: photos.to_string_lossy().to_string(),
+        })
+        .await;
+        assert!(config().await.custom_sync_folders[0].upload_only);
+
+        // The vault has files of three of them
+        let keys = selected_upload_only(&config().await);
+        crate::direction::look_for_questions(&vault, &keys, |_| Ok(true)).unwrap();
+        let questions = |reply| match reply {
+            IpcResponse::DirectionQuestions(list) => {
+                list.into_iter().map(|q| q.folder).collect::<Vec<_>>()
+            }
+            other => panic!("{other:?}"),
+        };
+        let asked = questions(send(IpcCommand::GetDirectionQuestions).await);
+        assert_eq!(asked, ["Photos", "Pictures", "Videos"]);
+        let answer = |scope: &str, folder: &str, download| crate::direction::DirectionAnswer {
+            scope: scope.to_string(),
+            folder: folder.to_string(),
+            download,
+        };
+        // One wrong answer changes nothing
+        let wrong = vec![answer("home", "Videos", true), answer("custom", "No", true)];
+        let reply = send(IpcCommand::AnswerDirectionQuestions(wrong)).await;
+        assert!(matches!(reply, IpcResponse::Err(_)));
+        assert_eq!(config().await.upload_only_folders, ["Pictures", "Videos"]);
+        let answers = vec![
+            answer("home", "Pictures", true),
+            answer("home", "Videos", false),
+            answer("custom", "Photos", true),
+        ];
+        let reply = send(IpcCommand::AnswerDirectionQuestions(answers)).await;
+        assert!(matches!(reply, IpcResponse::Ok(_)));
+        assert_eq!(config().await.upload_only_folders, ["Videos"]);
+        assert!(!config().await.custom_sync_folders[0].upload_only);
+        let asked = questions(send(IpcCommand::GetDirectionQuestions).await);
+        assert!(asked.is_empty());
+
+        // The other default
+        send(IpcCommand::SetNewFoldersUploadOnly(false)).await;
+        send(select(&[
+            "Documents",
+            "Music",
+            "Pictures",
+            "Videos",
+            "Desktop",
+        ]))
+        .await;
+        assert_eq!(config().await.upload_only_folders, ["Videos"]);
+        assert!(!config().await.new_folders_upload_only);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

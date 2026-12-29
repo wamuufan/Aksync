@@ -17,6 +17,7 @@ DESKTOP_FILE="${HOME:?}/.local/share/applications/aksync.desktop"
 CONFIG_DIR="${HOME:?}/.config/mycloud"
 CACHE_DIR="${HOME:?}/.cache/mycloud"
 STATE_DIR="${HOME:?}/.local/share/mycloud/sync_state"
+LOG_DIR="${XDG_STATE_HOME:-${HOME:?}/.local/state}/aksync"
 
 OWN_UID="$(id -u)"
 
@@ -106,6 +107,8 @@ read -r -p "Do you also want to delete local configuration, cache and sync state
 
 case "${REPLY}" in
     [yY]|[yY][eE][sS])
+        rm -f "${LOG_DIR:?}/aksync.log" "${LOG_DIR:?}/aksync.log.1"
+        rmdir "${LOG_DIR:?}" 2>/dev/null || true
         # Deleting through a live mount would delete the files in the cloud
         if is_mounted "${CACHE_RAW_MOUNT}"; then
             echo "[ERROR] ${CACHE_RAW_MOUNT} is still mounted. Nothing was deleted."

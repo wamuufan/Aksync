@@ -39,9 +39,6 @@ fn main() -> std::io::Result<()> {
     let target_triple = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=AKSYNC_TARGET_TRIPLE={target_triple}");
 
-    let build_profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
-    println!("cargo:rustc-env=AKSYNC_BUILD_PROFILE={build_profile}");
-
     tauri_build::build();
     Ok(())
 }

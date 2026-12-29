@@ -1,0 +1,205 @@
+/* Native look for plain HTML controls on Plasma (Breeze) and GNOME (libadwaita).
+ *
+ * WebKitGTK paints every control without an own background light gray or white, also in a dark
+ * theme. Therefore ALL controls are styled here by element, not by class. `:where()` keeps the
+ * specificity at zero: any class of the app wins without `!important`.
+ * The colors come from `ui_theme.rs` as custom properties on the root element. */
+
+:root {
+    --radius: 5px;
+    --control-border: color-mix(in srgb, var(--button-text) 22%, var(--button-bg));
+    --separator: color-mix(in srgb, var(--text) 14%, transparent);
+    --button-hover: color-mix(in srgb, var(--accent) 16%, var(--button-bg));
+    --button-active: color-mix(in srgb, var(--accent) 32%, var(--button-bg));
+    --row-hover: color-mix(in srgb, var(--text) 7%, transparent);
+    --row-selected: color-mix(in srgb, var(--selection) 40%, transparent);
+}
+:root[data-desktop="gnome"] {
+    --radius: 9px;
+    --control-border: transparent;
+    --button-hover: color-mix(in srgb, var(--button-text) 6%, var(--button-bg));
+    --button-active: color-mix(in srgb, var(--button-text) 18%, var(--button-bg));
+}
+
+*, ::before, ::after { box-sizing: border-box; }
+html { background: var(--window-bg, transparent); color: var(--text); font: var(--font-size)/1.45 var(--font); }
+:where(code, kbd, samp, pre) { font: var(--font-mono-size)/1.45 var(--font-mono); }
+body { margin: 0; }
+::selection { background: var(--selection); color: var(--on-selection); }
+
+/* Buttons, and everything that looks like one */
+:where(button, select, input:is([type="button"], [type="submit"], [type="reset"])),
+::file-selector-button {
+    appearance: none;
+    -webkit-appearance: none;
+    margin: 0;
+    padding: 0.35rem 0.9rem;
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius);
+    background-color: var(--button-bg);
+    color: var(--button-text);
+    font: inherit;
+}
+:where(button, select, input:is([type="button"], [type="submit"], [type="reset"])):hover:where(:enabled) {
+    background-color: var(--button-hover);
+}
+:where(button, input:is([type="button"], [type="submit"], [type="reset"])):active:where(:enabled) {
+    background-color: var(--button-active);
+}
+:root[data-desktop="kde"] :where(button, select):hover:where(:enabled) { border-color: var(--accent); }
+:root[data-desktop="gnome"] :where(button) { font-weight: 600; }
+
+/* The arrow is drawn with gradients, because an SVG image cannot use the theme's colors. */
+:where(select) {
+    padding-right: 2rem;
+    background-image:
+        linear-gradient(45deg, transparent 50%, currentColor 50%),
+        linear-gradient(-45deg, transparent 50%, currentColor 50%);
+    background-position: right 1.05rem center, right 0.75rem center;
+    background-size: 0.3rem 0.3rem;
+    background-repeat: no-repeat;
+}
+:where(option, optgroup) { background-color: var(--view-bg); color: var(--view-text); }
+
+/* Variants: at most one .primary per view */
+button.primary, button.primary:enabled:hover, button.primary:enabled:active {
+    background-color: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+}
+button.danger, button.danger:enabled:hover, button.danger:enabled:active {
+    background-color: var(--danger);
+    border-color: var(--danger);
+    color: var(--on-danger);
+}
+button:is(.primary, .danger):enabled:hover { filter: brightness(1.08); }
+button:is(.primary, .danger):enabled:active { filter: brightness(0.92); }
+button.flat { background-color: transparent; border-color: transparent; color: var(--text); }
+button.flat:enabled:hover { background-color: var(--row-hover); }
+
+/* Text fields */
+:where(textarea, input:not([type="button"], [type="submit"], [type="reset"], [type="checkbox"],
+    [type="radio"], [type="range"], [type="color"], [type="file"], [type="image"])) {
+    appearance: none;
+    -webkit-appearance: none;
+    margin: 0;
+    padding: 0.35rem 0.6rem;
+    border: 1px solid color-mix(in srgb, var(--text) 25%, transparent);
+    border-radius: var(--radius);
+    background-color: var(--view-bg);
+    color: var(--view-text);
+    font: inherit;
+}
+::placeholder { color: var(--text-muted); opacity: 1; }
+
+/* Checkbox, radio button and switch (<input type="checkbox" role="switch">) */
+:where(input:is([type="checkbox"], [type="radio"])) {
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-grid;
+    place-content: center;
+    flex: none;
+    width: 1.15rem;
+    height: 1.15rem;
+    margin: 0;
+    vertical-align: middle;
+    border: 1px solid color-mix(in srgb, var(--text) 45%, transparent);
+    border-radius: 4px;
+    background-color: var(--view-bg);
+    color: var(--on-accent);
+}
+:where(input[type="radio"]) { border-radius: 50%; }
+:where(input:is([type="checkbox"], [type="radio"])):checked,
+:where(input[type="checkbox"]):indeterminate { background-color: var(--accent); border-color: var(--accent); }
+:where(input[type="checkbox"]:not([role="switch"])):checked::before {
+    content: "";
+    width: 0.32rem;
+    height: 0.62rem;
+    margin-top: -0.12rem;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+:where(input[type="checkbox"]):indeterminate::before { content: ""; width: 0.6rem; height: 2px; background: currentColor; }
+:where(input[type="radio"]):checked::before {
+    content: "";
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 50%;
+    background: currentColor;
+}
+:where(input[role="switch"]) {
+    place-content: center start;
+    width: 2.5rem;
+    height: 1.4rem;
+    padding: 0 0.15rem;
+    border-radius: 1rem;
+    background-color: color-mix(in srgb, var(--text) 18%, var(--window-bg));
+}
+:where(input[role="switch"])::before {
+    content: "";
+    width: 1rem;
+    height: 1rem;
+    border-radius: 50%;
+    background: var(--text);
+    transition: translate 0.12s;
+}
+:where(input[role="switch"]):checked::before { translate: 1.1rem 0; background: var(--on-accent); }
+
+/* Slider and progress bar */
+:where(input[type="range"]) {
+    appearance: none;
+    -webkit-appearance: none;
+    height: 1.2rem;
+    margin: 0;
+    background: transparent;
+}
+input[type="range"]::-webkit-slider-runnable-track {
+    height: 0.35rem;
+    border-radius: 1rem;
+    background: color-mix(in srgb, var(--text) 22%, transparent);
+}
+input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 1.1rem;
+    height: 1.1rem;
+    margin-top: -0.375rem;
+    border-radius: 50%;
+    background: var(--accent);
+}
+:where(progress) {
+    appearance: none;
+    -webkit-appearance: none;
+    height: 0.4rem;
+    border: 0;
+    border-radius: 1rem;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--text) 18%, transparent);
+}
+progress::-webkit-progress-bar { background: transparent; }
+progress::-webkit-progress-value { background: var(--accent); border-radius: 1rem; }
+
+/* States shared by all controls */
+:where(button, input, select, textarea):disabled { opacity: 0.5; }
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+:where(a) { color: var(--link); }
+:where(dialog) {
+    border: 1px solid var(--separator);
+    border-radius: calc(var(--radius) + 3px);
+    background-color: var(--window-bg);
+    color: var(--text);
+}
+dialog::backdrop { background: rgb(0 0 0 / 0.45); }
+:where(hr) { width: 100%; border: 0; border-top: 1px solid var(--separator); }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--text) 30%, transparent) content-box;
+}
+::-webkit-scrollbar-corner, ::-webkit-scrollbar-track { background: transparent; }

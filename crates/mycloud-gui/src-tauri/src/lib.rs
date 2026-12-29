@@ -6,13 +6,16 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager,
+    window::Color,
+    Emitter, Manager, WebviewUrl, WebviewWindowBuilder,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tracing::info;
 
 mod single_instance;
+
+const TRAY_ID: &str = "main-tray";
 
 /// High-level synchronization states matching mycloud-daemon
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -159,6 +162,21 @@ pub struct CustomSyncFolder {
     pub upload_only: bool,
 }
 
+/// A new folder that the vault already has files of
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectionQuestion {
+    pub scope: String,
+    pub folder: String,
+}
+
+/// Whether the files that the vault has of a new folder are wanted here
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectionAnswer {
+    pub scope: String,
+    pub folder: String,
+    pub download: bool,
+}
+
 /// Custom Google Drive API credentials for rclone
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -175,6 +193,46 @@ pub struct StorageSafetySettingsPayload {
     pub trash_retention_days: u32,
     pub trash_max_size_mb: u64,
     pub max_delete_threshold: u32,
+}
+
+/// Settings and use of the old versions in the vault Trash
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionSettings {
+    pub is_enabled: bool,
+    pub retention_days: u32,
+    pub max_size_mb: u64,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    /// `None` while nobody has asked the cloud
+    pub is_supported: Option<bool>,
+}
+
+/// The settings of one folder. `None`: the general setting applies
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FolderSettings {
+    pub sync_hidden_files: Option<bool>,
+    pub max_delete_threshold: Option<u32>,
+    pub trash_retention_days: Option<u32>,
+    pub trash_max_size_mb: Option<u64>,
+    pub keep_versions: Option<bool>,
+    pub version_retention_days: Option<u32>,
+    pub version_max_size_mb: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderSettingsEntry {
+    pub scope: String,
+    pub folder: String,
+    #[serde(flatten)]
+    pub settings: FolderSettings,
+}
+
+/// The general settings and those that single folders have of their own
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AllFolderSettings {
+    pub general: FolderSettings,
+    pub folders: Vec<FolderSettingsEntry>,
 }
 
 /// Vault Trash usage statistics payload
@@ -194,6 +252,41 @@ pub enum SyncActivityKind {
     DeletedLocal,
     Conflict,
     Blocked,
+    ReplacedInVault,
+    ReplacedLocal,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    Running,
+    Waiting,
+    Retrying,
+    Confirming,
+}
+
+/// One file that is being transferred or waits for it
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferItem {
+    /// Path in the vault
+    pub path: String,
+    pub state: TransferState,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub percent: Option<u8>,
+}
+
+/// The first files of a list, and how many there are
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferList {
+    pub total: u64,
+    pub items: Vec<TransferItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Transfers {
+    pub uploads: TransferList,
+    pub downloads: TransferList,
 }
 
 /// Single synchronization activity entry returned from daemon IPC
@@ -226,13 +319,11 @@ pub struct NetworkSettingsPayload {
 pub struct AboutInfoPayload {
     pub app_name: String,
     pub version: String,
-    pub authors: String,
     pub license: String,
     pub repository_url: String,
     pub rustc_version: String,
     pub build_timestamp: String,
     pub target_triple: String,
-    pub build_profile: String,
     pub tech_stack: String,
 }
 
@@ -253,13 +344,18 @@ pub enum DaemonIpcResponse {
     Status(DaemonStatusPayload),
     SetupStatus(SetupStatusPayload),
     TransferStats(TransferStats),
+    Transfers(Transfers),
     SyncFolders(Vec<SyncFolderInfo>),
     CustomSyncFolders(Vec<CustomSyncFolder>),
+    NewFoldersUploadOnly(bool),
+    DirectionQuestions(Vec<DirectionQuestion>),
     SyncHiddenFiles(bool),
     DriveApiCredentials(DriveApiCredentialsPayload),
     StorageSafetySettings(StorageSafetySettingsPayload),
     NetworkSettings(NetworkSettingsPayload),
     TrashStats(TrashStatsPayload),
+    VersionSettings(VersionSettings),
+    FolderSettings(AllFolderSettings),
     SyncActivity(Vec<SyncActivityEntry>),
     SyncDetails(SyncDetailsPayload),
     CloudProviderStatus(CloudProviderStatusPayload),
@@ -275,22 +371,6 @@ pub struct TransferStats {
     pub download_speed: u64, // Bytes per second
     pub storage_used: u64,   // Bytes used
     pub storage_total: u64,  // Total quota bytes (e.g. 100 GB)
-}
-
-/// Dynamic system desktop theme & color palette info extracted from KDE Plasma / GTK themes
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SystemThemeInfo {
-    pub desktop_env: String,
-    pub theme_name: String,
-    pub is_dark: bool,
-    pub accent_color: String,
-    pub window_bg: String,
-    pub view_bg: String,
-    pub card_bg: String,
-    pub text_primary: String,
-    pub text_secondary: String,
-    pub border_color: String,
-    pub is_fallback: bool,
 }
 
 /// Translated labels for the system tray context menu.
@@ -1257,6 +1337,167 @@ pub mod commands {
         }
     }
 
+    /// Sends a command to the daemon and returns its answer, with an error answer as `Err`
+    async fn ask_daemon(
+        state: &GuiState,
+        command: &serde_json::Value,
+    ) -> Result<DaemonIpcResponse, String> {
+        let raw_json = state
+            .query_daemon(&command.to_string())
+            .await
+            .map_err(|e| format!("Failed to contact daemon: {e}"))?;
+        match serde_json::from_str(&raw_json).map_err(|e| format!("JSON parse error: {e}"))? {
+            DaemonIpcResponse::Err(e) => Err(e),
+            reply => Ok(reply),
+        }
+    }
+
+    fn unexpected_reply<T>() -> Result<T, String> {
+        Err("Unexpected response type from daemon".to_string())
+    }
+
+    /// Returns whether newly added folders are only uploaded
+    #[tauri::command]
+    pub async fn get_new_folders_upload_only(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<bool, String> {
+        let command = serde_json::json!({ "cmd": "GetNewFoldersUploadOnly" });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::NewFoldersUploadOnly(upload_only) => Ok(upload_only),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Chooses the direction of folders that are added from now on
+    #[tauri::command]
+    pub async fn set_new_folders_upload_only(
+        upload_only: bool,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<bool, String> {
+        let command = serde_json::json!({ "cmd": "SetNewFoldersUploadOnly", "data": upload_only });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::NewFoldersUploadOnly(upload_only) => Ok(upload_only),
+            _ => unexpected_reply(),
+        }
+    }
+
+    async fn ask_about_versions(
+        state: &GuiState,
+        command: &serde_json::Value,
+    ) -> Result<VersionSettings, String> {
+        match ask_daemon(state, command).await? {
+            DaemonIpcResponse::VersionSettings(settings) => Ok(settings),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Returns how old versions are kept and how many there are
+    #[tauri::command]
+    pub async fn get_version_settings(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<VersionSettings, String> {
+        ask_about_versions(&state, &serde_json::json!({ "cmd": "GetVersionSettings" })).await
+    }
+
+    #[tauri::command]
+    pub async fn set_version_settings(
+        is_enabled: bool,
+        retention_days: u32,
+        max_size_mb: u64,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<VersionSettings, String> {
+        let command = serde_json::json!({
+            "cmd": "SetVersionSettings",
+            "data": {
+                "is_enabled": is_enabled,
+                "retention_days": retention_days,
+                "max_size_mb": max_size_mb,
+            }
+        });
+        ask_about_versions(&state, &command).await
+    }
+
+    /// Deletes all old versions for good and returns what is left
+    #[tauri::command]
+    pub async fn delete_old_versions(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<VersionSettings, String> {
+        ask_about_versions(&state, &serde_json::json!({ "cmd": "DeleteOldVersions" })).await
+    }
+
+    async fn ask_about_folder_settings(
+        state: &GuiState,
+        command: &serde_json::Value,
+    ) -> Result<AllFolderSettings, String> {
+        match ask_daemon(state, command).await? {
+            DaemonIpcResponse::FolderSettings(settings) => Ok(settings),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Returns the settings that single folders have of their own, and the general ones
+    #[tauri::command]
+    pub async fn get_folder_settings(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<AllFolderSettings, String> {
+        let command = serde_json::json!({ "cmd": "GetFolderSettings" });
+        ask_about_folder_settings(&state, &command).await
+    }
+
+    /// Replaces all settings of one folder
+    #[tauri::command]
+    pub async fn set_folder_settings(
+        scope: String,
+        folder: String,
+        settings: FolderSettings,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<AllFolderSettings, String> {
+        let entry = FolderSettingsEntry {
+            scope,
+            folder,
+            settings,
+        };
+        let command = serde_json::json!({ "cmd": "SetFolderSettings", "data": entry });
+        ask_about_folder_settings(&state, &command).await
+    }
+
+    /// Returns the files that are being transferred now or wait for it
+    #[tauri::command]
+    pub async fn get_transfers(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<Transfers, String> {
+        let command = serde_json::json!({ "cmd": "GetTransfers" });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::Transfers(transfers) => Ok(transfers),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Returns the new folders that the vault already has files of
+    #[tauri::command]
+    pub async fn get_direction_questions(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<Vec<DirectionQuestion>, String> {
+        let command = serde_json::json!({ "cmd": "GetDirectionQuestions" });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::DirectionQuestions(questions) => Ok(questions),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Decides for all these folders at once
+    #[tauri::command]
+    pub async fn answer_direction_questions(
+        answers: Vec<DirectionAnswer>,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<(), String> {
+        let command = serde_json::json!({ "cmd": "AnswerDirectionQuestions", "data": answers });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::Ok(_) => Ok(()),
+            _ => unexpected_reply(),
+        }
+    }
+
     async fn try_folder_picker(bin: &str, args: &[&str]) -> Result<Option<Option<String>>, String> {
         match tokio::process::Command::new(bin).args(args).output().await {
             Ok(output) => {
@@ -1650,13 +1891,11 @@ pub mod commands {
         AboutInfoPayload {
             app_name: "AkSync".to_string(),
             version: env!("CARGO_PKG_VERSION_MAJOR").to_string(),
-            authors: "Akcali & AkSync Contributors".to_string(),
             license: "BSD-2-Clause".to_string(),
             repository_url: "https://github.com/wamuufan/Aksync".to_string(),
             rustc_version: env!("AKSYNC_RUSTC_VERSION").to_string(),
             build_timestamp: env!("AKSYNC_BUILD_TIMESTAMP").to_string(),
             target_triple: env!("AKSYNC_TARGET_TRIPLE").to_string(),
-            build_profile: env!("AKSYNC_BUILD_PROFILE").to_string(),
             tech_stack: "Rust • Tauri v2 • Leptos 0.6 (WASM) • fuser • XChaCha20-Poly1305 + Argon2id (AKS3) • rclone VFS".to_string(),
         }
     }
@@ -1752,493 +1991,6 @@ pub mod commands {
     pub fn open_external_url(url: String) -> Result<(), String> {
         let validated = validate_external_url(&url)?;
         spawn_detached("xdg-open", &validated).map_err(|e| format!("Failed to open URL: {e}"))
-    }
-
-    fn parse_rgb_to_hex(val: &str) -> Option<String> {
-        let clean = val.trim();
-        if clean.starts_with('#') {
-            return Some(clean.to_string());
-        }
-        let parts: Vec<&str> = clean.split(',').collect();
-        if parts.len() == 3 {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                parts[0].trim().parse::<u8>(),
-                parts[1].trim().parse::<u8>(),
-                parts[2].trim().parse::<u8>(),
-            ) {
-                return Some(format!("#{:02x}{:02x}{:02x}", r, g, b));
-            }
-        }
-        None
-    }
-
-    fn rgb_luminance(val: &str) -> Option<f32> {
-        let clean = val.trim();
-        let parts: Vec<&str> = clean.split(',').collect();
-        if parts.len() == 3 {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                parts[0].trim().parse::<f32>(),
-                parts[1].trim().parse::<f32>(),
-                parts[2].trim().parse::<f32>(),
-            ) {
-                return Some(0.299 * r + 0.587 * g + 0.114 * b);
-            }
-        }
-        None
-    }
-
-    fn detect_kde_theme(home: &str) -> Option<SystemThemeInfo> {
-        let kdeglobals_path = std::path::Path::new(home).join(".config/kdeglobals");
-        let content = std::fs::read_to_string(kdeglobals_path).ok()?;
-
-        let mut current_section = String::new();
-        let mut color_scheme = String::new();
-        let mut look_and_feel = String::new();
-        let mut accent_color = None;
-        let mut window_bg = None;
-        let mut window_fg = None;
-        let mut view_bg = None;
-        let mut button_bg = None;
-        let mut selection_bg = None;
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                current_section = trimmed[1..trimmed.len() - 1].to_string();
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim();
-                let val = v.trim();
-                match (current_section.as_str(), key) {
-                    ("General", "ColorScheme") => color_scheme = val.to_string(),
-                    ("General", "AccentColor") => accent_color = parse_rgb_to_hex(val),
-                    ("KDE", "LookAndFeelPackage") => look_and_feel = val.to_string(),
-                    ("Colors:Window", "BackgroundNormal") => window_bg = Some(val.to_string()),
-                    ("Colors:Window", "ForegroundNormal") => window_fg = Some(val.to_string()),
-                    ("Colors:View", "BackgroundNormal") => view_bg = Some(val.to_string()),
-                    ("Colors:Button", "BackgroundNormal") => button_bg = Some(val.to_string()),
-                    ("Colors:Selection", "BackgroundNormal") => {
-                        selection_bg = Some(val.to_string())
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // If color scheme was named, also check if there is a .colors file in color-schemes directories
-        let scheme_name = if !color_scheme.is_empty() {
-            color_scheme.clone()
-        } else if !look_and_feel.is_empty() {
-            look_and_feel
-                .replace("org.kde.", "")
-                .replace(".desktop", "")
-        } else {
-            String::new()
-        };
-
-        if (window_bg.is_none() || selection_bg.is_none()) && !scheme_name.is_empty() {
-            let scheme_paths = [
-                format!("{home}/.local/share/color-schemes/{scheme_name}.colors"),
-                format!("/usr/share/color-schemes/{scheme_name}.colors"),
-                format!("/usr/share/color-schemes/{scheme_name}Dark.colors"),
-                "/usr/share/color-schemes/BreezeDark.colors".to_string(),
-                "/usr/share/color-schemes/BreezeLight.colors".to_string(),
-            ];
-            for path in &scheme_paths {
-                if let Ok(scheme_content) = std::fs::read_to_string(path) {
-                    let mut sec = String::new();
-                    for l in scheme_content.lines() {
-                        let t = l.trim();
-                        if t.starts_with('[') && t.ends_with(']') {
-                            sec = t[1..t.len() - 1].to_string();
-                            continue;
-                        }
-                        if let Some((k, v)) = t.split_once('=') {
-                            let key = k.trim();
-                            let val = v.trim();
-                            match (sec.as_str(), key) {
-                                ("Colors:Window", "BackgroundNormal") if window_bg.is_none() => {
-                                    window_bg = Some(val.to_string())
-                                }
-                                ("Colors:Window", "ForegroundNormal") if window_fg.is_none() => {
-                                    window_fg = Some(val.to_string())
-                                }
-                                ("Colors:View", "BackgroundNormal") if view_bg.is_none() => {
-                                    view_bg = Some(val.to_string())
-                                }
-                                ("Colors:Button", "BackgroundNormal") if button_bg.is_none() => {
-                                    button_bg = Some(val.to_string())
-                                }
-                                ("Colors:Selection", "BackgroundNormal")
-                                    if selection_bg.is_none() =>
-                                {
-                                    selection_bg = Some(val.to_string())
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        // Check dark mode
-        let mut is_dark = scheme_name.to_lowercase().contains("dark")
-            || look_and_feel.to_lowercase().contains("dark");
-
-        if let Some(ref w_bg) = window_bg {
-            if let Some(lum) = rgb_luminance(w_bg) {
-                is_dark = lum < 128.0;
-            }
-        }
-
-        let final_accent = accent_color
-            .or_else(|| selection_bg.as_deref().and_then(parse_rgb_to_hex))
-            .unwrap_or_else(|| {
-                if is_dark {
-                    "#3daee9".to_string()
-                } else {
-                    "#1d99f3".to_string()
-                }
-            }); // Breeze Blue
-
-        let final_window_bg = window_bg
-            .as_deref()
-            .and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| {
-                if is_dark {
-                    "#232629".to_string()
-                } else {
-                    "#eff0f1".to_string()
-                }
-            });
-
-        let final_view_bg = view_bg
-            .as_deref()
-            .and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| {
-                if is_dark {
-                    "#1b1e20".to_string()
-                } else {
-                    "#fcfcfc".to_string()
-                }
-            });
-
-        let final_card_bg = button_bg
-            .as_deref()
-            .and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| {
-                if is_dark {
-                    "#31363b".to_string()
-                } else {
-                    "#ffffff".to_string()
-                }
-            });
-
-        let final_text = window_fg
-            .as_deref()
-            .and_then(parse_rgb_to_hex)
-            .unwrap_or_else(|| {
-                if is_dark {
-                    "#eff0f1".to_string()
-                } else {
-                    "#232629".to_string()
-                }
-            });
-
-        let final_text_sec = if is_dark {
-            "#bdc3c7".to_string()
-        } else {
-            "#6e747b".to_string()
-        };
-        let border = if is_dark {
-            "rgba(255, 255, 255, 0.12)".to_string()
-        } else {
-            "rgba(0, 0, 0, 0.12)".to_string()
-        };
-
-        let display_name = if !color_scheme.is_empty() {
-            format!("KDE Plasma ({color_scheme})")
-        } else if is_dark {
-            "KDE Plasma (Breeze Dark)".to_string()
-        } else {
-            "KDE Plasma (Breeze)".to_string()
-        };
-
-        Some(SystemThemeInfo {
-            desktop_env: "KDE Plasma".to_string(),
-            theme_name: display_name,
-            is_dark,
-            accent_color: final_accent,
-            window_bg: final_window_bg,
-            view_bg: final_view_bg,
-            card_bg: final_card_bg,
-            text_primary: final_text,
-            text_secondary: final_text_sec,
-            border_color: border,
-            is_fallback: false,
-        })
-    }
-
-    fn detect_gtk_theme(home: &str) -> Option<SystemThemeInfo> {
-        let mut theme_name = String::new();
-        let mut prefer_dark = false;
-
-        for ini_path in &[
-            format!("{home}/.config/gtk-3.0/settings.ini"),
-            format!("{home}/.config/gtk-4.0/settings.ini"),
-        ] {
-            if let Ok(content) = std::fs::read_to_string(ini_path) {
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if let Some((k, v)) = trimmed.split_once('=') {
-                        match k.trim() {
-                            "gtk-theme-name" if theme_name.is_empty() => {
-                                theme_name = v.trim().to_string()
-                            }
-                            "gtk-application-prefer-dark-theme" => {
-                                prefer_dark =
-                                    v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        if theme_name.is_empty() {
-            if let Ok(out) = std::process::Command::new("gsettings")
-                .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
-                .output()
-            {
-                let s = String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .trim_matches('\'')
-                    .to_string();
-                if !s.is_empty() && !s.contains("No such") {
-                    theme_name = s;
-                }
-            }
-        }
-
-        if let Ok(out) = std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-            .output()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if s.contains("prefer-dark") {
-                prefer_dark = true;
-            }
-        }
-
-        if theme_name.is_empty() && !prefer_dark {
-            return None;
-        }
-
-        let is_dark = prefer_dark || theme_name.to_lowercase().contains("dark");
-
-        let mut bg_color = None;
-        let mut sel_color = None;
-        let mut fg_color = None;
-
-        if !theme_name.is_empty() {
-            for base in &[
-                format!("{home}/.themes/{theme_name}/gtk-3.0/gtk.css"),
-                format!("{home}/.local/share/themes/{theme_name}/gtk-3.0/gtk.css"),
-                format!("/usr/share/themes/{theme_name}/gtk-3.0/gtk.css"),
-            ] {
-                if let Ok(css) = std::fs::read_to_string(base) {
-                    for line in css.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("@define-color theme_bg_color") {
-                            if let Some(color) = trimmed.split_whitespace().nth(2) {
-                                bg_color = Some(color.trim_end_matches(';').to_string());
-                            }
-                        } else if trimmed.starts_with("@define-color theme_selected_bg_color") {
-                            if let Some(color) = trimmed.split_whitespace().nth(2) {
-                                sel_color = Some(color.trim_end_matches(';').to_string());
-                            }
-                        } else if trimmed.starts_with("@define-color theme_fg_color") {
-                            if let Some(color) = trimmed.split_whitespace().nth(2) {
-                                fg_color = Some(color.trim_end_matches(';').to_string());
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        let accent = sel_color.unwrap_or_else(|| {
-            if is_dark {
-                "#3584e4".to_string()
-            } else {
-                "#1c71d8".to_string()
-            }
-        });
-        let win_bg = bg_color.unwrap_or_else(|| {
-            if is_dark {
-                "#242424".to_string()
-            } else {
-                "#fafafa".to_string()
-            }
-        });
-        let card_bg = if is_dark {
-            "#303030".to_string()
-        } else {
-            "#ffffff".to_string()
-        };
-        let view_bg = if is_dark {
-            "#1e1e1e".to_string()
-        } else {
-            "#f0f0f0".to_string()
-        };
-        let text = fg_color.unwrap_or_else(|| {
-            if is_dark {
-                "#ffffff".to_string()
-            } else {
-                "#1e1e1e".to_string()
-            }
-        });
-        let text_sec = if is_dark {
-            "#a0a0a0".to_string()
-        } else {
-            "#5e5e5e".to_string()
-        };
-        let border = if is_dark {
-            "rgba(255, 255, 255, 0.08)".to_string()
-        } else {
-            "rgba(0, 0, 0, 0.08)".to_string()
-        };
-
-        Some(SystemThemeInfo {
-            desktop_env: "GNOME / GTK".to_string(),
-            theme_name: if theme_name.is_empty() {
-                "Adwaita".to_string()
-            } else {
-                theme_name
-            },
-            is_dark,
-            accent_color: accent,
-            window_bg: win_bg,
-            view_bg,
-            card_bg,
-            text_primary: text,
-            text_secondary: text_sec,
-            border_color: border,
-            is_fallback: false,
-        })
-    }
-
-    /// Synchronously inspects the Linux desktop environment (KDE Plasma, GNOME, or FreeDesktop portal)
-    /// to extract the exact system theme color palette.
-    pub fn detect_system_theme_info_sync() -> SystemThemeInfo {
-        let desktop_raw = std::env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .to_uppercase();
-        let home = std::env::var("HOME").unwrap_or_default();
-
-        let is_kde = desktop_raw.contains("KDE")
-            || desktop_raw.contains("PLASMA")
-            || std::env::var("KDE_FULL_SESSION").is_ok();
-
-        // 1. If KDE Plasma, extract colors directly from KDE configs
-        if is_kde {
-            if let Some(kde_info) = detect_kde_theme(&home) {
-                return kde_info;
-            }
-        }
-
-        // 2. Try GTK theme inspection
-        if let Some(gtk_info) = detect_gtk_theme(&home) {
-            return gtk_info;
-        }
-
-        // 3. Fallback: FreeDesktop Portal query via gdbus
-        let mut is_dark = true;
-        if let Ok(output) = std::process::Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.freedesktop.portal.Desktop",
-                "--object-path",
-                "/org/freedesktop/portal/desktop",
-                "--method",
-                "org.freedesktop.portal.Settings.Read",
-                "org.freedesktop.appearance",
-                "color-scheme",
-            ])
-            .output()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains("uint32 1") {
-                is_dark = true;
-            } else if stdout.contains("uint32 2") || stdout.contains("uint32 0") {
-                is_dark = false;
-            }
-        }
-
-        SystemThemeInfo {
-            desktop_env: if desktop_raw.is_empty() {
-                "Standard Desktop".to_string()
-            } else {
-                desktop_raw
-            },
-            theme_name: if is_dark {
-                "Default Dark (Fallback)".to_string()
-            } else {
-                "Default Light (Fallback)".to_string()
-            },
-            is_dark,
-            accent_color: if is_dark {
-                "#3daee9".to_string()
-            } else {
-                "#1d99f3".to_string()
-            },
-            window_bg: if is_dark {
-                "#232629".to_string()
-            } else {
-                "#eff0f1".to_string()
-            },
-            view_bg: if is_dark {
-                "#1b1e20".to_string()
-            } else {
-                "#fcfcfc".to_string()
-            },
-            card_bg: if is_dark {
-                "#31363b".to_string()
-            } else {
-                "#ffffff".to_string()
-            },
-            text_primary: if is_dark {
-                "#eff0f1".to_string()
-            } else {
-                "#232629".to_string()
-            },
-            text_secondary: if is_dark {
-                "#bdc3c7".to_string()
-            } else {
-                "#6e747b".to_string()
-            },
-            border_color: if is_dark {
-                "rgba(255, 255, 255, 0.12)".to_string()
-            } else {
-                "rgba(0, 0, 0, 0.12)".to_string()
-            },
-            is_fallback: true,
-        }
-    }
-
-    /// Dynamically inspects the Linux desktop environment off the main UI thread.
-    #[tauri::command]
-    pub async fn get_system_theme_info() -> Result<SystemThemeInfo, String> {
-        tokio::task::spawn_blocking(detect_system_theme_info_sync)
-            .await
-            .map_err(|e| format!("Failed to detect system theme: {e}"))
     }
 }
 
@@ -2504,6 +2256,47 @@ pub fn generate_cloud_sync_icon(is_dark: bool) -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, 24, 24)
 }
 
+fn tray_icon(is_dark: bool) -> tauri::image::Image<'static> {
+    find_system_cloud_icon(is_dark).unwrap_or_else(|| generate_cloud_sync_icon(is_dark))
+}
+
+/// Opens the window in the colors of the desktop. Both the background and the script keep the first frame from
+/// flashing white.
+fn create_main_window(
+    app: &tauri::App,
+    theme: &mycloud_theme::SystemTheme,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = serde_json::to_string(theme)?;
+    let background = theme.palette.window;
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+        .title("AkSync")
+        .inner_size(860.0, 580.0)
+        .min_inner_size(740.0, 500.0)
+        .background_color(Color(background.0, background.1, background.2, 255))
+        .initialization_script(format!("window.__SYSTEM_THEME__ = {json};"))
+        .build()?;
+    Ok(())
+}
+
+/// Tells the interface and the tray about changes of the desktop's look. Must be called on the main thread.
+fn follow_system_theme(app: tauri::AppHandle, is_dark: bool) {
+    let was_dark = std::cell::Cell::new(is_dark);
+    let watch = mycloud_theme::detect::watch(move |theme| {
+        if was_dark.replace(theme.is_dark) != theme.is_dark {
+            if let Some(tray) = app.tray_by_id(TRAY_ID) {
+                if let Err(e) = tray.set_icon(Some(tray_icon(theme.is_dark))) {
+                    tracing::warn!("Failed to change the tray icon: {e}");
+                }
+            }
+        }
+        if let Err(e) = app.emit("system-theme-changed", theme) {
+            tracing::warn!("Failed to report the new theme: {e}");
+        }
+    });
+    // The watchers are bound to this thread and are needed until the program ends
+    std::mem::forget(watch);
+}
+
 fn show_main_window(app: &tauri::AppHandle) -> bool {
     let state: tauri::State<'_, Arc<GuiState>> = app.state();
     let Some(window) = app
@@ -2538,7 +2331,13 @@ fn show_main_window_on_main_thread(app: &tauri::AppHandle) -> bool {
 // ----------------- Application Entrypoint -----------------
 
 pub fn run() {
-    tracing_subscriber::fmt::init();
+    // Warnings and errors go to the log file of the launcher
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,fuser=error"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .init();
     info!("Starting AkSync GUI with System Tray");
 
     let instance_guard = match single_instance::acquire_or_notify(
@@ -2560,6 +2359,9 @@ pub fn run() {
         .setup({
             let gui_state = Arc::clone(&gui_state);
             move |app| {
+                let system_theme = mycloud_theme::detect::detect();
+                create_main_window(app, &system_theme)?;
+
                 // Build Tray Context Menu
                 let is_initially_visible = app
                     .get_webview_window("main")
@@ -2636,12 +2438,8 @@ pub fn run() {
                 )?;
 
                 // Setup System Tray with system cloud/sync icon
-                let sys_theme = commands::detect_system_theme_info_sync();
-                let tray_icon = find_system_cloud_icon(sys_theme.is_dark)
-                    .unwrap_or_else(|| generate_cloud_sync_icon(sys_theme.is_dark));
-
-                let _tray = TrayIconBuilder::with_id("main-tray")
-                    .icon(tray_icon)
+                let _tray = TrayIconBuilder::with_id(TRAY_ID)
+                    .icon(tray_icon(system_theme.is_dark))
                     .menu(&menu)
                     .tooltip("AkSync")
                     .on_menu_event(|app, event| match event.id.as_ref() {
@@ -2721,6 +2519,7 @@ pub fn run() {
                     })
                     .build(app)?;
 
+                follow_system_theme(app.handle().clone(), system_theme.is_dark);
                 Ok(())
             }
         })
@@ -2743,7 +2542,6 @@ pub fn run() {
             commands::set_tray_labels,
             commands::trigger_sync,
             commands::open_cloud_folder,
-            commands::get_system_theme_info,
             commands::get_sync_folders,
             commands::set_sync_folders,
             commands::get_custom_sync_folders,
@@ -2751,6 +2549,16 @@ pub fn run() {
             commands::toggle_custom_sync_folder,
             commands::remove_custom_sync_folder,
             commands::set_upload_only,
+            commands::get_new_folders_upload_only,
+            commands::set_new_folders_upload_only,
+            commands::get_direction_questions,
+            commands::get_transfers,
+            commands::get_version_settings,
+            commands::get_folder_settings,
+            commands::set_folder_settings,
+            commands::set_version_settings,
+            commands::delete_old_versions,
+            commands::answer_direction_questions,
             commands::pick_local_folder,
             commands::get_sync_hidden_files,
             commands::set_sync_hidden_files,

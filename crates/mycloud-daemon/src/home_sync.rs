@@ -1,5 +1,7 @@
 use crate::config::CustomSyncFolder;
+use crate::folder_settings::OwnSettings;
 use crate::process::ContentId;
+use crate::versions::{kept_version, VersionPolicy};
 use mycloud_crypto::{
     is_longname_file, is_longname_sidecar, longname_sidecar_for, vault_query, CryptoEngine,
     CHUNK_OVERHEAD_V3, CHUNK_PLAIN_SIZE, HEADER_SIZE_V3,
@@ -7,7 +9,7 @@ use mycloud_crypto::{
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,8 +17,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+mod folders;
+mod keep_versions;
+mod moves;
+
+use keep_versions::OldVersion;
+
 pub const LARGE_CONFLICT_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
-pub const MAX_ACTIVITY_LOG_ENTRIES: usize = 200;
+/// Entries that are kept of uploads, of downloads, and of everything else. Each has its own limit, so that a first sync
+/// with many uploads does not push the rest out.
+pub const MAX_ACTIVITY_LOG_ENTRIES: usize = 1000;
 
 /// How many beginnings of files are read from the cloud at the same time, and how long one may take
 const CONTENT_READS_AT_ONCE: usize = 8;
@@ -110,12 +120,43 @@ const LAST_QUESTIONS_AT_ONCE: usize = 8;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncActivityKind {
+    /// The cloud has confirmed that it has the file
     Uploaded,
     Downloaded,
     Trashed,
     DeletedLocal,
     Conflict,
     Blocked,
+    /// A newer version was uploaded over one in the vault
+    ReplacedInVault,
+    /// A newer version was downloaded over a local one, which is in the desktop Trash
+    ReplacedLocal,
+}
+
+impl SyncActivityKind {
+    /// Kinds with the same number share one limit of `MAX_ACTIVITY_LOG_ENTRIES`.
+    fn history(self) -> usize {
+        match self {
+            Self::Uploaded => 0,
+            Self::Downloaded => 1,
+            Self::Trashed
+            | Self::DeletedLocal
+            | Self::Conflict
+            | Self::Blocked
+            | Self::ReplacedInVault
+            | Self::ReplacedLocal => 2,
+        }
+    }
+}
+
+/// Keeps the first `MAX_ACTIVITY_LOG_ENTRIES` entries of each history. They are the newest ones.
+fn limit_activity(entries: &mut Vec<SyncActivityEntry>) {
+    let mut counts = [0usize; 3];
+    entries.retain(|entry| {
+        let count = &mut counts[entry.kind.history()];
+        *count += 1;
+        *count <= MAX_ACTIVITY_LOG_ENTRIES
+    });
 }
 
 /// Single synchronization activity entry persisted under `<sync_state_dir>/activity_log.json`.
@@ -150,11 +191,22 @@ pub fn reset_trash_prune_throttle() {
     set_last(&LAST_TRASH_PRUNE, None);
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// The general settings, and those that single folders have instead
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncSafetyPolicy {
     pub trash_retention_days: u32,
     pub trash_max_size_mb: u64,
     pub max_delete_threshold: u32,
+    pub versions: VersionPolicy,
+    pub own: OwnSettings,
+}
+
+fn default_version_policy() -> VersionPolicy {
+    VersionPolicy {
+        is_enabled: true,
+        retention_days: 30,
+        max_size_mb: 5120,
+    }
 }
 
 impl Default for SyncSafetyPolicy {
@@ -163,6 +215,8 @@ impl Default for SyncSafetyPolicy {
             trash_retention_days: 30,
             trash_max_size_mb: 5120,
             max_delete_threshold: 100,
+            versions: default_version_policy(),
+            own: OwnSettings::default(),
         }
     }
 }
@@ -173,6 +227,17 @@ pub struct TrashStats {
     pub total_bytes: u64,
     /// Files that could not be removed when emptying the Trash
     pub failed_count: u64,
+    /// Old versions of files, which do not count above
+    pub version_count: u64,
+    pub version_bytes: u64,
+}
+
+/// What `empty_vault_trash` removes
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashPart {
+    DeletedFiles,
+    OldVersions,
 }
 
 /// Requests cancellation of any active home synchronization cycle.
@@ -660,6 +725,10 @@ pub struct PendingUpload {
     /// The last version that was confirmed before; `None` if there was no vault copy
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<VaultVersion>,
+    /// Versions of this computer between that one and this, the newest last. Each was given to rclone, and any of them
+    /// may be what the cloud has if the later uploads get lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded: Vec<VaultVersion>,
     /// Where the cloud keeps the file, relative to the vault folder there. After the vault is locked it cannot be
     /// found out any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -704,6 +773,7 @@ impl ManifestEntry {
             since_secs: current_unix_secs(),
             // Kept for every origin, because `Vault` can turn out to be wrong (see `ManifestEntry::replaced`)
             replaced: replaced.filter(|replaced| *replaced != vault),
+            superseded: Vec::new(),
             raw_path: None,
             origin,
             content: None,
@@ -791,10 +861,35 @@ impl ManifestEntry {
             .and_then(|pending| pending.replaced.as_ref())
     }
 
-    /// Returns true if the vault shows the version from before an upload that is not confirmed.
+    /// The own versions between `replaced` and this one
+    fn superseded(&self) -> &[VaultVersion] {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.origin.is_this_computer())
+            .map_or(&[], |pending| &pending.superseded)
+    }
+
+    /// Records which own versions this upload follows that the cloud has not confirmed.
+    fn follow(&mut self, before: &Self) {
+        let is_own = before.is_only_known_here() && !before.is_about_to_be_replaced();
+        let Some(pending) = self.pending.as_mut().filter(|_| is_own) else {
+            return;
+        };
+        let mut versions = before.superseded().to_vec();
+        versions.push(before.vault.clone());
+        versions.retain(|version| *version != self.vault);
+        // A file that changes in every cycle must not make the manifest grow
+        let surplus = versions.len().saturating_sub(MAX_SUPERSEDED);
+        versions.drain(..surplus);
+        pending.superseded = versions;
+    }
+
+    /// Returns true if the vault shows a version from before an upload that is not confirmed.
     fn is_vault_reverted(&self, vault: &FileEntryState) -> bool {
         self.replaced()
-            .is_some_and(|replaced| replaced.matches(vault))
+            .into_iter()
+            .chain(self.superseded())
+            .any(|replaced| replaced.matches(vault))
     }
 
     /// The version that is in the cloud for sure
@@ -809,6 +904,7 @@ impl ManifestEntry {
     fn known_versions(&self) -> Vec<KnownVersion> {
         std::iter::once(self.known_version())
             .chain(self.replaced().cloned().map(KnownVersion::from))
+            .chain(self.superseded().iter().cloned().map(KnownVersion::from))
             .collect()
     }
 
@@ -844,6 +940,7 @@ impl ManifestEntry {
         }
         let dates: Vec<i64> = std::iter::once(&self.vault)
             .chain(self.replaced())
+            .chain(self.superseded())
             .filter(|version| version.size == local.size)
             .flat_map(VaultVersion::dates)
             .collect();
@@ -903,6 +1000,12 @@ pub struct FolderSyncManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<FolderIdentity>,
     pub files: BTreeMap<String, ManifestEntry>,
+    /// Inodes of the local files, by which a renamed file is recognised
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inodes: BTreeMap<String, u64>,
+    /// `None` in a manifest of a version that did not sync folders themselves
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<folders::KnownFolders>,
 }
 
 /// Tells the folder that was synced apart from another one at the same path, for example the empty directory
@@ -927,6 +1030,8 @@ impl Default for FolderSyncManifest {
             local_root: None,
             folder: None,
             files: BTreeMap::new(),
+            inodes: BTreeMap::new(),
+            folders: None,
         }
     }
 }
@@ -934,6 +1039,7 @@ impl Default for FolderSyncManifest {
 /// Forgets what was synced so far. Without manifests the next cycle merges both sides and deletes nothing.
 pub fn reset_sync_state(target_vault_path: &Path) -> std::io::Result<()> {
     forget_suspicious_files(target_vault_path);
+    keep_versions::forget_attempts(target_vault_path);
     let entries = match std::fs::read_dir(get_sync_state_dir(target_vault_path)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -947,6 +1053,7 @@ pub fn reset_sync_state(target_vault_path: &Path) -> std::io::Result<()> {
             std::fs::remove_file(path)?;
         }
     }
+    crate::direction::look_again(target_vault_path)?;
     // What is saved next may be a new storage, for which the old manifests must never come back
     crate::config::sync_dir(&get_sync_state_dir(target_vault_path));
     Ok(())
@@ -985,17 +1092,23 @@ pub fn uploads_from_synced_folders(
     target_vault_path: &Path,
     cfg: &crate::config::DaemonConfig,
 ) -> BTreeSet<String> {
-    let home = cfg
-        .selected_sync_folders
-        .iter()
-        .map(|folder| get_manifest_path(target_vault_path, folder));
+    let home = cfg.selected_sync_folders.iter().map(|folder| {
+        (
+            FolderKey::home(folder),
+            get_manifest_path(target_vault_path, folder),
+        )
+    });
     let custom = cfg
         .custom_sync_folders
         .iter()
         .filter(|folder| folder.enabled)
-        .map(|folder| get_custom_manifest_path(target_vault_path, &folder.alias));
+        .map(|folder| {
+            let path = get_custom_manifest_path(target_vault_path, &folder.alias);
+            (FolderKey::custom(&folder.alias), path)
+        });
     let mut uploads = BTreeSet::new();
-    for path in home.chain(custom) {
+    for (folder, path) in home.chain(custom) {
+        let sync_hidden = cfg.syncs_hidden_files(&folder);
         // An unreadable manifest proves nothing
         let Ok(Some(manifest)) = read_manifest(&path) else {
             continue;
@@ -1007,7 +1120,7 @@ pub fn uploads_from_synced_folders(
             let raw_path = entry.pending.as_ref().and_then(|p| p.raw_path.as_ref());
             let is_synced = !rel_path
                 .split('/')
-                .any(|name| is_excluded_name(name, cfg.sync_hidden_files))
+                .any(|name| is_excluded_name(name, sync_hidden))
                 && std::fs::symlink_metadata(local_root.join(rel_path)).is_ok_and(|m| m.is_file());
             if let Some(raw_path) = raw_path.filter(|_| is_synced && entry.is_only_known_here()) {
                 uploads.insert(raw_path.clone());
@@ -1219,6 +1332,14 @@ pub fn load_manifest_for_folder(target_vault_path: &Path, rel_folder: &str) -> F
     FolderSyncManifest::default()
 }
 
+/// Returns true if a home folder was synced with this vault before, also if its manifest is damaged.
+pub(crate) fn has_sync_state(target_vault_path: &Path, rel_folder: &str) -> bool {
+    let manifest_path = get_manifest_path(target_vault_path, rel_folder);
+    manifest_path.exists()
+        || corrupt_manifest_path(&manifest_path).exists()
+        || get_legacy_manifest_path(target_vault_path, rel_folder).exists()
+}
+
 /// Path of the mark that a folder was selected again, next to its manifest
 fn selection_mark_path(manifest_path: &Path) -> PathBuf {
     manifest_path.with_extension("selected")
@@ -1307,7 +1428,7 @@ pub(crate) fn current_unix_secs() -> u64 {
 fn load_activity_log_unlocked(path: &Path) -> Vec<SyncActivityEntry> {
     if let Ok(content) = std::fs::read_to_string(path) {
         if let Ok(mut entries) = serde_json::from_str::<Vec<SyncActivityEntry>>(&content) {
-            entries.truncate(MAX_ACTIVITY_LOG_ENTRIES);
+            limit_activity(&mut entries);
             return entries;
         }
     }
@@ -1318,7 +1439,7 @@ fn save_activity_log_atomic(path: &Path, entries: &[SyncActivityEntry]) -> std::
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_string_pretty(entries).map_err(std::io::Error::other)?;
+    let data = serde_json::to_string(entries).map_err(std::io::Error::other)?;
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1378,7 +1499,7 @@ pub fn load_activity_log(target_vault_path: &Path) -> Vec<SyncActivityEntry> {
     load_activity_log_unlocked(&path)
 }
 
-/// Prepends new sync activity entries (newest first), caps at `MAX_ACTIVITY_LOG_ENTRIES`,
+/// Prepends new sync activity entries (newest first), caps each history at `MAX_ACTIVITY_LOG_ENTRIES`,
 /// and writes atomically with `0o600` permissions on Unix. No-ops cleanly if `new_entries` is empty.
 pub fn append_activity_entries(
     target_vault_path: &Path,
@@ -1391,22 +1512,9 @@ pub fn append_activity_entries(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = get_activity_log_path(target_vault_path);
-    let existing = load_activity_log_unlocked(&path);
-    let mut combined = Vec::with_capacity(
-        (new_entries.len().saturating_add(existing.len())).min(MAX_ACTIVITY_LOG_ENTRIES),
-    );
-    for entry in new_entries.iter().rev() {
-        if combined.len() >= MAX_ACTIVITY_LOG_ENTRIES {
-            break;
-        }
-        combined.push(entry.clone());
-    }
-    for entry in existing {
-        if combined.len() >= MAX_ACTIVITY_LOG_ENTRIES {
-            break;
-        }
-        combined.push(entry);
-    }
+    let mut combined: Vec<_> = new_entries.iter().rev().cloned().collect();
+    combined.extend(load_activity_log_unlocked(&path));
+    limit_activity(&mut combined);
     save_activity_log_atomic(&path, &combined)
 }
 
@@ -2058,6 +2166,9 @@ fn report_not_synced(
     reported
 }
 
+/// Unconfirmed versions of one file that are remembered (see `PendingUpload::superseded`)
+const MAX_SUPERSEDED: usize = 8;
+
 /// Longest list of problems or skipped files that is kept and sent; the numbers in `SyncSummary` are complete
 pub const MAX_ISSUES: usize = 100;
 /// So many cycles start early one after the other without any change of what is pending
@@ -2149,6 +2260,15 @@ impl FolderKey {
 
     pub fn custom(alias: &str) -> Self {
         Self::new("custom", alias)
+    }
+
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Relative path of a home folder or alias of a custom one
+    pub(crate) fn name(&self) -> &str {
+        &self.folder
     }
 
     fn new(scope: &str, folder: &str) -> Self {
@@ -2266,6 +2386,14 @@ impl Pending {
     }
 }
 
+/// The uploads that a manifest records as not confirmed, with their sizes
+fn pending_sizes(files: &BTreeMap<String, ManifestEntry>) -> crate::transfers::FileSizes {
+    let pending = files.iter().filter(|(_, entry)| entry.pending.is_some());
+    pending
+        .map(|(rel_path, entry)| (rel_path.clone(), entry.vault.size))
+        .collect()
+}
+
 /// The complete number of entries and the first `MAX_ISSUES` of them
 #[derive(Debug, Clone)]
 struct IssueList<C> {
@@ -2330,7 +2458,10 @@ struct CycleResults {
 
 /// What the daemon tells about the synced folders. Kept from cycle to cycle and dropped when the vault is locked.
 #[derive(Debug, Default)]
-pub struct SyncStatusBoard(std::sync::Mutex<BoardState>);
+pub struct SyncStatusBoard {
+    state: std::sync::Mutex<BoardState>,
+    transfers: std::sync::Arc<crate::transfers::TransferBoard>,
+}
 
 #[derive(Debug, Default)]
 struct BoardState {
@@ -2364,14 +2495,19 @@ impl BoardState {
 }
 
 impl SyncStatusBoard {
+    pub fn transfers(&self) -> &std::sync::Arc<crate::transfers::TransferBoard> {
+        &self.transfers
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BoardState> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Forgets everything, because the vault is locked or another one.
     pub fn clear(&self) {
+        self.transfers.clear();
         let mut state = self.lock();
         *state = BoardState {
             generation: state.generation.wrapping_add(1),
@@ -2388,6 +2524,7 @@ impl SyncStatusBoard {
 
     /// Forgets the folders that are not selected any more.
     pub fn select(&self, selection: BTreeSet<FolderKey>) {
+        self.transfers.select(&selection);
         let mut state = self.lock();
         state.folders.retain(|folder, _| selection.contains(folder));
         state.selection = Some(selection);
@@ -2979,6 +3116,75 @@ impl MountView {
             }
         }
     }
+}
+
+/// Returns true for the names of files that AkSync itself keeps beside those of the user in the cloud.
+fn is_internal_raw_name(raw_path: &str) -> bool {
+    let name = split_raw_path(raw_path).1;
+    name.starts_with(".aksync_") || name.ends_with(".name")
+}
+
+/// Paths in the vault of files that rclone knows by their encrypted ones. Names that cannot be found out are missing.
+/// Only so many unknown names are looked up, because more would not be shown anyway.
+fn plain_paths<'a>(
+    mount: &crate::process::RawMount,
+    target_vault_path: &Path,
+    raw_paths: impl Iterator<Item = &'a String>,
+) -> HashMap<String, String> {
+    let known = mount
+        .plain_names
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut lookups = 2 * crate::transfers::MAX_ITEMS;
+    raw_paths
+        .filter(|raw| !is_internal_raw_name(raw))
+        .filter_map(|raw| {
+            if let Some(plain) = known.get(raw) {
+                return Some((raw.clone(), plain.clone()));
+            }
+            lookups = lookups.checked_sub(1)?;
+            // Not worth a warning: the file may just have been renamed
+            let plain = vault_query::plain_path(target_vault_path, raw).ok()??;
+            Some((raw.clone(), plain))
+        })
+        .collect()
+}
+
+/// Everything that is on its way now or waits for it
+pub async fn current_transfers(
+    status: &SyncStatusBoard,
+    target_vault_path: &Path,
+    mount: Option<std::sync::Arc<crate::process::RawMount>>,
+) -> crate::transfers::Transfers {
+    let board = std::sync::Arc::clone(status.transfers());
+    // Without an answer the plan of the cycle is still worth showing
+    let raw = match &mount {
+        Some(mount) => mount.transfers().await.unwrap_or_default(),
+        None => crate::process::RawTransfers::default(),
+    };
+    let target_vault_path = target_vault_path.to_path_buf();
+    let merged = tokio::task::spawn_blocking(move || {
+        let all = raw.uploads.iter().chain(&raw.downloads);
+        let names = mount.map_or_else(HashMap::new, |mount| {
+            plain_paths(
+                &mount,
+                &target_vault_path,
+                all.map(|transfer| &transfer.path),
+            )
+        });
+        let translate = |transfers: Vec<crate::transfers::CloudTransfer>| {
+            let named = transfers.into_iter().filter_map(|transfer| {
+                let path = names.get(&transfer.path)?.clone();
+                Some(crate::transfers::CloudTransfer { path, ..transfer })
+            });
+            named.collect::<Vec<_>>()
+        };
+        board.merge(translate(raw.uploads), translate(raw.downloads))
+    });
+    merged.await.unwrap_or_else(|e| {
+        error!("Could not list the transfers: {e}");
+        crate::transfers::Transfers::default()
+    })
 }
 
 /// Plaintext path of a name in rclone's queue, relative to the vault root; `None` if it cannot be found out.
@@ -3887,21 +4093,24 @@ fn collect_trash_entries(trash_root: &Path) -> (Vec<(PathBuf, u64, i64)>, Vec<Pa
 pub fn compute_trash_stats(target_vault_path: &Path) -> Result<TrashStats, String> {
     let trash_root = target_vault_path.join("Trash");
     let (files, _) = collect_trash_entries(&trash_root);
-    let file_count = files.len() as u64;
-    let total_bytes = files
-        .iter()
-        .map(|(_, len, _)| *len)
-        .fold(0u64, u64::saturating_add);
-    Ok(TrashStats {
-        file_count,
-        total_bytes,
-        failed_count: 0,
-    })
+    let mut stats = TrashStats::default();
+    for (path, len, _) in files {
+        let (count, bytes) = if kept_version(&trash_root, &path, len).is_some() {
+            (&mut stats.version_count, &mut stats.version_bytes)
+        } else {
+            (&mut stats.file_count, &mut stats.total_bytes)
+        };
+        *count += 1;
+        *bytes = bytes.saturating_add(len);
+    }
+    Ok(stats)
 }
 
-/// Permanently removes all trashed files and empty subdirectories under `<target_vault_path>/Trash`.
+/// Permanently removes all deleted files or all old versions under `<target_vault_path>/Trash`, and empty
+/// subdirectories.
 pub fn empty_vault_trash(
     target_vault_path: &Path,
+    part: TrashPart,
     require_fuse_mount: bool,
 ) -> Result<TrashStats, String> {
     if require_fuse_mount {
@@ -3909,20 +4118,34 @@ pub fn empty_vault_trash(
     }
     let trash_root = target_vault_path.join("Trash");
     let (files, dirs) = collect_trash_entries(&trash_root);
-    let _index_guard = TRASH_INDEX_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = std::fs::remove_file(get_trash_index_path(target_vault_path));
+    // Old versions are not in the index
+    let _index_guard = (part == TrashPart::DeletedFiles).then(|| {
+        TRASH_INDEX_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
+    if part == TrashPart::OldVersions {
+        keep_versions::forget_attempts(target_vault_path);
+    } else {
+        // Losing the index only restarts the clock of files that could not be removed
+        let _ = std::fs::remove_file(get_trash_index_path(target_vault_path));
+    }
 
     let mut removed_count: u64 = 0;
     let mut removed_bytes: u64 = 0;
     let mut failed_count: u64 = 0;
     for (path, len, _) in files {
+        let is_version = kept_version(&trash_root, &path, len).is_some();
+        if is_version != (part == TrashPart::OldVersions) {
+            continue;
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 removed_count += 1;
                 removed_bytes = removed_bytes.saturating_add(len);
             }
+            // The usual limits were faster
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 warn!("Failed to permanently remove trash file {:?}: {}", path, e);
                 failed_count += 1;
@@ -3930,14 +4153,18 @@ pub fn empty_vault_trash(
         }
     }
 
-    for dir in dirs {
-        let _ = std::fs::remove_dir(&dir);
+    // A sync cycle may just be making a copy in an empty directory for old versions
+    let versions_dir = trash_root.join(crate::versions::VERSIONS_DIR);
+    for dir in dirs.iter().filter(|dir| !dir.starts_with(&versions_dir)) {
+        // Fails for those that are not empty
+        let _ = std::fs::remove_dir(dir);
     }
 
     Ok(TrashStats {
         file_count: removed_count,
         total_bytes: removed_bytes,
         failed_count,
+        ..TrashStats::default()
     })
 }
 
@@ -3979,15 +4206,10 @@ fn trash_index_key(trash_root: &Path, path: &Path) -> String {
 /// Enforces Trash retention age (counted from deletion) and maximum size, purging the longest-trashed files first.
 pub fn enforce_trash_policy(
     target_vault_path: &Path,
-    retention_days: u32,
-    max_size_mb: u64,
+    policy: &SyncSafetyPolicy,
     expected_vault_dev: Option<u64>,
     abort_check: &dyn Fn() -> Result<(), String>,
 ) -> Result<u64, String> {
-    if retention_days == 0 && max_size_mb == 0 {
-        return Ok(0);
-    }
-
     let trash_root = target_vault_path.join("Trash");
     match std::fs::symlink_metadata(&trash_root) {
         Ok(m) if !m.is_symlink() && m.is_dir() => {}
@@ -4001,6 +4223,42 @@ pub fn enforce_trash_policy(
     }
 
     verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
+
+    let now_secs = current_unix_secs();
+    let mut deleted_count: u64 = 0;
+    let mut kept = Vec::new();
+    let files: Vec<_> = files
+        .into_iter()
+        .filter(|(path, size, _)| {
+            if crate::versions::is_abandoned_copy(&trash_root, path, now_secs) {
+                match std::fs::remove_file(path) {
+                    Ok(()) => deleted_count += 1,
+                    Err(e) => warn!("Failed to remove an unproven old version {path:?}: {e}"),
+                }
+                return false;
+            }
+            let version = kept_version(&trash_root, path, *size);
+            let is_deleted_file = version.is_none();
+            kept.extend(version);
+            is_deleted_file
+        })
+        .collect();
+    let versions_dir = trash_root.join(crate::versions::VERSIONS_DIR);
+    let version_limits = |version: &crate::versions::KeptVersion| {
+        policy.version_limits(
+            version
+                .path
+                .strip_prefix(&versions_dir)
+                .unwrap_or(&version.path),
+        )
+    };
+    for version in crate::versions::expired(kept, version_limits, now_secs) {
+        verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
+        match std::fs::remove_file(&version.path) {
+            Ok(()) => deleted_count += 1,
+            Err(e) => warn!("Failed to purge old version {:?}: {}", version.path, e),
+        }
+    }
 
     let _index_guard = TRASH_INDEX_LOCK
         .lock()
@@ -4028,27 +4286,38 @@ pub fn enforce_trash_policy(
     save_trash_index(target_vault_path, &index);
 
     remaining.sort_by_key(|(_, _, first_seen, mtime)| (*first_seen, *mtime));
-    let max_age_secs = u64::from(retention_days).saturating_mul(86_400);
-    let max_bytes = max_size_mb.saturating_mul(1024 * 1024);
-    let mut total_bytes = remaining
-        .iter()
-        .map(|(_, len, _, _)| *len)
-        .fold(0u64, u64::saturating_add);
-    let mut deleted_count: u64 = 0;
+    let limits_of =
+        |path: &Path| policy.trash_limits(path.strip_prefix(&trash_root).unwrap_or(path));
+    let is_expired = |path: &Path, first_seen_secs: u64| {
+        let max_age_secs = u64::from(limits_of(path).retention_days) * 86_400;
+        max_age_secs > 0 && now_secs.saturating_sub(first_seen_secs) > max_age_secs
+    };
+    // Without the expired files, which go in any case and must not push out others
+    let mut totals: BTreeMap<Option<&FolderKey>, u64> = BTreeMap::new();
+    for (path, len, first_seen_secs, _) in &remaining {
+        if !is_expired(path, *first_seen_secs) {
+            let total = totals.entry(limits_of(path).counted_for).or_default();
+            *total = total.saturating_add(*len);
+        }
+    }
+    let mut deleted_from_trash: u64 = 0;
 
     for (path, len, first_seen_secs, _) in &remaining {
-        let expired =
-            retention_days > 0 && now_secs.saturating_sub(*first_seen_secs) > max_age_secs;
-        let over_quota = max_size_mb > 0 && total_bytes > max_bytes;
+        let limits = limits_of(path);
+        let expired = is_expired(path, *first_seen_secs);
+        let max_bytes = limits.max_size_mb.saturating_mul(1024 * 1024);
+        let total_bytes = totals.entry(limits.counted_for).or_default();
+        let over_quota = max_bytes > 0 && *total_bytes > max_bytes;
         if !expired && !over_quota {
-            // Sorted longest-trashed first: nothing after this one is expired either
-            break;
+            continue;
         }
         verify_vault_mount_guard(target_vault_path, expected_vault_dev, abort_check)?;
         match std::fs::remove_file(path) {
             Ok(()) => {
-                deleted_count += 1;
-                total_bytes = total_bytes.saturating_sub(*len);
+                deleted_from_trash += 1;
+                if !expired {
+                    *total_bytes = total_bytes.saturating_sub(*len);
+                }
                 index.remove(&trash_index_key(&trash_root, path));
             }
             Err(e) => {
@@ -4056,15 +4325,18 @@ pub fn enforce_trash_policy(
             }
         }
     }
-    if deleted_count > 0 {
+    if deleted_from_trash > 0 {
         save_trash_index(target_vault_path, &index);
     }
 
-    for dir in dirs {
-        let _ = std::fs::remove_dir(&dir);
+    // A sync cycle may just be making a copy in an empty directory for old versions
+    let versions_dir = trash_root.join(crate::versions::VERSIONS_DIR);
+    for dir in dirs.iter().filter(|dir| !dir.starts_with(&versions_dir)) {
+        // Fails for those that are not empty
+        let _ = std::fs::remove_dir(dir);
     }
 
-    Ok(deleted_count)
+    Ok(deleted_count + deleted_from_trash)
 }
 
 /// Refreshes the raw cloud mount in the background, at most once per `RAW_REFRESH_INTERVAL`.
@@ -4174,6 +4446,10 @@ pub fn reconcile_folder_with_guard(
 struct FolderCycle<'a> {
     /// Nothing in the local folder is created, changed or deleted
     is_upload_only: bool,
+    /// The user has not said yet whether the files of others in the vault are wanted here
+    is_direction_undecided: bool,
+    /// Whether the version that an upload replaces is kept in the vault Trash
+    keeps_versions: bool,
     local_root: &'a Path,
     vault_root: &'a Path,
     target_vault_path: &'a Path,
@@ -4189,6 +4465,8 @@ struct FolderCycle<'a> {
     space: &'a DiskSpace,
     read_mounts: ReadMounts<'a>,
     abort_check: &'a dyn Fn() -> Result<(), String>,
+    /// `None` in tests of a single folder
+    transfers: Option<&'a crate::transfers::TransferReporter>,
     activity: Vec<SyncActivityEntry>,
     found: Findings,
     /// How local directories are listed that the scan has not shown with this name
@@ -4291,6 +4569,76 @@ impl FolderCycle<'_> {
         self.found.problems.insert(rel_path.to_string(), code);
     }
 
+    fn key(&self) -> FolderKey {
+        FolderKey::new(self.vault_scope, self.rel_folder)
+    }
+
+    /// Records an upload that needs no confirmation, because there is no cloud behind the vault. All others are
+    /// recorded when the cloud has the file (see `confirm_uploads`).
+    ///
+    /// `replaced` is set if a version in the vault was replaced, with what became of it.
+    fn record_upload(
+        &mut self,
+        rel_path: &str,
+        uploaded: &ManifestEntry,
+        replaced: Option<Option<String>>,
+    ) {
+        let size = uploaded.vault.size;
+        if uploaded.pending.is_none() {
+            self.record(SyncActivityKind::Uploaded, rel_path, size, None);
+        }
+        if let Some(detail) = replaced {
+            self.record(SyncActivityKind::ReplacedInVault, rel_path, size, detail);
+        }
+    }
+
+    fn record_download(&mut self, rel_path: &str, size: u64, is_replacement: bool) {
+        self.record(SyncActivityKind::Downloaded, rel_path, size, None);
+        if is_replacement {
+            self.record(SyncActivityKind::ReplacedLocal, rel_path, size, None);
+        }
+    }
+
+    /// Tells the window what this cycle is going to do.
+    fn report_plan(
+        &self,
+        decisions: &[(&String, Decision)],
+        manifest: &FolderSyncManifest,
+        local: &TreeScan,
+        vault: &TreeScan,
+    ) {
+        let Some(transfers) = self.transfers else {
+            return;
+        };
+        let mut uploads = crate::transfers::FileSizes::new();
+        let mut downloads = crate::transfers::FileSizes::new();
+        for (rel_path, decision) in decisions {
+            let size = |scan: &TreeScan| scan.files.get(*rel_path).map_or(0, |file| file.size);
+            match decision {
+                Decision::Upload | Decision::Conflict => {
+                    uploads.insert(rel_path.to_string(), size(local));
+                }
+                Decision::Download | Decision::ConflictForVault => {
+                    downloads.insert(rel_path.to_string(), size(vault));
+                }
+                Decision::Keep
+                | Decision::Hold
+                | Decision::SuspiciousEmpty
+                | Decision::InSync
+                | Decision::TrashLocal
+                | Decision::TrashVault
+                | Decision::KeepLocal
+                | Decision::Forget => {}
+            }
+        }
+        transfers.plan(
+            &self.key(),
+            uploads,
+            pending_sizes(&manifest.files),
+            downloads,
+        );
+    }
+
     /// Notes a file that is not done yet, with the size that still has to be uploaded.
     fn note_unfinished(&mut self, rel_path: &str, size: u64) {
         let noted = self.found.unfinished.entry(rel_path.to_string());
@@ -4363,7 +4711,12 @@ impl FolderCycle<'_> {
             cloud_mtime_secs: None,
         };
         let origin = VersionOrigin::ThisComputer;
-        Ok(self.synced(rel_path, version, copied.source.mtime_ns, replaced, origin))
+        let mut uploaded = self.synced(rel_path, version, copied.source.mtime_ns, replaced, origin);
+        // Without dates nothing would recognise these versions in the cloud
+        if let Some(entry) = entry.filter(|_| !self.is_without_dates()) {
+            uploaded.follow(entry);
+        }
+        Ok(uploaded)
     }
 
     /// Entry for a version that both sides have now
@@ -4482,6 +4835,9 @@ impl FolderCycle<'_> {
         let local_file = self.local_root.join(rel_path);
         self.space
             .check(local_file.parent().unwrap_or(self.local_root), vault.size)?;
+        if let Some(transfers) = self.transfers {
+            transfers.begin_download(&self.key(), rel_path);
+        }
         let copied = transfer_file(
             &self.vault_root.join(rel_path),
             vault,
@@ -4491,7 +4847,11 @@ impl FolderCycle<'_> {
                 backup,
                 space: self.space,
             },
-        )?;
+        );
+        if let Some(transfers) = self.transfers {
+            transfers.end_download(&self.key(), rel_path, copied.is_ok());
+        }
+        let copied = copied?;
         Ok(self.in_sync(rel_path, vault, &copied.written, entry))
     }
 
@@ -4543,6 +4903,21 @@ impl FolderCycle<'_> {
         };
         let replaced = entry.and_then(ManifestEntry::last_confirmed);
         self.synced(rel_path, version, local.mtime_ns, replaced, origin)
+    }
+
+    /// Returns true if the vault shows what this computer has uploaded, with a date that nobody knew. Only for clouds
+    /// without dates of their own.
+    fn is_own_upload(&self, rel_path: &str, vault: &FileEntryState, entry: &ManifestEntry) -> bool {
+        let (Some(uploaded), Some(cloud)) = (entry.uploaded_content(), self.cloud.as_deref())
+        else {
+            return false;
+        };
+        let vault_file = self.vault_root.join(rel_path);
+        entry.vault.size == vault.size
+            && raw_vault_path(self.target_vault_path, &vault_file).is_ok_and(|(dir, name)| {
+                let shown = cloud.mount.shown_content(&join_raw_path(&dir, &name));
+                shown.is_some_and(|shown| shown == *uploaded)
+            })
     }
 
     /// Where a version comes from that was found in the vault. It may have been written directly into the vault
@@ -5158,8 +5533,7 @@ impl FolderCycle<'_> {
         };
         match self.upload(rel_path, local, None, entry, None) {
             Ok(new_entry) => {
-                let size = new_entry.vault.size;
-                self.record(SyncActivityKind::Uploaded, rel_path, size, None);
+                self.record_upload(rel_path, &new_entry, None);
                 Ok((Some(new_entry), None))
             }
             Err(e) => {
@@ -5196,6 +5570,8 @@ pub fn reconcile_folder_with_guard_scoped(
 ) -> Result<FolderSyncManifest, String> {
     let mut cycle = FolderCycle {
         is_upload_only: false,
+        is_direction_undecided: false,
+        keeps_versions: false,
         local_root,
         vault_root,
         target_vault_path,
@@ -5208,6 +5584,7 @@ pub fn reconcile_folder_with_guard_scoped(
         space: &DiskSpace::new(None),
         read_mounts: &MountPoints::read,
         abort_check,
+        transfers: None,
         activity: Vec::new(),
         found: Findings::default(),
         listed_dirs: BTreeMap::new(),
@@ -5343,6 +5720,9 @@ fn reconcile(
     let is_vault_known = mount.is_leftover_known();
     clean_own_copies(cycle, vault_root, own_copies, now, is_vault_known)?;
 
+    let moved = moves::repeat_moves(cycle, mount, manifest, &local_scan, &mut vault_scan)?;
+    let manifest = moved.as_ref().unwrap_or(manifest);
+
     let now_secs = current_unix_secs() as i64;
     let all_paths: BTreeSet<&String> = local_scan
         .files
@@ -5372,7 +5752,13 @@ fn reconcile(
                 && !is_upload_while_held(local, vault, entry)
             {
                 match (local, vault) {
-                    (Some(local), Some(vault)) if same_version(local, vault) => Decision::Keep,
+                    // Without an entry nobody would tell the user that the upload is not finished
+                    (Some(local), Some(vault))
+                        if entry.is_some_and(|entry| entry.is_local_unchanged(local))
+                            && same_version(local, vault) =>
+                    {
+                        Decision::Keep
+                    }
                     _ => Decision::Hold,
                 }
             } else if vault.is_some_and(|vault| is_suspicious_empty_vault_file(local, vault, entry))
@@ -5380,6 +5766,12 @@ fn reconcile(
                 Decision::SuspiciousEmpty
             } else {
                 match (decide(local, vault, entry, cycle.run), vault, entry) {
+                    // The cloud has given our own upload another date, and the file was deleted here meanwhile
+                    (Decision::Download, Some(vault), Some(entry))
+                        if local.is_none() && cycle.is_own_upload(rel_path, vault, entry) =>
+                    {
+                        Decision::TrashVault
+                    }
                     (Decision::Download, Some(vault), Some(entry))
                         if local.is_some() && entry.is_overwritten_by_older(vault, now_secs) =>
                     {
@@ -5389,7 +5781,13 @@ fn reconcile(
                 }
             };
             let decision = if cycle.is_upload_only {
-                decision.for_upload_only(local.is_some())
+                match decision.for_upload_only(local.is_some()) {
+                    // The local version would replace one that may still be wanted
+                    Decision::Conflict if cycle.is_direction_undecided && entry.is_none() => {
+                        Decision::KeepLocal
+                    }
+                    decision => decision,
+                }
             } else {
                 decision
             };
@@ -5411,11 +5809,22 @@ fn reconcile(
     {
         cycle.check_vault_exists()?;
     }
+    cycle.report_plan(&decisions, manifest, &local_scan, &vault_scan);
     if mount.is_leftover_known() {
         let planned_deletions =
             count_real_deletions(&decisions, manifest, &local_scan, &vault_scan);
         check_deletion_limit(cycle, planned_deletions, max_delete_threshold)?;
     }
+
+    let replacing: Vec<_> = decisions
+        .iter()
+        .filter(|(_, decision)| *decision == Decision::Upload)
+        .filter_map(|(rel_path, _)| {
+            let shown = vault_scan.files.get(*rel_path)?;
+            Some((*rel_path, shown, manifest.files.get(*rel_path)?))
+        })
+        .collect();
+    let old_versions = keep_versions::keep_old_versions(cycle, &replacing)?;
 
     let previously_suspicious = SUSPICIOUS_FILES
         .lock()
@@ -5437,6 +5846,8 @@ fn reconcile(
             current
         }),
         files: BTreeMap::new(),
+        inodes: BTreeMap::new(),
+        folders: manifest.folders.clone(),
     };
     let files = &mut new_manifest.files;
 
@@ -5512,7 +5923,10 @@ fn reconcile(
                 }
             }
             (Decision::InSync, Some(local), Some(vault))
-                if !cycle.must_compare_content(rel_path, entry) =>
+                // A file that is new on both sides of a folder that was synced before is rare, and equal sizes and dates
+                // can be chance. For the first merge of a folder the comparison would download everything.
+                if (entry.is_some() || manifest.files.is_empty())
+                    && !cycle.must_compare_content(rel_path, entry) =>
             {
                 new_entry = Some(cycle.in_sync(rel_path, vault, local, entry));
             }
@@ -5556,8 +5970,7 @@ fn reconcile(
                 }
                 Ok(false) => match cycle.download(rel_path, vault, Some(local), entry) {
                     Ok(downloaded) => {
-                        let size = downloaded.vault.size;
-                        cycle.record(SyncActivityKind::Downloaded, rel_path, size, None);
+                        cycle.record_download(rel_path, downloaded.vault.size, true);
                         new_entry = Some(downloaded);
                     }
                     Err(e) => cycle.warn_failure("download", rel_path, &e, ScanSide::Vault),
@@ -5596,8 +6009,7 @@ fn reconcile(
                 } else {
                     match cycle.download(rel_path, vault, None, entry) {
                         Ok(downloaded) => {
-                            let size = downloaded.vault.size;
-                            cycle.record(SyncActivityKind::Downloaded, rel_path, size, None);
+                            cycle.record_download(rel_path, downloaded.vault.size, false);
                             new_entry = Some(downloaded);
                         }
                         Err(e) => cycle.warn_failure("download", rel_path, &e, ScanSide::Vault),
@@ -5610,6 +6022,11 @@ fn reconcile(
                 blocked.insert(rel_path.clone());
             }
             (Decision::Upload, Some(local), shown) => 'upload: {
+                let old_version = old_versions.get(rel_path).copied();
+                if old_version == Some(OldVersion::Postponed) {
+                    cycle.space.report.borrow_mut().deferred_files += 1;
+                    break 'upload;
+                }
                 if let Err(e) = cycle.space.check_upload(local.size) {
                     cycle.note_unfinished(rel_path, local.size);
                     cycle.warn_failure("upload", rel_path, &e, ScanSide::Local);
@@ -5630,8 +6047,9 @@ fn reconcile(
                     .and_then(ManifestEntry::last_confirmed);
                 match cycle.upload(rel_path, local, shown, entry, replaced) {
                     Ok(uploaded) => {
-                        let size = uploaded.vault.size;
-                        cycle.record(SyncActivityKind::Uploaded, rel_path, size, None);
+                        let kept = (old_version == Some(OldVersion::Kept))
+                            .then(|| keep_versions::DETAIL_KEPT.to_string());
+                        cycle.record_upload(rel_path, &uploaded, shown.map(|_| kept));
                         new_entry = Some(uploaded);
                         is_finished = true;
                     }
@@ -5717,6 +6135,7 @@ fn reconcile(
                     .or_insert_with(|| entry.clone());
             }
         }
+        new_manifest.inodes = moves::record_inodes(local_root, manifest, &new_manifest.files);
         cycle.save_activity();
         return Ok(Reconciled {
             manifest: new_manifest,
@@ -5734,6 +6153,16 @@ fn reconcile(
             all_suspicious.insert(vault_root.to_path_buf(), suspicious);
         }
     }
+    // What was done with the files is recorded in any case
+    let folders = folders::sync_folders(
+        cycle,
+        mount,
+        manifest,
+        &local_scan,
+        &vault_scan,
+        sync_hidden,
+    );
+    let ended = folders.map(|known| new_manifest.folders = known);
     let occupied = local_scan.occupied.into_iter().chain(vault_scan.occupied);
     for path in report_not_synced(vault_root, rel_folder, occupied.collect(), blocked) {
         cycle.note_problem(&path, ProblemCode::TypeConflict);
@@ -5744,6 +6173,7 @@ fn reconcile(
             held_count, rel_folder
         );
     }
+    new_manifest.inodes = moves::record_inodes(local_root, manifest, &new_manifest.files);
     cycle.save_activity();
     Ok(Reconciled {
         manifest: new_manifest,
@@ -6833,6 +7263,7 @@ fn is_raw_size_of(raw_size: i64, plain_size: u64) -> bool {
 fn may_be_known_version(entry: &ManifestEntry, item: crate::process::CloudItem) -> bool {
     std::iter::once(&entry.vault)
         .chain(entry.replaced())
+        .chain(entry.superseded())
         .any(|version| is_raw_size_of(item.size, version.size))
 }
 
@@ -6847,6 +7278,10 @@ fn judge_cloud_item(
     let Some(item) = item else {
         return Ok(CloudAnswer::Lost);
     };
+    if item.is_dir && entry.is_only_known_here() {
+        // Another computer has made a folder there, so the upload was refused or the folder has replaced it
+        return Ok(CloudAnswer::Lost);
+    }
     if item.is_dir || !may_be_known_version(entry, item) {
         return Ok(CloudAnswer::Replaced);
     }
@@ -6859,7 +7294,11 @@ fn judge_cloud_item(
             CloudAnswer::Arrived {
                 cloud_mtime_secs: None,
             }
-        } else if replaced.is_some_and(|version| has_size_of(version) && version.has_date(date)) {
+        } else if replaced
+            .into_iter()
+            .chain(entry.superseded())
+            .any(|version| has_size_of(version) && version.has_date(date))
+        {
             CloudAnswer::Lost
         } else {
             CloudAnswer::Replaced
@@ -7036,6 +7475,10 @@ fn confirm_uploads(
                     let is_shown = current_file_state(&vault_file)
                         .is_ok_and(|shown| shown.is_some_and(|s| confirmed.is_vault_unchanged(&s)));
                     if is_shown {
+                        if entry.is_only_known_here() {
+                            let size = confirmed.vault.size;
+                            cycle.record(SyncActivityKind::Uploaded, rel_path, size, None);
+                        }
                         manifest.files.insert(rel_path.clone(), confirmed);
                     } else {
                         // An older listing would now be taken for an edit
@@ -7168,6 +7611,14 @@ fn upload_lost_file(
         };
         let mut shown = current_file_state(&vault_file)?.map(FileEntryState::in_seconds);
         cycle.space.check_upload(local.size)?;
+        if std::fs::symlink_metadata(&vault_file).is_ok_and(|meta| meta.is_dir()) {
+            // Empty folders make room for a file. mycloud-fuse and the cloud refuse it if anything is in there.
+            let mut dirs = Vec::new();
+            if !collect_empty_dirs(&vault_file, &mut dirs)? {
+                return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+            }
+            dirs.iter().try_for_each(std::fs::remove_dir)?;
+        }
         if shown.is_some() && is_longname_file(raw_name) {
             // If this stops halfway, the missing vault copy must not be taken for a deletion
             let mut marked = entry.clone();
@@ -7193,8 +7644,8 @@ fn upload_lost_file(
                 "{:?} in '{}' has not reached the cloud; it is uploaded again",
                 rel_path, cycle.rel_folder
             );
-            let size = new_entry.vault.size;
-            cycle.record(SyncActivityKind::Uploaded, rel_path, size, None);
+            // Recorded once the cloud has it
+            cycle.record_upload(rel_path, &new_entry, None);
             manifest.files.insert(rel_path.to_string(), new_entry);
             Ok(LostUpload::Repeated)
         }
@@ -7231,26 +7682,70 @@ pub async fn confirm_uploads_before_stop(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let changed = match ask_about_last_uploads(mount, state_dir, limit).await {
-        Ok(changed) => changed,
-        Err(e) => {
-            info!("The last uploads are not confirmed: {e}");
-            return;
-        }
-    };
+    let LastUploads { changed, confirmed } =
+        match ask_about_last_uploads(mount, state_dir, limit).await {
+            Ok(uploads) => uploads,
+            Err(e) => {
+                info!("The last uploads are not confirmed: {e}");
+                return;
+            }
+        };
     if changed.is_empty() {
         return;
     }
+    let target_vault_path = target_vault_path.to_path_buf();
     let saved = tokio::task::spawn_blocking(move || {
         for (path, manifest) in changed {
             if let Err(e) = save_manifest(&path, &manifest) {
                 error!("Failed to save sync manifest to {:?}: {}", path, e);
             }
         }
+        record_last_uploads(&target_vault_path, confirmed);
     });
     if let Err(e) = saved.await {
         error!("Failed to save the last uploads: {e}");
     }
+}
+
+/// Which folder a manifest belongs to. Its file name does not tell it.
+static MANIFEST_FOLDERS: std::sync::Mutex<BTreeMap<PathBuf, FolderKey>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Adds uploads to the history that were confirmed outside of a cycle. Every pending upload of this rclone run was
+/// made by a cycle of this process, so its folder is known.
+fn record_last_uploads(target_vault_path: &Path, uploads: Vec<(PathBuf, String, u64)>) {
+    let folders = MANIFEST_FOLDERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let timestamp_secs = current_unix_secs();
+    let entries: Vec<_> = uploads
+        .into_iter()
+        .filter_map(|(manifest, rel_path, size_bytes)| {
+            let key = folders.get(&manifest)?;
+            Some(SyncActivityEntry {
+                timestamp_secs,
+                kind: SyncActivityKind::Uploaded,
+                scope: key.scope.clone(),
+                folder: key.folder.clone(),
+                rel_path,
+                size_bytes,
+                detail: None,
+                count: None,
+                limit: None,
+            })
+        })
+        .collect();
+    drop(folders);
+    if let Err(e) = append_activity_entries(target_vault_path, &entries) {
+        warn!("Failed to add the last uploads to the history: {e}");
+    }
+}
+
+/// The manifests that have changed, and the uploads that were confirmed: manifest, path in the folder and size
+#[derive(Default)]
+struct LastUploads {
+    changed: Vec<(PathBuf, FolderSyncManifest)>,
+    confirmed: Vec<(PathBuf, String, u64)>,
 }
 
 /// Returns the manifests with uploads of this rclone run that the cloud has now, as far as it has answered
@@ -7259,7 +7754,7 @@ async fn ask_about_last_uploads(
     mount: &std::sync::Arc<crate::process::RawMount>,
     state_dir: PathBuf,
     limit: tokio::time::Instant,
-) -> Result<Vec<(PathBuf, FolderSyncManifest)>, String> {
+) -> Result<LastUploads, String> {
     let run = mount.run_id().to_string();
     let has_pending = move |manifest: &FolderSyncManifest| {
         let mut entries = manifest.files.values();
@@ -7287,7 +7782,7 @@ async fn ask_about_last_uploads(
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("could not read the sync state: {e}"))?;
     if manifests.is_empty() {
-        return Ok(manifests);
+        return Ok(LastUploads::default());
     }
 
     let queued = tokio::time::timeout_at(limit, mount.unfinished_files())
@@ -7328,7 +7823,7 @@ async fn ask_about_last_uploads(
             Ok::<_, String>((uploads.entries, answers))
         });
     }
-    let mut confirmed = 0usize;
+    let mut confirmed = Vec::new();
     let mut changed = BTreeSet::new();
     // Answers that come later are given up together with `questions`
     while let Ok(Some(answers)) = tokio::time::timeout_at(limit, questions.join_next()).await {
@@ -7343,21 +7838,27 @@ async fn ask_about_last_uploads(
             let Some(CloudAnswer::Arrived { cloud_mtime_secs }) = answer else {
                 continue;
             };
-            if let Some(entry) = manifests[index].1.files.get_mut(&rel_path) {
+            let (path, manifest) = &mut manifests[index];
+            if let Some(entry) = manifest.files.get_mut(&rel_path) {
+                if entry.is_only_known_here() {
+                    confirmed.push((path.clone(), rel_path, entry.vault.size));
+                }
                 entry.pending = None;
                 entry.vault.cloud_mtime_secs = cloud_mtime_secs;
-                confirmed += 1;
                 changed.insert(index);
             }
         }
     }
-    info!("The cloud has {confirmed} of the last uploads");
+    info!("The cloud has {} of the last uploads", confirmed.len());
     let mut index = 0;
     manifests.retain(|_| {
         index += 1;
         changed.contains(&(index - 1))
     });
-    Ok(manifests)
+    Ok(LastUploads {
+        changed: manifests,
+        confirmed,
+    })
 }
 
 /// Reads ~/.config/user-dirs.dirs according to the FreeDesktop XDG User Dirs specification
@@ -7504,10 +8005,14 @@ struct SyncCycle<'a> {
     sync_hidden: bool,
     expected_vault_dev: Option<u64>,
     max_delete_threshold: u32,
+    keeps_versions: bool,
+    /// Settings of single folders, which replace the three above
+    own: &'a OwnSettings,
     mount: &'a MountView,
     cloud: Option<CloudQuestions>,
     vault_parents: VaultParents,
     space: &'a DiskSpace,
+    transfers: crate::transfers::TransferReporter,
     read_mounts: ReadMounts<'a>,
     abort_check: &'a dyn Fn() -> Result<(), String>,
     /// The first error that concerned only one folder
@@ -7603,8 +8108,8 @@ impl SyncCycle<'_> {
         loaded: &FolderSyncManifest,
     ) -> Result<(), String> {
         info!(
-            "Reconciling {} folder {:?} <-> {:?} (sync_hidden={})",
-            vault_scope, local_root, vault_root, self.sync_hidden
+            "Reconciling {} folder {:?} <-> {:?}",
+            vault_scope, local_root, vault_root
         );
         let synced = self.try_sync_folder(
             local_root,
@@ -7716,6 +8221,7 @@ impl SyncCycle<'_> {
                 local_root
             );
             manifest.to_mut().files.clear();
+            manifest.to_mut().folders = Some(folders::KnownFolders::default());
         } else if !folder.mounted_over.is_empty() {
             warn!(
                 "A disk was mounted over files in {:?} ({}); they are downloaded to it",
@@ -7726,6 +8232,12 @@ impl SyncCycle<'_> {
                 let mut mounts = folder.mounted_over.iter();
                 !mounts.any(|mount| is_at_or_below(rel_path, mount))
             });
+            if let Some(folders) = &mut manifest.to_mut().folders {
+                folders.retain(|dir| {
+                    let mut mounts = folder.mounted_over.iter();
+                    !mounts.any(|mount| is_at_or_below(dir, mount))
+                });
+            }
         }
         if is_other_folder {
             warn!(
@@ -7742,12 +8254,24 @@ impl SyncCycle<'_> {
                     .any(|mount| Path::new(rel_path).starts_with(mount));
                 is_out_of_reach || !is_missing_below(local_root, rel_path)
             });
+            if let Some(folders) = &mut manifest.to_mut().folders {
+                folders.retain(|dir| {
+                    let mut mounts = folder.unmounted.iter();
+                    mounts.any(|mount| is_at_or_below(dir, mount)) || local_root.join(dir).is_dir()
+                });
+            }
         }
 
+        let key = FolderKey::new(vault_scope, folder_id);
+        MANIFEST_FOLDERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(manifest_file.to_path_buf(), key.clone());
+        let own = self.own.of(&key);
         let mut cycle = FolderCycle {
-            is_upload_only: self
-                .upload_only
-                .contains(&FolderKey::new(vault_scope, folder_id)),
+            is_upload_only: self.upload_only.contains(&key),
+            is_direction_undecided: crate::direction::is_undecided(self.target_vault_path, &key),
+            keeps_versions: own.keep_versions.unwrap_or(self.keeps_versions),
             local_root,
             vault_root,
             target_vault_path: self.target_vault_path,
@@ -7760,6 +8284,7 @@ impl SyncCycle<'_> {
             space: self.space,
             read_mounts: self.read_mounts,
             abort_check: self.abort_check,
+            transfers: Some(&self.transfers),
             activity: Vec::new(),
             found: Findings::default(),
             listed_dirs: BTreeMap::new(),
@@ -7767,9 +8292,10 @@ impl SyncCycle<'_> {
         let reconciled = reconcile(
             &mut cycle,
             &folder,
-            self.sync_hidden,
+            own.sync_hidden_files.unwrap_or(self.sync_hidden),
             &manifest,
-            self.max_delete_threshold,
+            own.max_delete_threshold
+                .unwrap_or(self.max_delete_threshold),
             self.mount,
             Instant::now(),
             &mut self.vault_parents,
@@ -7816,6 +8342,10 @@ impl SyncCycle<'_> {
             }
         }
         let mut found = std::mem::take(&mut cycle.found);
+        let unconfirmed = pending_sizes(&new_manifest.files);
+        let mut uploads = found.unfinished.clone();
+        uploads.retain(|rel_path, _| !unconfirmed.contains_key(rel_path));
+        self.transfers.set_uploads(&key, uploads, unconfirmed);
         let is_reachable = self.cloud.as_ref().is_none_or(|c| !c.is_unreachable);
         // Without a connection the cloud has not refused anything
         for path in self.mount.failing.iter().filter(|_| is_reachable) {
@@ -7870,6 +8400,7 @@ async fn execute_home_sync_inner(
 
     // Before looking at the state: what this cycle finds out is dropped if the vault is locked from now on
     let generation = status.generation();
+    let transfers = status.transfers().reporter();
     let planned = folder_keys(folders, enabled_custom.iter());
 
     // Before looking at the state: a lock or pause that comes after this check also sets the flag
@@ -7981,12 +8512,15 @@ async fn execute_home_sync_inner(
             sync_hidden,
             expected_vault_dev,
             max_delete_threshold: safety_policy.max_delete_threshold,
+            keeps_versions: safety_policy.versions.is_enabled,
+            own: &safety_policy.own,
             mount: &mount,
             cloud: raw_mount
                 .clone()
                 .map(|mount| CloudQuestions::new(mount, runtime)),
             vault_parents: VaultParents::default(),
             space: &space,
+            transfers,
             read_mounts: &MountPoints::read,
             abort_check: &abort_check,
             first_folder_error: None,
@@ -8039,6 +8573,14 @@ async fn execute_home_sync_inner(
             }
         }
         let enabled_custom = usable_custom;
+
+        // The vault may show less than the cloud has while uploads of the last run are left over
+        if mount.is_leftover_known() {
+            let folders = folder_keys(&folders_owned, enabled_custom.iter());
+            let new_folders = folders.intersection(&upload_only);
+            crate::direction::look_for_questions(&target_vault_owned, new_folders, holds_any_file)
+                .map_err(|e| format!("Could not look for files of new folders: {e}"))?;
+        }
 
         if !folders_owned.is_empty() {
             let vault_home_dir = target_vault_owned.join("home");
@@ -8165,17 +8707,14 @@ async fn execute_home_sync_inner(
             }
         }
 
-        if is_leftover_known
-            && (safety_policy.trash_retention_days > 0 || safety_policy.trash_max_size_mb > 0)
-        {
+        if is_leftover_known {
             let now = Instant::now();
             if time_since(&LAST_TRASH_PRUNE, now)
                 .is_none_or(|elapsed| elapsed >= TRASH_PRUNE_INTERVAL)
             {
                 match enforce_trash_policy(
                     &target_vault_owned,
-                    safety_policy.trash_retention_days,
-                    safety_policy.trash_max_size_mb,
+                    &safety_policy,
                     expected_vault_dev,
                     &abort_check,
                 ) {
@@ -8275,7 +8814,9 @@ pub(crate) static TEST_SYNC_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::
 mod tests {
     use super::*;
 
+    mod folder_tests;
     mod simulator;
+    mod version_tests;
 
     /// Whether a file with this name is not synced
     fn should_skip_name(name: &str, sync_hidden: bool) -> bool {
@@ -9138,7 +9679,16 @@ mod tests {
         }
         save_trash_index(&target_vault_path, &index);
 
-        let purged = enforce_trash_policy(&target_vault_path, 30, 2, None, &|| Ok(())).unwrap();
+        let purged = enforce_trash_policy(
+            &target_vault_path,
+            &SyncSafetyPolicy {
+                trash_max_size_mb: 2,
+                ..SyncSafetyPolicy::default()
+            },
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
         assert_eq!(purged, 3);
         assert!(!expired.exists());
         assert!(!expired_nested.exists());
@@ -9178,7 +9728,8 @@ mod tests {
         assert_eq!(stats_before.file_count, 2);
         assert_eq!(stats_before.total_bytes, 15);
 
-        let removed = empty_vault_trash(&target_vault_path, false).unwrap();
+        let removed =
+            empty_vault_trash(&target_vault_path, TrashPart::DeletedFiles, false).unwrap();
         assert_eq!(removed.file_count, 2);
         assert_eq!(removed.total_bytes, 15);
 
@@ -9592,8 +10143,9 @@ mod tests {
         assert_eq!(log4[0].detail, None);
         assert_eq!((log4[0].count, log4[0].limit), (Some(2), Some(1)));
 
-        // 5. Bounded capacity (MAX_ACTIVITY_LOG_ENTRIES = 200), newest-first ordering
-        let batch: Vec<SyncActivityEntry> = (0..250)
+        // 5. Every history has its own limit, newest entries first
+        let total = MAX_ACTIVITY_LOG_ENTRIES + 50;
+        let batch: Vec<SyncActivityEntry> = (0..total)
             .map(|i| SyncActivityEntry {
                 timestamp_secs: 1_700_000_000 + i as u64,
                 kind: SyncActivityKind::Uploaded,
@@ -9609,9 +10161,22 @@ mod tests {
         append_activity_entries(&target_vault_path, &batch).unwrap();
 
         let capped = load_activity_log(&target_vault_path);
-        assert_eq!(capped.len(), MAX_ACTIVITY_LOG_ENTRIES);
-        assert_eq!(capped[0].rel_path, "file_249.txt");
-        assert_eq!(capped[MAX_ACTIVITY_LOG_ENTRIES - 1].rel_path, "file_50.txt");
+        let uploads: Vec<_> = capped
+            .iter()
+            .filter(|e| e.kind == SyncActivityKind::Uploaded)
+            .collect();
+        assert_eq!(uploads.len(), MAX_ACTIVITY_LOG_ENTRIES);
+        assert_eq!(uploads[0].rel_path, format!("file_{}.txt", total - 1));
+        assert_eq!(
+            uploads[MAX_ACTIVITY_LOG_ENTRIES - 1].rel_path,
+            "file_50.txt"
+        );
+        let other = |log: &[SyncActivityEntry]| {
+            let others = log.iter().filter(|e| e.kind != SyncActivityKind::Uploaded);
+            others.cloned().collect::<Vec<_>>()
+        };
+        assert!(!other(&log4).is_empty());
+        assert_eq!(other(&capped), other(&log4), "nothing else is pushed out");
 
         // 6. Clear activity log empties all entries
         clear_activity_log(&target_vault_path).unwrap();
@@ -10042,7 +10607,9 @@ mod tests {
         sync_docs(&env, &manifest);
 
         let trashed = target.join("Trash/home/Documents/old.txt");
-        let prune = || enforce_trash_policy(target, 30, 5120, None, &|| Ok(())).unwrap();
+        let prune = || {
+            enforce_trash_policy(target, &SyncSafetyPolicy::default(), None, &|| Ok(())).unwrap()
+        };
         assert_eq!(prune(), 0);
         assert!(trashed.exists());
 
@@ -10187,13 +10754,22 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
+    /// For the comparison with a manifest that no cycle has written
+    fn without_folders(manifest: FolderSyncManifest) -> FolderSyncManifest {
+        FolderSyncManifest {
+            folders: None,
+            ..manifest
+        }
+    }
+
     /// Runs several cycles and expects that none of them changes a file on either side or the manifest.
     fn assert_held_back(env: &(PathBuf, PathBuf, PathBuf), manifest: &FolderSyncManifest) {
         let (local_root, vault_root, target) = env;
         let scan = |root: &Path| scan_tree(root, true).unwrap().files;
         let before = (scan(local_root), scan(vault_root));
         for _ in 0..3 {
-            assert_eq!(&sync_docs(env, manifest), manifest);
+            let after = without_folders(sync_docs(env, manifest));
+            assert_eq!(after, without_folders(manifest.clone()));
             assert_eq!((scan(local_root), scan(vault_root)), before);
         }
         assert!(trash_names(target).is_empty());
@@ -10776,7 +11352,7 @@ mod tests {
         for minutes in [0, 4, 8, 12, 15, 16] {
             let empty = FolderSyncManifest::default();
             let after = sync_docs_at(&env, &empty, true, start, minutes, 100).unwrap();
-            assert_eq!(after, empty);
+            assert_eq!(without_folders(after), empty);
             assert_eq!(read(local_root.join("a.txt")), "good content");
             assert_eq!(read(vault_root.join("a.txt")), "");
         }
@@ -10913,6 +11489,7 @@ mod tests {
             run: Some("run".to_string()),
             since_secs: 9,
             replaced: Some(entry.vault.clone()),
+            superseded: Vec::new(),
             raw_path: Some("raw/a".to_string()),
             origin: VersionOrigin::Vault,
             content: None,
@@ -11509,6 +12086,13 @@ mod tests {
         delay: Duration,
         /// Every question and refresh
         asked: Vec<String>,
+        /// The cloud can copy files by itself
+        copies: bool,
+        /// What a copy fails with; empty: it works
+        copy_error: &'static str,
+        /// Another computer replaces this file just before the next copy
+        file_during_copy: Option<(String, (i64, i64))>,
+        content_during_copy: Option<(String, String)>,
     }
 
     impl FakeCloud {
@@ -11579,7 +12163,48 @@ mod tests {
                     } else {
                         1_000_000
                     };
-                    json!({ "Precision": precision, "Features": { "SlowModTime": self.slow_dates } })
+                    let features = json!({ "SlowModTime": self.slow_dates, "Copy": self.copies, "DirMove": true });
+                    json!({ "Precision": precision, "Features": features })
+                }
+                "operations/copyfile" if !self.copy_error.is_empty() => {
+                    self.asked.push("broken copy".to_string());
+                    json!({ "status": 500, "error": self.copy_error })
+                }
+                "operations/copyfile" => {
+                    self.files.extend(self.file_during_copy.take());
+                    self.contents.extend(self.content_during_copy.take());
+                    let path = |key: &str| params[key].as_str().unwrap().to_string();
+                    let (from, to) = (path("srcRemote"), path("dstRemote"));
+                    self.asked.push(format!("copy {from}"));
+                    let (size, date) = self.files[&from];
+                    // Without dates a copy has the time at which it was made
+                    let date = if self.keeps_no_dates {
+                        date + 999
+                    } else {
+                        date
+                    };
+                    self.files.insert(to.clone(), (size, date));
+                    if let Some(content) = self.contents.get(&from).cloned() {
+                        self.contents.insert(to, content);
+                    }
+                    json!({})
+                }
+                "operations/movefile" => {
+                    let path = |key: &str| params[key].as_str().unwrap().to_string();
+                    let (from, to) = (path("srcRemote"), path("dstRemote"));
+                    self.asked.push(format!("move {from}"));
+                    let file = self.files.remove(&from).unwrap();
+                    self.files.insert(to.clone(), file);
+                    if let Some(content) = self.contents.remove(&from) {
+                        self.contents.insert(to, content);
+                    }
+                    json!({})
+                }
+                "operations/deletefile" => {
+                    self.asked.push(format!("delete {remote}"));
+                    self.files.remove(remote);
+                    self.contents.remove(remote);
+                    json!({})
                 }
                 "operations/list" => {
                     self.asked.push(format!("list {remote} {with_dates}"));
@@ -11871,14 +12496,14 @@ mod tests {
                 "stat custom/Work/AKS_LN_LONG.name"
             ]
         );
-        assert_eq!((test.entry("a.txt"), uploads()), (first.clone(), 2));
+        assert_eq!((test.entry("a.txt"), uploads()), (first.clone(), 0));
         // The next cycle came too soon to be sure
         test.cycle().await;
-        assert_eq!((test.entry("a.txt"), uploads()), (first.clone(), 2));
+        assert_eq!((test.entry("a.txt"), uploads()), (first.clone(), 0));
         // The mount goes on showing both files
         test.wait_for_second_answer();
         test.cycle().await;
-        assert_eq!(uploads(), 4);
+        assert_eq!(uploads(), 0, "the cloud has none of them");
         let second = test.entry("a.txt");
         assert_eq!(second.vault, first.vault);
         assert!(second.pending.unwrap().since_secs > first.pending.unwrap().since_secs);
@@ -11887,7 +12512,7 @@ mod tests {
         // The new upload needs two answers of its own
         test.wait();
         test.cycle().await;
-        assert_eq!(uploads(), 4);
+        assert_eq!(uploads(), 0);
         test.arrive("a.txt");
         let sidecar = "custom/Work/AKS_LN_LONG.name".to_string();
         test.cloud().files.insert(sidecar, (300, 0));
@@ -11895,7 +12520,7 @@ mod tests {
         for name in ["a.txt", "AKS_LN_LONG"] {
             assert_eq!(test.entry(name).pending, None);
         }
-        assert_eq!(uploads(), 4);
+        assert_eq!(uploads(), 2);
         test.clean_up();
     }
 
@@ -12239,7 +12864,10 @@ mod tests {
                         let (allowed, report) = tokio::task::spawn_blocking(move || {
                             let space = DiskSpace::new(None);
                             let mut cycle = FolderCycle {
+                                keeps_versions: false,
+                                transfers: None,
                                 is_upload_only: false,
+                                is_direction_undecided: false,
                                 local_root: Path::new("/nonexistent"),
                                 vault_root: &vault_root,
                                 target_vault_path: &target,
@@ -13092,6 +13720,9 @@ mod tests {
                 }
             };
             let mut cycle = SyncCycle {
+                keeps_versions: false,
+                own: &OwnSettings::default(),
+                transfers: SyncStatusBoard::default().transfers().reporter(),
                 upload_only: &BTreeSet::new(),
                 target_vault_path: &target,
                 sync_hidden: false,
@@ -13329,6 +13960,8 @@ mod tests {
                         dates: crate::process::CloudDates {
                             kept: true,
                             slow: false,
+                            copies: false,
+                            moves_folders: false,
                         },
                         items: BTreeMap::new(),
                         is_refreshed: false,
@@ -13558,6 +14191,9 @@ mod tests {
                 };
                 let space = DiskSpace::new(None);
                 let mut cycle = SyncCycle {
+                    keeps_versions: false,
+                    own: &OwnSettings::default(),
+                    transfers: SyncStatusBoard::default().transfers().reporter(),
                     upload_only: &BTreeSet::new(),
                     target_vault_path: &target,
                     sync_hidden: false,
@@ -13600,6 +14236,8 @@ mod tests {
         cloud: PathBuf,
         /// What the mount and the cloud had in common when this computer last looked
         seen: BTreeMap<String, (u64, i64)>,
+        /// The same for folders
+        seen_dirs: BTreeSet<String>,
         is_offline: bool,
         /// The kernel goes on showing the old state after a refresh
         hides_refresh: bool,
@@ -13623,6 +14261,46 @@ mod tests {
             let mut files = BTreeMap::new();
             collect(root, root, &mut files);
             files
+        }
+
+        fn dirs(root: &Path) -> BTreeSet<String> {
+            scan_tree(root, true).unwrap().dirs
+        }
+
+        /// Folders are made and removed in the cloud at once, unlike files.
+        fn send_dirs(&mut self) {
+            let shown = Self::dirs(&self.mount);
+            for dir in shown.difference(&self.seen_dirs) {
+                std::fs::create_dir_all(self.cloud.join(dir)).unwrap();
+            }
+            for dir in self
+                .seen_dirs
+                .iter()
+                .rev()
+                .filter(|dir| !shown.contains(*dir))
+            {
+                // Another computer may have put something into it, or removed it as well
+                let _ = std::fs::remove_dir(self.cloud.join(dir));
+            }
+            self.seen_dirs = shown;
+        }
+
+        fn fetch_dirs(&mut self) {
+            self.send_dirs();
+            let there = Self::dirs(&self.cloud);
+            for dir in &there {
+                std::fs::create_dir_all(self.mount.join(dir)).unwrap();
+            }
+            for dir in self
+                .seen_dirs
+                .iter()
+                .rev()
+                .filter(|dir| !there.contains(*dir))
+            {
+                // A file that waits for its upload keeps it
+                let _ = std::fs::remove_dir(self.mount.join(dir));
+            }
+            self.seen_dirs = Self::dirs(&self.mount);
         }
 
         fn copy(from: &Path, to: &Path, date: i64) {
@@ -13650,6 +14328,7 @@ mod tests {
                 let _ = std::fs::remove_file(self.cloud.join(path));
             }
             self.seen = files;
+            self.send_dirs();
         }
 
         /// Shows the current state of a directory in the cloud, or of all of them. Files that wait for their
@@ -13684,6 +14363,9 @@ mod tests {
                     }
                 }
             }
+            if dir.is_none_or(str::is_empty) {
+                self.fetch_dirs();
+            }
         }
 
         fn reply(&mut self, command: &str, params: &serde_json::Value) -> serde_json::Value {
@@ -13716,7 +14398,9 @@ mod tests {
                     json!({ "result": { dir: "OK" } })
                 }
                 _ if self.is_offline => json!({ "status": 500, "error": "no route to host" }),
-                "operations/fsinfo" => json!({ "Precision": 1 }),
+                "operations/fsinfo" => {
+                    json!({ "Precision": 1, "Features": { "DirMove": true } })
+                }
                 "operations/list" => match std::fs::read_dir(self.cloud.join(remote)) {
                     Ok(entries) => {
                         let list: Vec<_> = entries.map(|e| item(&e.unwrap().path())).collect();
@@ -13753,6 +14437,7 @@ mod tests {
                 seen: BTreeMap::new(),
                 is_offline: false,
                 hides_refresh: false,
+                seen_dirs: BTreeSet::new(),
             }));
             let handler = std::sync::Arc::clone(&rclone);
             let addr = fake_rc::serve(move |command, params| {
@@ -14112,6 +14797,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_renamed_folder_is_renamed_in_the_vault_on_all_computers() {
+        let names = [
+            "old/a.txt",
+            "old/sub/b.txt",
+            "old/sub/c.txt",
+            "stay.txt",
+            "single.txt",
+        ];
+        let test = TwoComputers::new("moved_folder", &names).await;
+        let content = |name: &str| read(test.b.local(name));
+        let before = ["old/a.txt", "old/sub/b.txt", "single.txt"].map(content);
+        std::fs::rename(test.a.local("old"), test.a.local("new")).unwrap();
+        std::fs::create_dir_all(test.a.local("elsewhere")).unwrap();
+        std::fs::rename(
+            test.a.local("single.txt"),
+            test.a.local("elsewhere/other.txt"),
+        )
+        .unwrap();
+        test.a.write("new/added.txt", "written after the rename");
+        for _ in 0..3 {
+            take_turns(&test).await;
+        }
+        for computer in [&test.a, &test.b] {
+            assert!(!computer.local("old/a.txt").exists());
+            assert!(!computer.local("single.txt").exists());
+            let now = ["new/a.txt", "new/sub/b.txt", "elsewhere/other.txt"];
+            assert_eq!(now.map(|name| read(computer.local(name))), before);
+            assert_eq!(
+                read(computer.local("new/added.txt")),
+                "written after the rename"
+            );
+            assert!(computer.local("stay.txt").exists());
+        }
+        // The folder was renamed in one step, and nothing was deleted and uploaded again
+        assert!(!test.a.env.2.join("custom/Work/old").exists());
+        let log = load_activity_log(&test.a.env.2);
+        let deleted = log.iter().filter(|e| e.kind == SyncActivityKind::Trashed);
+        assert_eq!(deleted.count(), 0);
+        assert!(!test.a.env.2.join("Trash").exists());
+        test.clean_up();
+    }
+
+    #[tokio::test]
+    async fn test_edit_of_the_other_computer_survives_a_renamed_folder() {
+        let test = TwoComputers::new("moved_edited", &["old/a.txt", "old/b.txt"]).await;
+        // Uploaded, but this computer still shows the old version when it renames the folder
+        test.b.write("old/a.txt", "edited by B");
+        test.b.write("old/new.txt", "new from B");
+        test.b.settle().await;
+        std::fs::rename(test.a.local("old"), test.a.local("new")).unwrap();
+        for _ in 0..4 {
+            take_turns(&test).await;
+        }
+        for computer in [&test.a, &test.b] {
+            assert_eq!(read(computer.local("new/b.txt")), "old/b.txt");
+            let contents: Vec<_> = scan_tree(&computer.env.0, true)
+                .unwrap()
+                .files
+                .into_keys()
+                .map(|name| read(computer.local(&name)))
+                .collect();
+            for wanted in ["edited by B", "new from B"] {
+                assert!(contents.iter().any(|c| c == wanted), "{contents:?}");
+            }
+        }
+        test.clean_up();
+    }
+
+    #[tokio::test]
+    async fn test_new_upload_only_folder_replaces_nothing_until_the_user_has_answered() {
+        let test = TwoComputers::new("direction_question", &["both.txt", "theirs.txt"]).await;
+        let vault = &test.a.env.2;
+        let folder = FolderKey::custom("Work");
+        // The first computer adds the folder as if it had never known it
+        std::fs::remove_file(get_custom_manifest_path(vault, "Work")).unwrap();
+        std::fs::remove_file(test.a.local("theirs.txt")).unwrap();
+        crate::direction::mark_new(vault, &folder).unwrap();
+        set_upload_only(&test.a.env, true);
+        test.b.write("both.txt", "written by B");
+        test.b.settle().await;
+        test.a.write("both.txt", "a version of A");
+        test.a.write("mine.txt", "mine");
+        for _ in 0..3 {
+            take_turns(&test).await;
+        }
+        let asked = crate::direction::questions(vault, [&folder]);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(read(test.b.local("both.txt")), "written by B");
+        assert_eq!(read(test.a.local("both.txt")), "a version of A");
+        assert_eq!(read(test.b.local("mine.txt")), "mine");
+        assert!(!test.a.local("theirs.txt").exists());
+
+        // The files are wanted here, and neither version is lost
+        crate::direction::forget(vault, &folder).unwrap();
+        set_upload_only(&test.a.env, false);
+        for _ in 0..3 {
+            take_turns(&test).await;
+        }
+        assert!(test.a.local("theirs.txt").exists());
+        for computer in [&test.a, &test.b] {
+            let mut versions: Vec<_> = dir_names(&computer.env.0)
+                .into_iter()
+                .filter(|name| name.starts_with("both"))
+                .map(|name| read(computer.local(&name)))
+                .collect();
+            versions.sort();
+            assert_eq!(versions, ["a version of A", "written by B"]);
+        }
+        test.clean_up();
+    }
+
+    #[tokio::test]
     async fn test_two_computers_that_only_upload_the_same_folder_come_to_rest() {
         let test = TwoComputers::new("upload_only_both", &["a.txt"]).await;
         for computer in [&test.a, &test.b] {
@@ -14217,7 +15014,8 @@ mod tests {
             test.b.poll();
             let mount = test.b.env.2.clone();
             if !is_folder_left {
-                std::fs::remove_dir_all(mount.join("custom")).unwrap();
+                // Unless the poll has done it
+                let _ = std::fs::remove_dir_all(mount.join("custom"));
             }
             test.b.write("edited meanwhile.txt", "new");
             let manifest = load_manifest(&test.b.manifest_path());
@@ -14676,6 +15474,9 @@ mod tests {
                 ..CycleResults::default()
             });
             let mut cycle = SyncCycle {
+                keeps_versions: false,
+                own: &OwnSettings::default(),
+                transfers: SyncStatusBoard::default().transfers().reporter(),
                 upload_only: &BTreeSet::new(),
                 target_vault_path: &self.env.2,
                 sync_hidden: self.sync_hidden,
@@ -15123,6 +15924,7 @@ mod tests {
             }
         }
         let is_done = AtomicBool::new(false);
+        let (started, has_started) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let _stop = Stop(&is_done);
             scope.spawn(|| {
@@ -15132,9 +15934,14 @@ mod tests {
                 while !is_done.load(Ordering::SeqCst) {
                     count += 1;
                     file.write_at(&count.to_ne_bytes(), 4096).unwrap();
+                    if count == 1 {
+                        started.send(()).unwrap();
+                    }
                     std::thread::sleep(Duration::from_micros(200));
                 }
             });
+            // Until then the file is at rest, and copying it is right
+            has_started.recv().unwrap();
             for _ in 0..MAX_CHANGING_CYCLES {
                 test.cycle().unwrap();
                 assert_eq!(read(test.vault("a.txt")), "a.txt");
@@ -15223,7 +16030,7 @@ mod tests {
             }
             assert_eq!(test.vault_files(), expected, "{unreadable:?}");
             let is_trashed = test.env.2.join("Trash").exists();
-            assert_eq!(is_trashed, unreadable.is_empty(), "{unreadable:?}");
+            assert!(!is_trashed, "{unreadable:?}: renamed or left alone");
             drop(forbidden);
             UNLISTED.with_borrow_mut(BTreeMap::clear);
             test.clean_up();
@@ -15698,6 +16505,7 @@ mod tests {
         let mut manifest = test.manifest();
         assert!(manifest.folder.is_some());
         manifest.folder = None;
+        manifest.folders = None;
         let json = serde_json::to_string(&manifest).unwrap();
         assert!(!json.contains("folder"), "readable by older versions");
         save_manifest(&test.manifest_path(), &manifest).unwrap();

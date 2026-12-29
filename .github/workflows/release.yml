@@ -1,25 +1,29 @@
-name: Build and Release
+# Runs only when the user starts it. Pushes are checked by ci.yml.
+name: Release
 
 on:
-  push:
-    branches: [main]
-    paths-ignore: ["**.md", LICENSE]
   workflow_dispatch:
     inputs:
       release:
-        description: Create a draft release (otherwise only a test build)
-        type: boolean
-        default: false
+        description: What to make
+        type: choice
+        options:
+          - Test build only
+          - Draft release
+          - Publish release
+        default: Test build only
+      version:
+        description: Release number, e.g. 8 (empty = next number)
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.release && 'release' || 'test' }}
-  cancel-in-progress: ${{ !inputs.release }}
-
-env:
-  CARGO_TERM_COLOR: always
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ contains(inputs.release, 'release') && 'release' || 'test' }}
+  cancel-in-progress: ${{ !contains(inputs.release, 'release') }}
 
 jobs:
   build:
@@ -32,22 +36,68 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v7
 
-      # The major version in Cargo.toml is the release number: 7.0.0 -> v7
-      - name: Read Version
+      # Changes to documentation alone do not start CI, so "no run" is not an error
+      - name: Require a Good CI Run
+        if: ${{ contains(inputs.release, 'release') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          STATE="$(gh run list --workflow ci.yml --commit "${GITHUB_SHA}" --limit 1 \
+            --json status,conclusion --jq '.[0] | select(.) | "\(.status) \(.conclusion)"')"
+          case "${STATE}" in
+            "completed success") echo "CI passed." ;;
+            "") echo "::warning::CI did not run for this commit." ;;
+            completed*) echo "::error::CI did not pass for this commit (${STATE#completed })."; exit 1 ;;
+            *) echo "::error::CI is still running for this commit. Start the release when it is done."; exit 1 ;;
+          esac
+
+      # Releases are whole numbers: the chosen one, or the next free one
+      - name: Choose Version
         id: version
         env:
-          IS_RELEASE: ${{ inputs.release || false }}
+          RELEASE: ${{ inputs.release }}
+          INPUT_VERSION: ${{ inputs.version }}
+          VERSION_FILE: "Cargo.toml"
         run: |
-          MAJOR="$(sed -n 's/^version = "\([0-9][0-9]*\)\..*/\1/p' Cargo.toml | head -n 1)"
-          if [ -z "${MAJOR}" ]; then
-            echo "::error::No workspace version found in Cargo.toml"
+          case "${RELEASE}" in
+            "Draft release" | "Publish release") ;;
+            *) echo "Test build, no release."; exit 0 ;;
+          esac
+
+          TAGS="$(git ls-remote --tags --refs origin | sed 's|.*refs/tags/||')"
+          CURRENT=0
+          if [ -n "${VERSION_FILE}" ]; then
+            CURRENT="$(sed -n 's/^version = "\([0-9][0-9]*\)\..*/\1/p' "${VERSION_FILE}" | head -n 1)"
+            if [ -z "${CURRENT}" ]; then
+              echo "::error::No version found in ${VERSION_FILE}"
+              exit 1
+            fi
+          fi
+
+          NUMBER="$(tr -d '[:space:]' <<< "${INPUT_VERSION}")"
+          NUMBER="${NUMBER#v}"
+          if [ -z "${NUMBER}" ]; then
+            LAST="$(sed -n 's/^v\([0-9][0-9]*\)$/\1/p' <<< "${TAGS}" | sort -n | tail -n 1)"
+            NUMBER=$(( ${LAST:-0} + 1 ))
+            if [ "${CURRENT}" -gt "${NUMBER}" ]; then NUMBER="${CURRENT}"; fi
+          fi
+          if ! [[ "${NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::'${INPUT_VERSION}' is not a release number. Use a whole number such as 8."
             exit 1
           fi
-          if [ "${IS_RELEASE}" = "true" ] && [ -n "$(git ls-remote --tags origin "refs/tags/v${MAJOR}")" ]; then
-            echo "::error::v${MAJOR} is already published. Raise the version in Cargo.toml first."
+          if grep -qxF "v${NUMBER}" <<< "${TAGS}"; then
+            echo "::error::v${NUMBER} is already published. Choose another number."
             exit 1
           fi
-          echo "tag=v${MAJOR}" >> "${GITHUB_OUTPUT}"
+
+          # The program must show the number it is released under
+          if [ -n "${VERSION_FILE}" ] && [ "${CURRENT}" != "${NUMBER}" ]; then
+            sed -i "0,/^version = \"[^\"]*\"/s//version = \"${NUMBER}.0.0\"/" "${VERSION_FILE}"
+            cargo update --workspace
+            echo "::warning::${VERSION_FILE} says ${CURRENT}; built as ${NUMBER}.0.0. Raise it in the repository too."
+          fi
+          echo "tag=v${NUMBER}" >> "${GITHUB_OUTPUT}"
+          echo "Release: v${NUMBER}" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Install Linux System Dependencies (FUSE3, WebKit2GTK, GTK3, Ayatana)
         run: |
@@ -128,10 +178,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  draft-release:
-    name: Draft Release ${{ needs.build.outputs.tag }}
+  release:
+    name: Release ${{ needs.build.outputs.tag }}
     needs: build
-    if: ${{ inputs.release }}
+    if: ${{ needs.build.outputs.tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -147,17 +197,21 @@ jobs:
         with:
           name: aksync-linux-x86_64
 
-      # Nothing is public until "Publish release" is pressed on the Releases page
-      - name: Create or Update Draft Release
+      # A draft is not public until "Publish release" is pressed on the Releases page
+      - name: Create or Update Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           FILES=(aksync-linux-x86_64.tar.gz aksync-linux-x86_64.tar.gz.sha256)
+          DRAFT=true
+          if [ "${RELEASE}" = "Publish release" ]; then DRAFT=false; fi
+
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --draft --target "${GITHUB_SHA}"
             gh release upload "${TAG}" "${FILES[@]}" --clobber
-            echo "Draft ${TAG} updated; its notes were kept." >> "${GITHUB_STEP_SUMMARY}"
+            gh release edit "${TAG}" --target "${GITHUB_SHA}" --draft="${DRAFT}"
+            echo "${TAG} updated (draft: ${DRAFT}); its notes were kept." >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
 
@@ -171,6 +225,6 @@ jobs:
               echo "**Full Changelog**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREVIOUS}...${TAG}"
             fi
           } > notes.md
-          gh release create "${TAG}" "${FILES[@]}" --draft \
+          gh release create "${TAG}" "${FILES[@]}" --draft="${DRAFT}" \
             --title "AkSync ${TAG}" --notes-file notes.md --target "${GITHUB_SHA}"
-          echo "Draft ${TAG} created. Edit and publish it on the Releases page." >> "${GITHUB_STEP_SUMMARY}"
+          echo "${TAG} created (draft: ${DRAFT})." >> "${GITHUB_STEP_SUMMARY}"

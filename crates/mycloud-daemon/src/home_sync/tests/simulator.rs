@@ -164,6 +164,7 @@ struct Cloud {
     dirs: BTreeSet<String>,
     keeps_dates: bool,
     has_slow_dates: bool,
+    copies: bool,
     last_version: u64,
     last_date: i64,
     /// Versions that were replaced by an upload of a computer that has not seen them
@@ -955,8 +956,34 @@ impl World {
                 } else {
                     3_153_600_000_000_000_000i64
                 };
-                let features = json!({ "SlowModTime": cloud.has_slow_dates });
+                let features = json!({ "SlowModTime": cloud.has_slow_dates, "Copy": cloud.copies, "DirMove": true });
                 json!({ "Precision": precision, "Features": features })
+            }
+            "operations/copyfile" => {
+                let (from, to) = (&params["srcRemote"], &params["dstRemote"]);
+                let from = from.as_str().unwrap_or_default();
+                match cloud.files.get(from).cloned() {
+                    Some(file) => {
+                        let to = to.as_str().unwrap_or_default();
+                        cloud.put(to, file.content, file.date, file.arrived_ns);
+                        json!({})
+                    }
+                    None => json!({ "status": 404, "error": "object not found" }),
+                }
+            }
+            "operations/movefile" => {
+                let path = |key: &str| params[key].as_str().unwrap_or_default().to_string();
+                match cloud.files.remove(&path("srcRemote")) {
+                    Some(file) => {
+                        cloud.files.insert(path("dstRemote"), file);
+                        json!({})
+                    }
+                    None => json!({ "status": 404, "error": "object not found" }),
+                }
+            }
+            "operations/deletefile" => {
+                cloud.files.remove(remote);
+                json!({})
             }
             "operations/list" if !remote.is_empty() && !cloud.dirs.contains(remote) => {
                 json!({ "status": 404, "error": "error in ListJSON: directory not found" })
@@ -1227,6 +1254,8 @@ struct Setup {
     computers: usize,
     keeps_dates: bool,
     has_slow_dates: bool,
+    /// The cloud can copy, so old versions are kept
+    copies: bool,
     is_home: bool,
     /// The synced folder lies on a disk of its own
     is_on_disk: bool,
@@ -1248,6 +1277,7 @@ impl Scenario {
             has_slow_dates: random.chance(25),
             is_home: random.chance(30),
             is_on_disk: random.chance(40),
+            copies: seed % 2 == 1,
         };
         let mut events = Vec::new();
         if random.chance(75) {
@@ -1408,6 +1438,10 @@ impl Known {
     ];
 
     fn is_shown(self) -> bool {
+        // Repaired on 2026-12-29, so they count like any other failure
+        if matches!(self, Self::EmptyLeftover | Self::UndatedUpload) {
+            return true;
+        }
         static SHOWN: std::sync::LazyLock<Vec<Known>> = std::sync::LazyLock::new(|| {
             let wanted = std::env::var("AKSYNC_SIM_SHOW").unwrap_or_default();
             let is_wanted = |known: &Known| wanted == "all" || wanted == format!("{known:?}");
@@ -1455,6 +1489,8 @@ const MAX_UNEXPLAINED_IN_TRASH: usize = 2;
 /// What the users have done
 #[derive(Default)]
 struct Ledger {
+    /// Renamed files and folders: old and new path
+    moves: Vec<(String, String)>,
     last_content: u64,
     /// Contents that must exist somewhere, and where they were written
     alive: BTreeMap<String, String>,
@@ -1480,6 +1516,21 @@ struct Ledger {
 }
 
 impl Ledger {
+    fn may_have_moved(&self, path: &str, content: &str) -> bool {
+        let content = content.to_string();
+        let mut paths = BTreeSet::from([path.to_string()]);
+        for (from, to) in self.moves.iter().rev() {
+            let earlier: Vec<_> = paths
+                .iter()
+                .filter(|path| is_at_or_below(path, to))
+                .map(|path| format!("{from}{}", &path[to.len()..]))
+                .collect();
+            paths.extend(earlier);
+        }
+        let mut keys = paths.into_iter().map(|path| (path, content.clone()));
+        keys.any(|key| self.placed.contains_key(&key))
+    }
+
     fn new_content(&mut self, path: &str, size: u8, has_own_size: bool) -> String {
         if size == 0 {
             self.place(path, "");
@@ -1627,6 +1678,7 @@ impl<'a> Simulation<'a> {
         let mut cloud = Cloud {
             keeps_dates: setup.keeps_dates,
             has_slow_dates: setup.has_slow_dates,
+            copies: setup.copies,
             ..Cloud::default()
         };
         cloud.put(VAULT_IDENTITY_FILE, IDENTITY.to_string(), FIRST_SECOND, 0);
@@ -1875,6 +1927,7 @@ impl<'a> Simulation<'a> {
         }
         let moved = self.files_at(c, from);
         std::fs::rename(&source, &dest).unwrap();
+        self.ledger.moves.push((from.to_string(), to.to_string()));
         // Also for an empty folder
         self.ledger.take_place(to);
         for (file, content) in moved {
@@ -1985,6 +2038,9 @@ impl<'a> Simulation<'a> {
                 ..CycleResults::default()
             });
             let mut cycle = SyncCycle {
+                own: &OwnSettings::default(),
+                keeps_versions: true,
+                transfers: SyncStatusBoard::default().transfers().reporter(),
                 upload_only: &BTreeSet::new(),
                 target_vault_path: &machine.target,
                 sync_hidden: false,
@@ -2133,7 +2189,7 @@ impl<'a> Simulation<'a> {
             }
         }
         if !has_cache {
-            self.note_lost_uploads(c);
+            self.note_lost_uploads(c, false);
         }
         let mut world = self.world();
         let World { cloud, rclones, .. } = &mut *world;
@@ -2155,8 +2211,11 @@ impl<'a> Simulation<'a> {
     }
 
     /// Uploads are lost with the cache of rclone. They must never have been the only copy of a content.
-    fn note_lost_uploads(&mut self, c: usize) {
-        if !Known::OwnVersionAsConflict.is_shown() {
+    fn note_lost_uploads(&mut self, c: usize, is_running: bool) {
+        // Repaired for a restart with a cloud that keeps dates. If the cache is deleted while rclone runs, a file that
+        // is deleted then can come back.
+        let is_repaired = self.setup.keeps_dates && !is_running;
+        if !is_repaired && !Known::OwnVersionAsConflict.is_shown() {
             for (path, entry) in self.entries(c) {
                 if entry.is_only_known_here() {
                     self.ledger.doubt_path(&path);
@@ -2416,7 +2475,7 @@ impl<'a> Simulation<'a> {
                 looks_empty,
             } => self.restart(c, clean, has_cache, looks_empty),
             Event::LoseCache { c } => {
-                self.note_lost_uploads(c);
+                self.note_lost_uploads(c, true);
                 self.world().rclones[c].lose_cache();
             }
             Event::Offline { c } => self.world().rclones[c].is_offline = true,
@@ -2662,7 +2721,8 @@ impl<'a> Simulation<'a> {
             let placed = self.ledger.placed.get(&key);
             let is_known = match &*content {
                 "" => self.ledger.empty.contains(&path),
-                _ => placed.is_some(),
+                // An edit can meet the folder at the place to which another computer has renamed it
+                _ => placed.is_some() || self.ledger.may_have_moved(&path, &content),
             };
             if !is_known {
                 return Err(Failure {
@@ -2826,6 +2886,10 @@ fn shrink(server: &Server, scenario: &Scenario, broken: Broken) -> Scenario {
             ..best.setup
         },
         Setup {
+            copies: false,
+            ..best.setup
+        },
+        Setup {
             is_home: false,
             ..best.setup
         },
@@ -2840,6 +2904,7 @@ fn shrink(server: &Server, scenario: &Scenario, broken: Broken) -> Scenario {
                 computers: setup.computers.min(best.setup.computers),
                 keeps_dates: setup.keeps_dates || best.setup.keeps_dates,
                 has_slow_dates: setup.has_slow_dates && best.setup.has_slow_dates,
+                copies: setup.copies && best.setup.copies,
                 is_home: setup.is_home && best.setup.is_home,
                 is_on_disk: setup.is_on_disk && best.setup.is_on_disk,
             },
@@ -3033,6 +3098,13 @@ fn simulate_for_long() {
 #[test]
 #[ignore = "needs AKSYNC_SIM_SEED"]
 fn replay_one_seed() {
+    if std::env::var_os("RUST_LOG").is_some() {
+        // What the engine says; fails only if another test has set it already
+        let _ = tracing_subscriber::fmt()
+            .without_time()
+            .with_test_writer()
+            .try_init();
+    }
     let _lock = lock_engine();
     let server = Server::start();
     let seed = from_env("AKSYNC_SIM_SEED").expect("AKSYNC_SIM_SEED is missing");

@@ -7,18 +7,7 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "title": "AkSync",
-        "width": 860,
-        "height": 580,
-        "minWidth": 740,
-        "minHeight": 500,
-        "resizable": true,
-        "visible": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }

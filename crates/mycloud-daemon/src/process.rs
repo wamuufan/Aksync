@@ -6,7 +6,7 @@ use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -438,6 +438,12 @@ fn has_exited(child: &mut Option<Child>) -> bool {
         .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
 }
 
+/// How long rclone may take to mount with `leftover_files` in its cache that are not uploaded
+fn mount_time_limit(base: Duration, leftover_files: u64) -> Duration {
+    let files = u32::try_from(leftover_files).unwrap_or(u32::MAX);
+    base.saturating_add(LEFTOVER_UPLOAD_CHECK_LIMIT.saturating_mul(files))
+}
+
 /// Awaits until target_path appears in /proc/self/mountinfo with a filesystem starting with fstype_prefix.
 /// Gives up at once when the mounting process `child` exits.
 async fn wait_for_mount(
@@ -618,7 +624,7 @@ fn rewrite_gtk_bookmarks(add: bool) {
         .map(str::to_string)
         .collect();
     if add {
-        lines.push(format!("file://{home}/.local/share/mycloud/vault MyCloud"));
+        lines.push(format!("file://{home}/.local/share/mycloud/vault AkSync"));
     }
     let new_content: String = lines.iter().map(|l| format!("{l}\n")).collect();
     if new_content != existing {
@@ -710,7 +716,7 @@ pub fn update_kde_places(
 
             if let Some(vault_url) = vault_url {
                 additions.push_str(&format!(
-                " <bookmark href=\"{}\">\n  <title>MyCloud</title>\n  <info>\n   <metadata owner=\"http://freedesktop.org\">\n    <bookmark:icon name=\"security-high\"/>\n   </metadata>\n   <metadata owner=\"http://www.kde.org\">\n    <ID>mycloud-vault-webdav</ID>\n    <isSystemItem>false</isSystemItem>\n    <IsHidden>false</IsHidden>\n   </metadata>\n  </info>\n </bookmark>\n",
+                " <bookmark href=\"{}\">\n  <title>AkSync</title>\n  <info>\n   <metadata owner=\"http://freedesktop.org\">\n    <bookmark:icon name=\"security-high\"/>\n   </metadata>\n   <metadata owner=\"http://www.kde.org\">\n    <ID>mycloud-vault-webdav</ID>\n    <isSystemItem>false</isSystemItem>\n    <IsHidden>false</IsHidden>\n   </metadata>\n  </info>\n </bookmark>\n",
                     escape_xml(vault_url)
                 ));
             }
@@ -799,10 +805,65 @@ struct RcloneCoreStatsResponse {
 
 #[derive(Debug, Deserialize)]
 struct RcloneTransfer {
+    /// Path relative to the remote root
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    size: i64,
+    #[serde(default)]
+    bytes: i64,
     speed: Option<f64>,
     /// Only set for uploads: a download goes to the reading program, not to another remote
     #[serde(rename = "dstFs")]
     dst_fs: Option<String>,
+}
+
+impl RcloneTransfer {
+    fn percent(&self) -> Option<u8> {
+        let size = u64::try_from(self.size).ok().filter(|size| *size > 0)?;
+        let done = u64::try_from(self.bytes).ok()?.min(size);
+        // At most 100, so it always fits
+        u8::try_from(u128::from(done) * 100 / u128::from(size)).ok()
+    }
+}
+
+/// What rclone is transferring, with the paths that the cloud knows
+#[derive(Debug, Default)]
+pub struct RawTransfers {
+    pub uploads: Vec<crate::transfers::CloudTransfer>,
+    pub downloads: Vec<crate::transfers::CloudTransfer>,
+}
+
+impl RawTransfers {
+    fn new(queue: Vec<QueuedUpload>, stats: &RcloneCoreStatsResponse) -> Self {
+        let running = || stats.transferring.iter().flatten();
+        let percents: HashMap<&str, Option<u8>> = running()
+            .filter(|transfer| transfer.dst_fs.is_some())
+            .map(|transfer| (transfer.name.as_str(), transfer.percent()))
+            .collect();
+        let uploads = queue
+            .into_iter()
+            .map(|upload| crate::transfers::CloudTransfer {
+                is_running: upload.uploading,
+                failures: upload.failures(),
+                size_bytes: u64::try_from(upload.size).unwrap_or(0),
+                percent: percents.get(upload.name.as_str()).copied().flatten(),
+                path: upload.name,
+            });
+        let downloads = running()
+            .filter(|transfer| transfer.dst_fs.is_none())
+            .map(|transfer| crate::transfers::CloudTransfer {
+                path: transfer.name.clone(),
+                is_running: true,
+                failures: 0,
+                size_bytes: u64::try_from(transfer.size).unwrap_or(0),
+                percent: transfer.percent(),
+            });
+        Self {
+            uploads: uploads.collect(),
+            downloads: downloads.collect(),
+        }
+    }
 }
 
 impl RcloneCoreStatsResponse {
@@ -1274,6 +1335,11 @@ pub fn cached_uploads(meta_dir: &Path) -> std::io::Result<BTreeSet<String>> {
 
 /// How long mounting waits for uploads left over from the previous run
 const LEFTOVER_UPLOADS_WAIT: Duration = Duration::from_secs(5);
+
+/// Before it mounts, rclone asks the cloud about every file that it still has to upload, one after the other. The wait
+/// for the mount is longer by this for each of them, because stopping rclone earlier only makes it start over.
+const LEFTOVER_UPLOAD_CHECK_LIMIT: Duration = Duration::from_secs(3);
+
 /// How long files stay in the cache of rclone after their last use, and how often it looks for them, if the backend
 /// keeps no dates. rclone then cannot notice that another computer has replaced a file by one of the same size, and
 /// shows its own copy as long as it has it. Files that are not uploaded always stay.
@@ -1312,6 +1378,9 @@ struct QueuedUpload {
     tries: u64,
     #[serde(default)]
     uploading: bool,
+    /// Of the encrypted file
+    #[serde(default)]
+    size: i64,
 }
 
 impl QueuedUpload {
@@ -1474,6 +1543,10 @@ pub struct CloudDates {
     pub kept: bool,
     /// Every date in a listing costs another request
     pub slow: bool,
+    /// The cloud can copy a file by itself
+    pub copies: bool,
+    /// The cloud can rename a folder in one step
+    pub moves_folders: bool,
 }
 
 /// Tells versions of a file apart where dates and sizes do not: the random parts at the beginning of the raw file,
@@ -1574,11 +1647,16 @@ fn parse_cloud_stat(reply: &serde_json::Value) -> Result<Option<CloudItem>, Stri
 
 fn parse_cloud_dates(reply: &serde_json::Value) -> Result<CloudDates, String> {
     let precision = reply.get("Precision").and_then(serde_json::Value::as_i64);
-    let slow = reply.get("Features").and_then(|f| f.get("SlowModTime"));
+    let feature = |name: &str| {
+        let value = reply.get("Features").and_then(|f| f.get(name));
+        value.and_then(serde_json::Value::as_bool).unwrap_or(false)
+    };
     Ok(CloudDates {
         kept: precision.ok_or("operations/fsinfo reply has no precision")?
             < PRECISION_WITHOUT_DATES,
-        slow: slow.and_then(serde_json::Value::as_bool).unwrap_or(false),
+        slow: feature("SlowModTime"),
+        copies: feature("Copy"),
+        moves_folders: feature("DirMove"),
     })
 }
 
@@ -1841,6 +1919,8 @@ pub struct RawMount {
     prewarm: bool,
     /// rclone has answered once; before that a failed call says nothing
     ready: AtomicBool,
+    /// How many files of earlier runs waited for their upload when this one started
+    leftover_files: AtomicU64,
     /// No leftover upload needs attention any more
     settled: AtomicBool,
     /// The vault identity is no leftover upload, so reading it does no harm
@@ -1868,6 +1948,7 @@ impl RawMount {
             run_id: crate::ipc::generate_random_token(),
             prewarm: config.optimizations.features.enable_vfs_prewarm,
             ready: AtomicBool::new(false),
+            leftover_files: AtomicU64::new(0),
             settled: AtomicBool::new(false),
             identity_readable: AtomicBool::new(false),
             leftovers: tokio::sync::Mutex::default(),
@@ -1879,6 +1960,11 @@ impl RawMount {
             plain_names: std::sync::Mutex::default(),
             confirmations: std::sync::Mutex::default(),
         }
+    }
+
+    /// Files of earlier runs that rclone checks before it mounts
+    pub fn leftover_files(&self) -> u64 {
+        self.leftover_files.load(Ordering::SeqCst)
     }
 
     pub fn run_id(&self) -> &str {
@@ -2012,6 +2098,49 @@ impl RawMount {
         parse_cloud_stat(&self.stat_reply(raw_file, timeout).await?)
     }
 
+    /// Copies a file inside the cloud, past the mount. The copy must not exist yet.
+    pub async fn copy_in_cloud(
+        &self,
+        raw_file: &str,
+        raw_copy: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let params = serde_json::json!({
+            "srcFs": self.remote,
+            "srcRemote": raw_file,
+            "dstFs": self.remote,
+            "dstRemote": raw_copy,
+        });
+        let copied = self.rc.call("operations/copyfile", &params, Some(timeout));
+        copied.await.map(|_| ())
+    }
+
+    /// Renames a file inside the cloud, past the mount. The new name must not exist yet.
+    pub async fn rename_in_cloud(
+        &self,
+        raw_file: &str,
+        raw_name: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let params = serde_json::json!({
+            "srcFs": self.remote,
+            "srcRemote": raw_file,
+            "dstFs": self.remote,
+            "dstRemote": raw_name,
+        });
+        let moved = self.rc.call("operations/movefile", &params, Some(timeout));
+        moved.await.map(|_| ())
+    }
+
+    /// Deletes one file in the cloud for good, past the mount. Only for files that this computer has just made.
+    pub async fn delete_in_cloud(&self, raw_file: &str, timeout: Duration) -> Result<(), String> {
+        let params = serde_json::json!({ "fs": self.remote, "remote": raw_file });
+        let deleted = self
+            .rc
+            .call("operations/deletefile", &params, Some(timeout));
+        deleted.await.map(|_| ())
+    }
+
     async fn stat_reply(
         &self,
         raw_file: &str,
@@ -2044,6 +2173,19 @@ impl RawMount {
     pub async fn refresh_directory(&self, raw_dir: &str) -> Result<(), String> {
         self.refresh_dirs(&mut BTreeSet::from([raw_dir.to_string()]))
             .await
+    }
+
+    /// The uploads in the queue and everything that is being transferred now
+    pub async fn transfers(&self) -> Result<RawTransfers, String> {
+        let nothing = serde_json::json!({});
+        let limit = Some(Duration::from_secs(3));
+        let (queue, stats) = tokio::try_join!(
+            self.rc.call("vfs/queue", &nothing, limit),
+            self.rc.call("core/stats", &nothing, limit)
+        )?;
+        let stats = RcloneCoreStatsResponse::deserialize(&stats)
+            .map_err(|e| format!("unexpected core/stats reply: {e}"))?;
+        Ok(RawTransfers::new(parse_upload_queue(&queue)?, &stats))
     }
 
     /// Raw paths of all files that are not uploaded yet. Fails if rclone still counts uploads whose names it does
@@ -3269,9 +3411,37 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Counts the files in the cache that rclone still has to upload, and notes the number for the status.
+    async fn count_leftover_files(&self) -> u64 {
+        let Some(cache_dir) = self.config.vault_cache_dir() else {
+            return 0;
+        };
+        let count =
+            tokio::task::spawn_blocking(move || cached_uploads(&cache_dir.join("vfsMeta"))).await;
+        let count = match count {
+            Ok(Ok(files)) => files.len() as u64,
+            Ok(Err(e)) => {
+                warn!("Cannot count the files that wait for their upload: {e}");
+                0
+            }
+            Err(_) => 0,
+        };
+        if let Some(mount) = self.raw_mounts.current() {
+            mount.leftover_files.store(count, Ordering::SeqCst);
+        }
+        count
+    }
+
     /// Waits until the raw mount is in the kernel mount table and rclone answers on its RC API.
     async fn wait_rclone_ready(&mut self) -> Result<(), ProcessError> {
         let (timeout, retry_interval) = self.ready_timing();
+        let leftover_files = self.count_leftover_files().await;
+        if leftover_files > 0 {
+            info!(
+                "rclone checks {leftover_files} files that wait for their upload before it mounts"
+            );
+        }
+        let timeout = mount_time_limit(timeout, leftover_files);
         wait_for_mount(
             "rclone",
             &mut self.rclone_child,
@@ -3996,6 +4166,7 @@ pub(crate) mod fake_rc {
             expected_cache_dir: default_rclone_cache_dir(),
             prewarm: false,
             ready: AtomicBool::new(true),
+            leftover_files: AtomicU64::new(0),
             settled: AtomicBool::new(false),
             identity_readable: AtomicBool::new(false),
             leftovers: tokio::sync::Mutex::default(),
@@ -4575,6 +4746,46 @@ mod tests {
     }
 
     #[test]
+    fn test_running_transfers_are_split_by_direction() {
+        let queue = serde_json::json!({ "queue": [
+            { "id": 1, "name": "d/up", "size": 200, "tries": 1, "uploading": true },
+            { "id": 2, "name": "d/again", "size": 9, "tries": 2, "uploading": false },
+        ]});
+        let stats: RcloneCoreStatsResponse = serde_json::from_value(serde_json::json!({
+            "transferring": [
+                { "name": "d/up", "size": 200, "bytes": 50, "dstFs": "remote:", "speed": 1.0 },
+                { "name": "d/down", "size": -1, "bytes": 5 },
+            ]
+        }))
+        .unwrap();
+        let raw = RawTransfers::new(parse_upload_queue(&queue).unwrap(), &stats);
+        let show = |list: &[crate::transfers::CloudTransfer]| -> Vec<_> {
+            list.iter()
+                .map(|t| {
+                    (
+                        t.path.clone(),
+                        t.is_running,
+                        t.failures,
+                        t.size_bytes,
+                        t.percent,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            show(&raw.uploads),
+            [
+                ("d/up".to_string(), true, 0, 200, Some(25)),
+                ("d/again".to_string(), false, 2, 9, None),
+            ]
+        );
+        assert_eq!(
+            show(&raw.downloads),
+            [("d/down".to_string(), true, 0, 0, None)]
+        );
+    }
+
+    #[test]
     fn test_transfer_speeds_are_split_by_direction() {
         // Fields as returned by rclone v1.76: only an upload has a destination remote
         let stats: RcloneCoreStatsResponse = serde_json::from_str(
@@ -4660,6 +4871,14 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(run("exec sleep 30"), None);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_rclone_gets_more_time_to_mount_for_every_waiting_file() {
+        let base = Duration::from_secs(60);
+        assert_eq!(mount_time_limit(base, 0), base);
+        assert!(mount_time_limit(base, 1400) > Duration::from_secs(1200));
+        assert!(mount_time_limit(base, u64::MAX) > base);
     }
 
     #[tokio::test]
@@ -5654,7 +5873,9 @@ mod tests {
             dates,
             CloudDates {
                 kept: false,
-                slow: true
+                slow: true,
+                copies: false,
+                moves_folders: false
             }
         );
     }

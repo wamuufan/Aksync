@@ -81,17 +81,24 @@ Passing cryptographic keys via CLI arguments (`--key-hex`) or environment variab
 ### D. Native KDE Plasma & GNOME Integration (`KWallet` + `user-places.xbel` + Live Theme Sync)
 - **Loopback WebDAV:** The two local WebDAV servers listen on `127.0.0.1` only and are protected by a random URL path, so Dolphin never asks for a password. Setting `MYCLOUD_WEBDAV_PASS` switches to Basic Auth with a `0600` `.htpasswd` file; `read_kwallet_webdav_password` then takes over a password that Dolphin saved in KWallet.
 - **Dolphin Places Integration:** `update_kde_places` dynamically registers the mounted vault in `~/.local/share/user-places.xbel` with native `folder-cloud` iconography.
-- **Live System Palette Extraction:** Reads `~/.config/kdeglobals` and GTK `gsettings` at runtime to extract the active desktop environment, dark/light scheme, and system accent color.
+- **Look of the desktop:** The window takes its colors, fonts and font size from Plasma (`kdeglobals`, the color scheme, or the settings portal) or from GNOME and other GTK desktops (the user's `gtk.css`, the theme, accent color and dark style), and follows changes while it is open. Light, dark, own colors and the size can be chosen in the settings.
 
 ### E. Two-Way Encrypted Folder Sync (`home_sync.rs`)
-Select standard folders (`Documents`, `Desktop`, `Pictures`, ...) or add any other folder, and AkSync keeps them identical to their copy in the vault, in both directions, every 30 seconds.
+Select standard folders (`Documents`, `Desktop`, `Pictures`, ...) or add any other folder, and AkSync backs them up to the vault, or keeps both sides identical in both directions, every 30 seconds.
 - **Where files go:** Standard folders are found through `~/.config/user-dirs.dirs`, so localized names work, and are stored under `home/` in the vault; added folders go under `custom/<alias>`. Everything is written through the mounted vault, so it is encrypted before it reaches the cloud cache.
 - **Conflicts:** If a file changed on both sides, both versions are kept; one of them is renamed to `name.sync-conflict-<timestamp>.ext`. For files of 50 MiB or more, the vault version goes to the vault's `Trash` instead, so large files are not duplicated.
 - **Deletions are recoverable:** A file deleted on the computer moves to `Trash` in the vault, where it is kept for 30 days by default. A file deleted in the vault moves to the desktop trash. If the other copy was edited in the meantime, the edit wins.
+- **Old versions:** Before a newer version of a file is uploaded, the previous one is copied inside the cloud to `Trash/_versions` in the vault and compared with the version this computer knows; a copy that does not match is removed again. By default versions are kept for 30 days and up to 5 GB in total, at most 10 per file and one per hour, for files up to 500 MB. This needs a cloud that can copy files by itself.
+- **Folders:** Empty folders are synced, and a deleted folder disappears on all computers. A folder is only removed when it is completely empty: if a hidden, unreadable or not yet synced file is in it, it stays.
+- **Renaming is quick:** A folder renamed on the computer is renamed in the vault in one step instead of being uploaded again, if the cloud supports it.
 - **Mass-deletion guard:** If a sync would delete more files than the limit (100 by default), it stops and notifies you.
 - **Unreadable is not deleted:** A file or folder that cannot be read, for example during a network problem, is never treated as deleted; it is tried again in the next cycle.
 - **Another vault is not a deletion:** The sync state belongs to one vault. After switching to another account or vault, both sides are merged and nothing is deleted.
 - **Upload-only mode:** Each synced home or custom folder can be switched from two-way sync to **Upload only**. Files in an upload-only folder are backed up to the vault, and AkSync never modifies, replaces, or deletes them on the computer; changes made on other computers are not applied locally, and local deletions move to the vault's `Trash`.
+- **Log file:** Warnings and errors of all AkSync programs are written to `~/.local/state/aksync/aksync.log`, which only you can read. It names files but never shows their content, and is set aside as `aksync.log.1` when it reaches 2 MB.
+- **Activity page:** Shows every upload and download that is running or waiting, also of files put directly into the vault, and separate histories of uploads, downloads, and deleted or changed files. An upload enters the history only after the cloud has confirmed it.
+- **Settings of single folders:** Each synced folder can have its own choice for hidden files, the deletion limit, the time and size limits of the Trash, and old versions. What is left empty follows the general settings. The files of a folder with its own size limit do not count towards the general one.
+- **Direction of new folders:** A newly added folder starts as **Upload only**; the default can be changed in the settings. If the vault already has files of new folders, AkSync asks once whether they should be downloaded here, too. Folders that are already set up keep their direction.
 
 ---
 
@@ -122,7 +129,7 @@ The cryptographic engine ([`crates/mycloud-crypto`](crates/mycloud-crypto)) impl
 AkSync features a clean, edge-to-edge split-view native utility interface that adapts to the active Linux desktop environment:
 - **KDE Plasma (`.de-kde`):** Crisp `4px` widget radii, `1px` bordered Breeze buttons, left-accented navigation indicators, and native `kdeglobals` color synchronization.
 - **GNOME / GTK (`.de-gnome`):** `6px`/`8px` Libadwaita widget radii, flat filled button styling, and pill-shaped sidebar navigation items.
-- **Live Interface Scaling:** Supports instant `90%`, `100%`, `110%`, `125%`, and `150%` UI scaling via the Settings tab or `Ctrl + +`, `Ctrl + -`, and `Ctrl + 0` keyboard shortcuts.
+- **Live Interface Scaling:** Follows the size of the desktop by default, and can be set to `90%`, `110%`, `125%`, or `150%` of it via the Settings tab or `Ctrl + +`, `Ctrl + -`, and `Ctrl + 0` keyboard shortcuts.
 
 ---
 
@@ -143,11 +150,13 @@ AkSync features a clean, edge-to-edge split-view native utility interface that a
 ```text
 AkSync/
 ├── .github/workflows/
-│   └── release.yml            # Test build on every push; draft release on request
+│   ├── ci.yml                 # Format, lint and tests on every push
+│   └── release.yml            # Package and release, started by hand
 ├── crates/
 │   ├── mycloud-crypto/        # Format v3 (AKS3) XChaCha20-Poly1305, Argon2id, DirIV, DEK/KEK envelope encryption
 │   ├── mycloud-fuse/          # Multi-threaded FUSE (/dev/fuse) cryptographic filesystem driver
 │   ├── mycloud-daemon/        # Background orchestrator, Unix IPC server, rclone/WebDAV/KWallet/HomeSync supervisor
+│   ├── mycloud-theme/         # Colors and fonts of the desktop, shared by the native shell and the interface
 │   └── mycloud-gui/           # Leptos (WASM) reactive frontend + src-tauri/ native desktop & system tray shell
 ├── scripts/
 │   ├── build.sh               # Automated production build script (Trunk WASM + Cargo workspace release)

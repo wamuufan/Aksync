@@ -35,6 +35,14 @@ fn default_trash_max_size_mb() -> u64 {
     5120
 }
 
+fn default_keep_versions() -> bool {
+    true
+}
+
+fn default_new_folders_upload_only() -> bool {
+    true
+}
+
 fn default_max_delete_threshold() -> u32 {
     100
 }
@@ -103,9 +111,18 @@ pub struct DaemonConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upload_only_folders: Vec<String>,
 
+    /// Whether the files of newly added folders are only uploaded. Folders that are already set up keep their
+    /// direction.
+    #[serde(default = "default_new_folders_upload_only")]
+    pub new_folders_upload_only: bool,
+
     /// Custom user-specified folders (inside or outside $HOME) synced to `vault/custom/<alias>`
     #[serde(default)]
     pub custom_sync_folders: Vec<CustomSyncFolder>,
+
+    /// The settings that single folders have of their own. They are kept while a folder is not selected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_settings: Vec<crate::folder_settings::FolderSettingsEntry>,
 
     /// Whether to synchronize hidden files and directories (starting with dot) (default: false)
     #[serde(default)]
@@ -138,6 +155,18 @@ pub struct DaemonConfig {
     /// Maximum allowed Trash size in MiB before oldest files are pruned (0 disables size-based pruning)
     #[serde(default = "default_trash_max_size_mb")]
     pub trash_max_size_mb: u64,
+
+    /// Whether the version that an upload replaces is kept in the vault Trash
+    #[serde(default = "default_keep_versions")]
+    pub keep_versions: bool,
+
+    /// Number of days to keep old versions (0 disables the limit)
+    #[serde(default = "default_trash_retention_days")]
+    pub version_retention_days: u32,
+
+    /// Size of all old versions in MiB before the oldest ones are removed (0 disables the limit)
+    #[serde(default = "default_trash_max_size_mb")]
+    pub version_max_size_mb: u64,
 
     /// Maximum deletions allowed in a single folder sync cycle before aborting (0 disables limit)
     #[serde(default = "default_max_delete_threshold")]
@@ -172,7 +201,9 @@ impl Default for DaemonConfig {
             vault_verification_tag: None,
             selected_sync_folders: Vec::new(),
             upload_only_folders: Vec::new(),
+            new_folders_upload_only: default_new_folders_upload_only(),
             custom_sync_folders: Vec::new(),
+            folder_settings: Vec::new(),
             sync_hidden_files: opt.sync.default_sync_hidden_files,
             webdav_password: None,
             custom_client_id: None,
@@ -181,6 +212,9 @@ impl Default for DaemonConfig {
             wrapped_dmk_recovery: None,
             trash_retention_days: default_trash_retention_days(),
             trash_max_size_mb: default_trash_max_size_mb(),
+            keep_versions: default_keep_versions(),
+            version_retention_days: default_trash_retention_days(),
+            version_max_size_mb: default_trash_max_size_mb(),
             max_delete_threshold: default_max_delete_threshold(),
             upload_limit_kbps: 0,
             download_limit_kbps: 0,
