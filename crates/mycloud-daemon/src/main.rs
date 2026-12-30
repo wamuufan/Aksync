@@ -1,4 +1,6 @@
+pub mod cloud_notices;
 pub mod config;
+pub mod device_key_store;
 pub mod direction;
 pub mod folder_settings;
 pub mod home_sync;
@@ -323,6 +325,14 @@ impl Supervisor {
         if remount {
             home_sync::require_vault_check(&self.state.target_mount_path);
         }
+        if self.manager.rclone_pid().is_none() && !self.skip_rclone {
+            let (vault, cfg) = (self.state.target_mount_path.clone(), cfg.clone());
+            let unchanged = tokio::task::spawn_blocking(move || {
+                home_sync::uploads_with_unchanged_files(&vault, &cfg)
+            });
+            self.manager
+                .set_repeatable_uploads(unchanged.await.unwrap_or_default());
+        }
 
         let interrupted = self.interrupted();
         let result = tokio::select! {
@@ -480,6 +490,7 @@ impl Supervisor {
             Some(_) => {}
             None => self.manager.webdav_backoff.record_healthy(),
         }
+        self.reconcile_file_manager_places().await;
         self.manager.check_places().await;
         self.save_webdav_token().await;
 
@@ -510,6 +521,60 @@ impl Supervisor {
         self.current_state() == SyncState::Idle
             && self.state.sync_status.wants_early_cycle()
             && self.manager.has_empty_upload_queue().await
+    }
+
+    /// Applies changes to `file_manager_places` immediately while the vault stays mounted.
+    async fn on_places_changed(&mut self) {
+        let state = Arc::clone(&self.state);
+        let _services = state.services_lock.lock().await;
+        let enabled = self.state.daemon_config.read().await.file_manager_places;
+        let can_serve = !matches!(
+            self.current_state(),
+            SyncState::Locked
+                | SyncState::SetupRequired
+                | SyncState::Connecting
+                | SyncState::Offline
+        ) && self.state.master_key.read().await.is_some();
+
+        self.manager
+            .sync_file_manager_places(enabled, self.skip_rclone)
+            .await;
+
+        if enabled && can_serve {
+            if !self.skip_rclone && self.manager.webdav_pid().is_none() {
+                if let Err(e) = self.manager.spawn_webdav().await {
+                    warn!("Failed to spawn rclone WebDAV: {}", e);
+                }
+            }
+            if self.manager.fuse_pid().is_some() && self.manager.vault_webdav_pid().is_none() {
+                if let Err(e) = self.manager.spawn_vault_webdav().await {
+                    warn!("Failed to spawn Vault WebDAV server: {}", e);
+                }
+            }
+            self.save_webdav_token().await;
+        }
+        self.publish_pids().await;
+    }
+
+    /// Ensures running WebDAV servers match `file_manager_places`. If the places are off, uploads that wait for the cloud
+    /// drive are found by `start_services`, and here the server is stopped once they are finished.
+    async fn reconcile_file_manager_places(&mut self) {
+        let enabled = self.state.daemon_config.read().await.file_manager_places;
+        if enabled {
+            if self.manager.file_manager_places_enabled() != enabled {
+                self.on_places_changed().await;
+            }
+            return;
+        }
+        let had_any = self.manager.webdav_pid().is_some()
+            || self.manager.vault_webdav_pid().is_some()
+            || self.manager.file_manager_places_enabled();
+        if had_any {
+            self.manager
+                .sync_file_manager_places(false, self.skip_rclone)
+                .await;
+            self.publish_pids().await;
+        }
     }
 
     /// Starts the periodic sync. A failed sync must not stop later ones: retry from `Error` as long as the
@@ -678,6 +743,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    if let Err(e) = home_sync::prepare_sync_state_dir(&mount_path) {
+        warn!("Could not prepare the directory for the state of the sync: {e}");
+    }
+
     let (sync_state_tx, mut sync_state_rx) = watch::channel(initial_state.clone());
     let (ipc_shutdown_tx, _) = broadcast::channel::<()>(16);
     let (app_shutdown_tx, mut app_shutdown_rx) = mpsc::channel::<()>(1);
@@ -701,6 +770,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         vault_webdav_addr,
         webdav_user,
         webdav_pass,
+        file_manager_places: initial_config.file_manager_places,
         htpasswd_path: process::htpasswd_path(),
         bwlimit: process::format_rclone_bwlimit(
             initial_config.upload_limit_kbps,
@@ -725,6 +795,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         services_lock: tokio::sync::Mutex::new(()),
         has_services: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
+        places_changed: Arc::new(tokio::sync::Notify::new()),
+        device_key_store: Arc::new(device_key_store::SecretServiceKeyStore::new()),
+        store_timeouts: device_key_store::StoreTimeouts::default(),
+        auto_unlock: device_key_store::AutoUnlockState::default(),
+        auto_unlock_lock: tokio::sync::Mutex::new(()),
         socket: std::sync::Mutex::default(),
         sync_status: home_sync::SyncStatusBoard::default(),
         optimizations: optimizations.clone(),
@@ -744,6 +819,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut sigint = signal(SignalKind::interrupt())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(None);
     let supervisor_shutdown_rx = shutdown_rx.clone();
+    tokio::spawn(cloud_notices::follow(Arc::clone(&shared_state)));
+    tokio::spawn(home_sync::overdue_edits::follow(Arc::clone(&shared_state)));
     let shutdown_state = Arc::clone(&shared_state);
     tokio::spawn(async move {
         tokio::select! {
@@ -770,6 +847,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         SyncState::Connecting => supervisor.on_state_change().await,
         SyncState::Locked => {
             info!("Vault is locked. Awaiting UnlockVault command via IPC...");
+            ipc::spawn_startup_auto_unlock(Arc::clone(&shared_state)).await;
         }
         _ => info!("Setup is incomplete. Waiting for First-Time Setup Wizard via IPC..."),
     }
@@ -801,6 +879,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             Ok(()) = sync_state_rx.changed() => supervisor.on_state_change().await,
+            () = shared_state.places_changed.notified() => supervisor.on_places_changed().await,
             _ = home_sync_interval.tick() => supervisor.on_sync_interval(),
             _ = stats_interval.tick() => supervisor.on_tick().await,
         }
@@ -841,7 +920,12 @@ mod tests {
             .unwrap_err()
             .contains("already running"));
         drop(first);
-        assert!(lock_single_instance(&socket).is_ok());
+        // A program that another test starts at this moment holds a copy of the lock until its exec
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while let Err(e) = lock_single_instance(&socket) {
+            assert!(Instant::now() < deadline, "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -871,6 +955,11 @@ mod tests {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: device_key_store::StoreTimeouts::default(),
+            auto_unlock: device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: home_sync::SyncStatusBoard::default(),
             optimizations: config::OptimizationConfig::default(),

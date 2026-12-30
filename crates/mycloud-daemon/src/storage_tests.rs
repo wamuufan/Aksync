@@ -217,6 +217,7 @@ fn manager(home: &Path, optimizations: &config::OptimizationConfig) -> ProcessMa
         vault_webdav_addr: addr(),
         webdav_user: "mycloud".to_string(),
         webdav_pass: ipc::generate_random_token(),
+        file_manager_places: false,
         htpasswd_path: home.join("run/webdav.htpasswd"),
         bwlimit: "off".to_string(),
         optimizations: optimizations.clone(),
@@ -246,6 +247,11 @@ impl Daemon {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: std::sync::atomic::AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(crate::device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: crate::device_key_store::StoreTimeouts::default(),
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: home_sync::SyncStatusBoard::default(),
             optimizations,
@@ -607,6 +613,7 @@ async fn test_cloud_drive_has_a_bookmark_and_finishes_its_uploads() {
     std::fs::write(home.join(".config/rclone/rclone.conf"), conf).unwrap();
     let mut manager = manager(&home, &config::OptimizationConfig::load_embedded());
     fake_rc::set_upload_wait(&mut manager, Duration::from_secs(10));
+    fake_rc::set_file_manager_places(&mut manager, true);
     manager.spawn_webdav().await.unwrap();
     let [Some(bookmark), None] = fake_rc::places(&manager) else {
         panic!("{:?}", fake_rc::places(&manager));

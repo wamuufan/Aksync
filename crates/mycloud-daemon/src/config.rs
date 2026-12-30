@@ -148,6 +148,10 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub wrapped_dmk_recovery: Option<String>,
 
+    /// Hex-encoded wrapped Data Master Key (encrypted with the random device key kept in the desktop key store)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_dmk_device: Option<String>,
+
     /// Number of days to retain deleted files in Trash (0 disables age-based pruning)
     #[serde(default = "default_trash_retention_days")]
     pub trash_retention_days: u32,
@@ -180,6 +184,10 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub download_limit_kbps: u64,
 
+    /// Whether to expose the cloud drive and vault as local WebDAV places in the file manager
+    #[serde(default)]
+    pub file_manager_places: bool,
+
     /// Whether to skip scheduled background syncs on metered connections
     #[serde(default)]
     pub pause_on_metered: bool,
@@ -210,6 +218,7 @@ impl Default for DaemonConfig {
             custom_client_secret: None,
             wrapped_dmk: None,
             wrapped_dmk_recovery: None,
+            wrapped_dmk_device: None,
             trash_retention_days: default_trash_retention_days(),
             trash_max_size_mb: default_trash_max_size_mb(),
             keep_versions: default_keep_versions(),
@@ -218,6 +227,7 @@ impl Default for DaemonConfig {
             max_delete_threshold: default_max_delete_threshold(),
             upload_limit_kbps: 0,
             download_limit_kbps: 0,
+            file_manager_places: false,
             pause_on_metered: false,
         }
     }

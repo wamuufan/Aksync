@@ -240,6 +240,13 @@ pub struct TrashStatsPayload {
     pub total_bytes: u64,
 }
 
+/// Automatic vault unlock status returned by `GetAutoUnlock` and `SetAutoUnlock`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AutoUnlockStatusPayload {
+    pub enabled: bool,
+    pub available: bool,
+}
+
 /// Bandwidth limit and metered-connection settings payload
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct NetworkSettingsPayload {
@@ -284,6 +291,9 @@ pub enum IpcCommand {
     /// Whether newly added folders are only uploaded
     GetNewFoldersUploadOnly,
     SetNewFoldersUploadOnly(bool),
+    /// Whether the cloud drive and vault are exposed as local WebDAV places in the file manager
+    GetFileManagerPlaces,
+    SetFileManagerPlaces(bool),
     /// New folders that the vault already has files of
     GetDirectionQuestions,
     AnswerDirectionQuestions(Vec<crate::direction::DirectionAnswer>),
@@ -320,6 +330,9 @@ pub enum IpcCommand {
     ListRemoteVaults,
     VerifyCloudVaultRecoveryKey(VerifyRecoveryKeyPayload),
     RecoverCloudVault(RecoverCloudVaultPayload),
+    /// Whether the vault opens automatically at daemon startup using the desktop key store
+    GetAutoUnlock,
+    SetAutoUnlock(bool),
     UnlockVault(String),
     ChangePassphrase(ChangePassphrasePayload),
     RecoverVault(RecoverVaultPayload),
@@ -342,6 +355,7 @@ impl IpcCommand {
                 | Self::GetSyncFolders
                 | Self::GetCustomSyncFolders
                 | Self::GetNewFoldersUploadOnly
+                | Self::GetFileManagerPlaces
                 | Self::GetDirectionQuestions
                 | Self::GetFolderSettings
                 | Self::GetSyncHiddenFiles
@@ -352,6 +366,7 @@ impl IpcCommand {
                 | Self::GetVersionSettings
                 | Self::GetSyncActivity
                 | Self::GetCloudProviderStatus
+                | Self::GetAutoUnlock
                 | Self::Shutdown
         )
     }
@@ -369,6 +384,8 @@ pub enum IpcResponse {
         target_mount_path: String,
         #[serde(default)]
         sync: crate::home_sync::SyncSummary,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_unlock_waiting: bool,
     },
     SyncDetails(crate::home_sync::SyncDetails),
     SetupStatus(SetupStatusPayload),
@@ -377,6 +394,7 @@ pub enum IpcResponse {
     SyncFolders(Vec<crate::home_sync::SyncFolderInfo>),
     CustomSyncFolders(Vec<crate::config::CustomSyncFolder>),
     NewFoldersUploadOnly(bool),
+    FileManagerPlaces(bool),
     DirectionQuestions(Vec<crate::direction::DirectionQuestion>),
     FolderSettings(FolderSettingsPayload),
     SyncHiddenFiles(bool),
@@ -387,6 +405,7 @@ pub enum IpcResponse {
     VersionSettings(VersionSettingsPayload),
     SyncActivity(Vec<crate::home_sync::SyncActivityEntry>),
     CloudProviderStatus(CloudProviderStatusPayload),
+    AutoUnlock(AutoUnlockStatusPayload),
     RemoteVaults(Vec<String>),
     Ok(String),
     Err(String),
@@ -449,6 +468,13 @@ pub struct DaemonSharedState {
     pub socket: std::sync::Mutex<Option<BoundSocket>>,
     /// Set once by `begin_shutdown`, never cleared. Unlike `SyncState::Offline` nothing can overwrite it.
     pub shutting_down: AtomicBool,
+    /// Notified when `file_manager_places` changes so the supervisor applies it immediately
+    pub places_changed: Arc<tokio::sync::Notify>,
+    pub device_key_store: Arc<dyn crate::device_key_store::DeviceKeyStore>,
+    pub store_timeouts: crate::device_key_store::StoreTimeouts,
+    pub auto_unlock: crate::device_key_store::AutoUnlockState,
+    /// Serializes enabling and disabling automatic unlock across IPC connections
+    pub auto_unlock_lock: tokio::sync::Mutex<()>,
     pub optimizations: crate::config::OptimizationConfig,
     pub rc_addr: String,
     pub rc_user: String,
@@ -495,6 +521,7 @@ impl DaemonSharedState {
     pub async fn begin_shutdown(&self) {
         self.remove_socket();
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.auto_unlock.cancel();
         self.sync_status.clear();
         self.sync_state.send_replace(SyncState::Offline);
         crate::home_sync::cancel_active_home_sync();
@@ -558,6 +585,328 @@ impl DaemonSharedState {
             .map_err(|e| format!("Failed to save config: {e}"))?;
         *cfg = next;
         Ok(value)
+    }
+}
+
+/// Best-effort deletion of a vault's device key from the desktop key store.
+async fn best_effort_delete_device_key(state: &Arc<DaemonSharedState>, vault_id: &str) {
+    if vault_id.trim().is_empty() {
+        return;
+    }
+    if let Err(err) = crate::device_key_store::delete_with_timeout(
+        &*state.device_key_store,
+        vault_id,
+        state.store_timeouts.delete,
+    )
+    .await
+    {
+        warn!("Could not delete the device key from the key store: {err}");
+    }
+}
+
+async fn enable_auto_unlock(state: &Arc<DaemonSharedState>) -> IpcResponse {
+    let dmk = {
+        let state_now = state.sync_state.borrow().clone();
+        if matches!(
+            state_now,
+            SyncState::Locked | SyncState::SetupRequired | SyncState::Offline
+        ) {
+            return IpcResponse::Err("auto_unlock_vault_locked".to_string());
+        }
+        match state.master_key.read().await.clone() {
+            Some(key) => key,
+            None => return IpcResponse::Err("auto_unlock_vault_locked".to_string()),
+        }
+    };
+
+    let storage_of = |cfg: &DaemonConfig| {
+        (
+            cfg.storage_id.clone(),
+            cfg.rclone_remote.clone(),
+            cfg.rclone_root_prefix.clone(),
+        )
+    };
+    let (storage, vault_id, already_enabled) = {
+        let cfg = state.daemon_config.read().await;
+        (
+            storage_of(&cfg),
+            cfg.vault_verification_tag
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            cfg.wrapped_dmk_device.is_some(),
+        )
+    };
+    let Some(vault_id) = vault_id else {
+        return IpcResponse::Err("auto_unlock_no_vault_id".to_string());
+    };
+    if already_enabled {
+        let available = crate::device_key_store::check_available(
+            &*state.device_key_store,
+            state.store_timeouts.availability,
+        )
+        .await;
+        return IpcResponse::AutoUnlock(AutoUnlockStatusPayload {
+            enabled: true,
+            available,
+        });
+    }
+
+    let device_key = crate::device_key_store::DeviceKey::generate();
+    let wrapped = match KeyDerivation::wrap_key(device_key.as_bytes(), &dmk) {
+        Ok(wrapped) => wrapped,
+        Err(_) => return IpcResponse::Err("auto_unlock_wrap_failed".to_string()),
+    };
+    drop(dmk);
+
+    if let Err(err) = crate::device_key_store::save_with_timeout(
+        &*state.device_key_store,
+        &vault_id,
+        &device_key,
+        state.store_timeouts.save,
+    )
+    .await
+    {
+        warn!("Could not save the device key in the key store: {err}");
+        best_effort_delete_device_key(state, &vault_id).await;
+        return IpcResponse::Err(err.code().to_string());
+    }
+
+    let read_back = match crate::device_key_store::load_with_timeout(
+        &*state.device_key_store,
+        &vault_id,
+        state.store_timeouts.load,
+    )
+    .await
+    {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            best_effort_delete_device_key(state, &vault_id).await;
+            return IpcResponse::Err("auto_unlock_verify_failed".to_string());
+        }
+        Err(err) => {
+            warn!("Could not read back the device key from the key store: {err}");
+            best_effort_delete_device_key(state, &vault_id).await;
+            return IpcResponse::Err(err.code().to_string());
+        }
+    };
+    let verified = read_back.ct_eq(&device_key);
+    drop(read_back);
+    drop(device_key);
+    if !verified {
+        best_effort_delete_device_key(state, &vault_id).await;
+        return IpcResponse::Err("auto_unlock_verify_failed".to_string());
+    }
+
+    let still_open = !state.is_shutting_down()
+        && state.master_key.read().await.is_some()
+        && !matches!(
+            *state.sync_state.borrow(),
+            SyncState::Locked | SyncState::SetupRequired | SyncState::Offline
+        );
+    if !still_open {
+        best_effort_delete_device_key(state, &vault_id).await;
+        return IpcResponse::Err("auto_unlock_vault_locked".to_string());
+    }
+
+    let saved = state
+        .update_config(|cfg| {
+            let locked = matches!(
+                *state.sync_state.borrow(),
+                SyncState::Locked | SyncState::SetupRequired | SyncState::Offline
+            );
+            if locked || state.is_shutting_down() {
+                return Err("auto_unlock_vault_locked".to_string());
+            }
+            if cfg.vault_verification_tag.as_deref() != Some(vault_id.as_str())
+                || storage_of(cfg) != storage
+            {
+                return Err("auto_unlock_vault_changed".to_string());
+            }
+            cfg.wrapped_dmk_device = Some(wrapped);
+            Ok(())
+        })
+        .await;
+    if let Err(err) = saved {
+        warn!("Failed to save automatic unlock configuration: {err}");
+        best_effort_delete_device_key(state, &vault_id).await;
+        let code = if err == "auto_unlock_vault_changed" || err == "auto_unlock_vault_locked" {
+            err
+        } else {
+            "auto_unlock_config_save_failed".to_string()
+        };
+        return IpcResponse::Err(code);
+    }
+
+    IpcResponse::AutoUnlock(AutoUnlockStatusPayload {
+        enabled: true,
+        available: true,
+    })
+}
+
+async fn disable_auto_unlock(state: &Arc<DaemonSharedState>) -> IpcResponse {
+    state.auto_unlock.cancel();
+    let vault_id = match state
+        .update_config(|cfg| {
+            cfg.wrapped_dmk_device = None;
+            Ok(cfg.vault_verification_tag.clone())
+        })
+        .await
+    {
+        Ok(tag) => tag,
+        Err(err) => {
+            warn!("Failed to disable automatic unlock in config: {err}");
+            return IpcResponse::Err("auto_unlock_config_save_failed".to_string());
+        }
+    };
+
+    if let Some(tag) = vault_id.filter(|s| !s.trim().is_empty()) {
+        if let Err(err) = crate::device_key_store::delete_with_timeout(
+            &*state.device_key_store,
+            &tag,
+            state.store_timeouts.delete,
+        )
+        .await
+        {
+            warn!("Automatic unlock disabled, but removing the key store entry failed: {err}");
+            return IpcResponse::Err("auto_unlock_off_delete_failed".to_string());
+        }
+    }
+
+    let available = crate::device_key_store::check_available(
+        &*state.device_key_store,
+        state.store_timeouts.availability,
+    )
+    .await;
+    IpcResponse::AutoUnlock(AutoUnlockStatusPayload {
+        enabled: false,
+        available,
+    })
+}
+
+/// Starts the single background automatic unlock attempt when enabled in `config.toml`.
+/// Sets the pending flag before returning so `GetStatus` reflects it immediately.
+pub async fn spawn_startup_auto_unlock(state: Arc<DaemonSharedState>) {
+    if *state.sync_state.borrow() != SyncState::Locked || state.is_shutting_down() {
+        return;
+    }
+    let (vault_id, wrapped) = {
+        let cfg = state.daemon_config.read().await;
+        if !cfg.vault_initialized {
+            return;
+        }
+        match (
+            cfg.vault_verification_tag
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            cfg.wrapped_dmk_device
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(id), Some(wrapped)) => (id, wrapped),
+            _ => return,
+        }
+    };
+    let Some((gen, mut gen_rx)) = state.auto_unlock.begin_once() else {
+        return;
+    };
+    tokio::spawn(async move {
+        run_startup_auto_unlock(state, gen, &mut gen_rx, vault_id, wrapped).await;
+    });
+}
+
+async fn run_startup_auto_unlock(
+    state: Arc<DaemonSharedState>,
+    gen: u64,
+    gen_rx: &mut tokio::sync::watch::Receiver<u64>,
+    vault_id: String,
+    wrapped: String,
+) {
+    let loaded = tokio::select! {
+        biased;
+        _ = gen_rx.wait_for(|g| *g != gen) => return,
+        res = crate::device_key_store::load_when_started(
+            &*state.device_key_store,
+            &vault_id,
+            state.store_timeouts.load,
+        ) => res,
+    };
+
+    let device_key = match loaded {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            info!("Automatic unlock skipped: no device key found in the desktop key store");
+            state.auto_unlock.finish_if_current(gen);
+            return;
+        }
+        Err(err) => {
+            warn!("Automatic unlock failed: {err}");
+            state.auto_unlock.finish_if_current(gen);
+            return;
+        }
+    };
+
+    let dmk = match KeyDerivation::unwrap_key(device_key.as_bytes(), &wrapped) {
+        Ok(key) => key,
+        Err(_) => {
+            drop(device_key);
+            warn!("Automatic unlock failed: wrapped key could not be unwrapped");
+            state.auto_unlock.finish_if_current(gen);
+            return;
+        }
+    };
+    drop(device_key);
+
+    let verified = {
+        let engine = CryptoEngine::from_key(*dmk);
+        engine.verify_vault_token(&vault_id)
+    };
+    if !verified {
+        warn!("Automatic unlock failed: vault verification failed");
+        state.auto_unlock.finish_if_current(gen);
+        return;
+    }
+
+    let still_matches = {
+        let cfg = state.daemon_config.read().await;
+        cfg.vault_initialized
+            && cfg.vault_verification_tag.as_deref() == Some(vault_id.as_str())
+            && cfg.wrapped_dmk_device.as_deref() == Some(wrapped.as_str())
+    };
+    if !still_matches {
+        state.auto_unlock.finish_if_current(gen);
+        return;
+    }
+
+    let unlocked = {
+        let mut guard = state.master_key.write().await;
+        let mut accepted = false;
+        state.sync_state.send_if_modified(|current| {
+            if state.is_shutting_down()
+                || *current != SyncState::Locked
+                || !state.auto_unlock.complete_if_current(gen)
+            {
+                return false;
+            }
+            state.sync_status.clear();
+            *current = SyncState::Connecting;
+            accepted = true;
+            true
+        });
+        if accepted {
+            if let Some(ref old) = *guard {
+                munlock_key_slice(old);
+            }
+            *guard = Some(dmk);
+            if let Some(ref new) = *guard {
+                mlock_key_slice(new);
+            }
+        }
+        accepted
+    };
+    if unlocked {
+        info!("Vault unlocked automatically using the desktop key store");
+    } else {
+        state.auto_unlock.finish_if_current(gen);
     }
 }
 
@@ -676,7 +1025,7 @@ async fn set_folder_settings(
             }
             let before = cfg.clone();
             cfg.set_folder_settings(&key, settings);
-            note_hidden_files(&state.target_mount_path, &before, cfg)
+            note_name_filters(&state.target_mount_path, &before, cfg)
         })
         .await?;
     if has_switched_off {
@@ -690,11 +1039,11 @@ async fn set_folder_settings(
     Ok(folder_settings(state).await)
 }
 
-/// Called before a configuration is saved that may sync hidden files in other folders than before. Where they are
+/// Called before a configuration is saved that may sync hidden files or excluded names in other folders than before. Where they are
 /// synced from now on, known ones may have been deleted while nobody looked at them, which is no deletion in the
 /// vault. Returns true if they are no longer synced in some folder: a running cycle has to stop then, because the user
 /// may delete them now.
-fn note_hidden_files(
+fn note_name_filters(
     vault: &std::path::Path,
     before: &DaemonConfig,
     after: &DaemonConfig,
@@ -707,16 +1056,22 @@ fn note_hidden_files(
         let path = crate::home_sync::get_custom_manifest_path(vault, &custom.alias);
         (crate::home_sync::FolderKey::custom(&custom.alias), path)
     });
+    use crate::home_sync::NameFilter;
     let mut has_switched_off = false;
     for (folder, manifest_path) in home.chain(custom) {
-        match (
-            before.syncs_hidden_files(&folder),
-            after.syncs_hidden_files(&folder),
-        ) {
-            (false, true) => mark_selected(&manifest_path)?,
-            (true, false) => has_switched_off = true,
-            (true, true) | (false, false) => {}
+        let (before, after) = (before.name_filter(&folder), after.name_filter(&folder));
+        // True if one leaves out something that the other one syncs
+        let leaves_out_more = |one: NameFilter<'_>, other: NameFilter<'_>| {
+            (!one.sync_hidden && other.sync_hidden)
+                || one
+                    .excluded
+                    .iter()
+                    .any(|name| !other.excluded.contains(name))
+        };
+        if leaves_out_more(before, after) {
+            mark_selected(&manifest_path)?;
         }
+        has_switched_off |= leaves_out_more(after, before);
     }
     Ok(has_switched_off)
 }
@@ -800,6 +1155,13 @@ async fn run_rclone(
 
 /// rclone's exit code for "directory not found"
 const RCLONE_EXIT_DIR_NOT_FOUND: i32 = 3;
+
+impl DaemonSharedState {
+    /// Returns true if the decrypted vault is mounted and may be used.
+    pub(crate) async fn is_vault_open(self: &Arc<Self>) -> bool {
+        is_vault_unlocked(self).await && !self.is_shutting_down()
+    }
+}
 
 async fn is_vault_unlocked(state: &Arc<DaemonSharedState>) -> bool {
     let current = state.sync_state.borrow().clone();
@@ -1416,7 +1778,8 @@ impl IpcServer {
                     if current_state == SyncState::Connecting && sync.pending_files == 0 {
                         // No cycle has run yet, and rclone may need minutes for these files before it mounts
                         let mount = crate::process::RAW_MOUNT.current();
-                        sync.pending_files = mount.map_or(0, |mount| mount.leftover_files());
+                        sync.opening = mount.and_then(|mount| mount.opening());
+                        sync.pending_files = sync.opening.map_or(0, |opening| opening.left);
                     }
                     IpcResponse::Status {
                         state: current_state,
@@ -1425,6 +1788,7 @@ impl IpcServer {
                         raw_mount_path: raw_path,
                         target_mount_path: state.target_mount_path.display().to_string(),
                         sync,
+                        auto_unlock_waiting: state.auto_unlock.is_pending(),
                     }
                 }
                 Ok(IpcCommand::GetSyncDetails) => {
@@ -1456,7 +1820,17 @@ impl IpcServer {
                         (&state.target_mount_path, None)
                     };
                     let status = &state.sync_status;
-                    let transfers = crate::home_sync::current_transfers(status, vault, mount).await;
+                    let mut transfers =
+                        crate::home_sync::current_transfers(status, vault, mount).await;
+                    if *state.sync_state.borrow() == SyncState::Connecting
+                        && transfers.uploads.total == 0
+                    {
+                        // Their names cannot be decrypted before the vault is open
+                        let opening = crate::process::RAW_MOUNT
+                            .current()
+                            .and_then(|mount| mount.opening());
+                        transfers.uploads.total = opening.map_or(0, |opening| opening.left);
+                    }
                     IpcResponse::Transfers(transfers)
                 }
                 Ok(IpcCommand::GetSyncFolders) => {
@@ -1675,6 +2049,25 @@ impl IpcServer {
                         Err(e) => IpcResponse::Err(e),
                     }
                 }
+                Ok(IpcCommand::GetFileManagerPlaces) => {
+                    let cfg = state.daemon_config.read().await;
+                    IpcResponse::FileManagerPlaces(cfg.file_manager_places)
+                }
+                Ok(IpcCommand::SetFileManagerPlaces(enabled)) => {
+                    let saved = state
+                        .update_config(|cfg| {
+                            cfg.file_manager_places = enabled;
+                            Ok(())
+                        })
+                        .await;
+                    match saved {
+                        Ok(()) => {
+                            state.places_changed.notify_one();
+                            IpcResponse::FileManagerPlaces(enabled)
+                        }
+                        Err(e) => IpcResponse::Err(e),
+                    }
+                }
                 Ok(IpcCommand::GetDirectionQuestions) => {
                     let folders = selected_upload_only(&*state.daemon_config.read().await);
                     let vault = &state.target_mount_path;
@@ -1760,7 +2153,7 @@ impl IpcServer {
                         .update_config(|cfg| {
                             let before = cfg.clone();
                             cfg.sync_hidden_files = enabled;
-                            note_hidden_files(vault, &before, cfg)
+                            note_name_filters(vault, &before, cfg)
                         })
                         .await;
                     match saved {
@@ -2026,6 +2419,10 @@ impl IpcServer {
                 Ok(IpcCommand::RecoverCloudVault(payload)) => {
                     Self::handle_recover_cloud_vault(&state, payload).await
                 }
+                Ok(IpcCommand::GetAutoUnlock) => Self::handle_get_auto_unlock(&state).await,
+                Ok(IpcCommand::SetAutoUnlock(enabled)) => {
+                    Self::handle_set_auto_unlock(&state, enabled).await
+                }
                 Ok(IpcCommand::UnlockVault(password)) => {
                     Self::handle_unlock_vault(&state, password).await
                 }
@@ -2040,6 +2437,7 @@ impl IpcServer {
                     if current == SyncState::SetupRequired {
                         IpcResponse::Err("Cannot lock vault before setup is complete".to_string())
                     } else {
+                        state.auto_unlock.cancel();
                         state.set_master_key(None).await;
                         state.set_sync_state(SyncState::Locked);
                         crate::home_sync::cancel_active_home_sync();
@@ -2262,22 +2660,32 @@ impl IpcServer {
         let clean_subpath = crate::process::get_remote_vault_path(&payload.vault_name);
         let vault_folder_name = clean_subpath.trim_start_matches("Aksync/").to_string();
 
+        // Before the configuration changes: a late automatic unlock would use the key of the previous vault
+        state.auto_unlock.cancel();
         if let Err(e) = Self::forget_previous_sync(state).await {
             return IpcResponse::Err(e);
         }
         let saved = state
             .update_config(|cfg| {
+                let old_tag = cfg
+                    .wrapped_dmk_device
+                    .take()
+                    .and_then(|_| cfg.vault_verification_tag.clone());
                 cfg.vault_name = vault_folder_name;
                 cfg.vault_initialized = true;
                 cfg.vault_salt_base64 = Some(new_salt_b64);
                 cfg.vault_verification_tag = Some(meta.vault_verification_tag);
                 cfg.wrapped_dmk = Some(new_wrapped);
                 cfg.wrapped_dmk_recovery = Some(meta.wrapped_dmk_recovery);
-                Ok(())
+                Ok(old_tag)
             })
             .await;
-        if let Err(e) = saved {
-            return IpcResponse::Err(e);
+        let old_auto_unlock_tag = match saved {
+            Ok(old_tag) => old_tag,
+            Err(e) => return IpcResponse::Err(e),
+        };
+        if let Some(old_tag) = old_auto_unlock_tag {
+            best_effort_delete_device_key(state, &old_tag).await;
         }
 
         state.set_master_key(Some(dmk)).await;
@@ -2377,6 +2785,8 @@ impl IpcServer {
             Err(e) => return IpcResponse::Err(format!("Failed to generate vault token: {e}")),
         };
 
+        // Before the configuration changes: a late automatic unlock would use the key of the previous vault
+        state.auto_unlock.cancel();
         if let Err(e) = Self::forget_previous_sync(state).await {
             return IpcResponse::Err(e);
         }
@@ -2396,6 +2806,10 @@ impl IpcServer {
         let salt_b64 = base64::engine::general_purpose::STANDARD.encode(salt_bytes);
         let saved = state
             .update_config(|cfg| {
+                let old_tag = cfg
+                    .wrapped_dmk_device
+                    .take()
+                    .and_then(|_| cfg.vault_verification_tag.clone());
                 cfg.vault_name = v_name.clone();
                 cfg.vault_initialized = true;
                 cfg.vault_salt_base64 = Some(salt_b64);
@@ -2403,12 +2817,18 @@ impl IpcServer {
                 cfg.wrapped_dmk = Some(wrapped_dmk);
                 cfg.wrapped_dmk_recovery = Some(wrapped_dmk_recovery);
                 cfg.sync_hidden_files = state.optimizations.sync.default_sync_hidden_files;
-                Ok(())
+                Ok(old_tag)
             })
             .await;
-        if let Err(e) = saved {
-            storage.discard_metadata(&v_name).await;
-            return IpcResponse::Err(e);
+        let old_auto_unlock_tag = match saved {
+            Ok(old_tag) => old_tag,
+            Err(e) => {
+                storage.discard_metadata(&v_name).await;
+                return IpcResponse::Err(e);
+            }
+        };
+        if let Some(old_tag) = old_auto_unlock_tag {
+            best_effort_delete_device_key(state, &old_tag).await;
         }
 
         state.set_master_key(None).await;
@@ -2425,6 +2845,30 @@ impl IpcServer {
         crate::home_sync::forget_sync_state(&state.target_mount_path)
             .await
             .map_err(|e| format!("Failed to reset the previous sync state: {e}"))
+    }
+
+    async fn handle_get_auto_unlock(state: &Arc<DaemonSharedState>) -> IpcResponse {
+        let enabled = state
+            .daemon_config
+            .read()
+            .await
+            .wrapped_dmk_device
+            .is_some();
+        let available = crate::device_key_store::check_available(
+            &*state.device_key_store,
+            state.store_timeouts.availability,
+        )
+        .await;
+        IpcResponse::AutoUnlock(AutoUnlockStatusPayload { enabled, available })
+    }
+
+    async fn handle_set_auto_unlock(state: &Arc<DaemonSharedState>, enable: bool) -> IpcResponse {
+        let _guard = state.auto_unlock_lock.lock().await;
+        if enable {
+            enable_auto_unlock(state).await
+        } else {
+            disable_auto_unlock(state).await
+        }
     }
 
     async fn handle_unlock_vault(
@@ -2526,6 +2970,7 @@ impl IpcServer {
             dmk
         };
 
+        state.auto_unlock.cancel();
         state.set_master_key(Some(dmk)).await;
 
         let current_sync = state.sync_state.borrow().clone();
@@ -2779,6 +3224,7 @@ impl IpcServer {
             return IpcResponse::Err(e);
         }
 
+        state.auto_unlock.cancel();
         state.set_master_key(Some(dmk)).await;
 
         let current_sync = state.sync_state.borrow().clone();
@@ -3121,6 +3567,7 @@ impl IpcServer {
         cfg: &DaemonConfig,
         commit: impl AsyncFnOnce() -> Result<(), String>,
     ) -> Result<LeftFiles, String> {
+        state.auto_unlock.cancel();
         state.set_master_key(None).await;
         state.set_sync_state(SyncState::Locked);
         crate::home_sync::cancel_active_home_sync();
@@ -3498,6 +3945,8 @@ impl IpcServer {
         }
 
         let non_empty = |value: &str| Some(value.trim().to_string()).filter(|v| !v.is_empty());
+        // From the configuration at that moment, automatic unlock may have been switched on during the checks
+        let dropped_auto_unlock_tag = std::sync::Mutex::new(None);
         let save = async || {
             let change = |cfg: &mut DaemonConfig| {
                 cfg.rclone_remote = remote_name.clone();
@@ -3507,6 +3956,12 @@ impl IpcServer {
                 if is_switch {
                     cfg.storage_id = Some(new_storage_id());
                     cfg.vault_identity = identity.map(VaultIdentity::for_new_storage);
+                    *dropped_auto_unlock_tag
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = cfg
+                        .wrapped_dmk_device
+                        .take()
+                        .and_then(|_| cfg.vault_verification_tag.clone());
                 }
                 if provider == "drive" {
                     if let Some(ref cid) = req.client_id {
@@ -3538,7 +3993,15 @@ impl IpcServer {
             Ok(())
         };
         let left = if is_switch {
-            Self::switch_storage(state, &old_cfg, save).await?
+            let left = Self::switch_storage(state, &old_cfg, save).await?;
+            let dropped_tag = dropped_auto_unlock_tag
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(old_tag) = dropped_tag {
+                best_effort_delete_device_key(state, &old_tag).await;
+            }
+            left
         } else {
             save().await?;
             LeftFiles::default()
@@ -3632,6 +4095,11 @@ mod tests {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(crate::device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: crate::device_key_store::StoreTimeouts::default(),
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
@@ -3951,6 +4419,11 @@ mod tests {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(crate::device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: crate::device_key_store::StoreTimeouts::default(),
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
@@ -4203,6 +4676,11 @@ mod tests {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(crate::device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: crate::device_key_store::StoreTimeouts::default(),
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
@@ -4296,6 +4774,11 @@ mod tests {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(crate::device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: crate::device_key_store::StoreTimeouts::default(),
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
@@ -4370,6 +4853,11 @@ mod tests {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(crate::device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: crate::device_key_store::StoreTimeouts::default(),
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
@@ -4519,6 +5007,11 @@ mod tests {
             services_lock: tokio::sync::Mutex::new(()),
             has_services: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: Arc::new(crate::device_key_store::UnavailableDeviceKeyStore),
+            store_timeouts: crate::device_key_store::StoreTimeouts::default(),
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
             socket: std::sync::Mutex::default(),
             sync_status: crate::home_sync::SyncStatusBoard::default(),
             optimizations: crate::config::OptimizationConfig::default(),
@@ -4559,7 +5052,7 @@ mod tests {
             client.read_line(&mut line).await.unwrap();
             serde_json::from_str(&line).unwrap()
         };
-        let nothing = json!({ "pending_files": 0, "pending_bytes": 0, "problems": 0, "skipped": 0,
+        let nothing = json!({ "pending_files": 0, "pending_bytes": 0, "verifying_files": 0, "verifying_bytes": 0, "problems": 0, "skipped": 0,
             "cloud_unreachable": false, "last_complete_secs": null });
         let no_details = json!({ "status": "SyncDetails",
             "data": { "summary": nothing, "problems": [], "skipped": [] } });
@@ -4769,15 +5262,15 @@ mod tests {
             max_delete_threshold: Some(7),
             ..FolderSettings::default()
         };
-        assert!(set("Other", hidden).await.is_err());
+        assert!(set("Other", hidden.clone()).await.is_err());
         let refused = FolderSettings {
             trash_retention_days: Some(9999),
-            ..hidden
+            ..hidden.clone()
         };
         assert!(set("Work", refused).await.is_err());
         assert!(!mark.exists());
 
-        let Ok(IpcResponse::FolderSettings(reply)) = set("Work", hidden).await else {
+        let Ok(IpcResponse::FolderSettings(reply)) = set("Work", hidden.clone()).await else {
             panic!("unexpected reply");
         };
         assert_eq!(reply.general.sync_hidden_files, Some(false));
@@ -4794,7 +5287,7 @@ mod tests {
             let changed = state.update_config(|cfg| {
                 let before = cfg.clone();
                 cfg.sync_hidden_files = enabled;
-                note_hidden_files(vault, &before, cfg)
+                note_name_filters(vault, &before, cfg)
             });
             assert_eq!(changed.await, Ok(false));
         }
@@ -4860,6 +5353,7 @@ mod tests {
                 last_complete_secs: Some(1_798_390_000),
                 ..Default::default()
             },
+            auto_unlock_waiting: false,
         };
         let mut json = serde_json::to_value(&status).unwrap();
         let OldResponse::Status {
@@ -5087,6 +5581,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn test_file_manager_places_defaults_off_and_updates_via_ipc() {
+        let old = "vault_name = \"Default\"\nrclone_configured = true\n";
+        let cfg: DaemonConfig = toml::from_str(old).unwrap();
+        assert!(!cfg.file_manager_places);
+        assert!(!DaemonConfig::default().file_manager_places);
+        assert!(IpcCommand::GetFileManagerPlaces.is_read_only());
+        assert!(!IpcCommand::SetFileManagerPlaces(true).is_read_only());
+
+        let dir = std::env::temp_dir().join(format!("mycloud_ipc_places_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+        let mut send = async |command: IpcCommand| {
+            let line = serde_json::to_string(&command).unwrap() + "\n";
+            client.write_all(line.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            client.read_line(&mut reply).await.unwrap();
+            serde_json::from_str::<IpcResponse>(&reply).unwrap()
+        };
+
+        assert!(matches!(
+            send(IpcCommand::GetFileManagerPlaces).await,
+            IpcResponse::FileManagerPlaces(false)
+        ));
+        assert!(matches!(
+            send(IpcCommand::SetFileManagerPlaces(true)).await,
+            IpcResponse::FileManagerPlaces(true)
+        ));
+        assert!(state.daemon_config.read().await.file_manager_places);
+        let saved = std::fs::read_to_string(&state.config_path).unwrap();
+        let reloaded: DaemonConfig = toml::from_str(&saved).unwrap();
+        assert!(reloaded.file_manager_places);
+
+        assert!(matches!(
+            send(IpcCommand::SetFileManagerPlaces(false)).await,
+            IpcResponse::FileManagerPlaces(false)
+        ));
+        assert!(!state.daemon_config.read().await.file_manager_places);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_cache_of_a_remote_is_found_with_every_set_of_options() {
         let dir = std::env::temp_dir().join(format!("mycloud_ipc_dirs_{}", std::process::id()));
@@ -5276,6 +5815,586 @@ mod tests {
             let was_cancelled = crate::home_sync::take_cancel_request();
             assert_eq!(was_cancelled, is_cancelled, "{name}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn auto_unlock_fixture(
+        dir: &std::path::Path,
+        store: Arc<crate::device_key_store::fake::FakeDeviceKeyStore>,
+        timeouts: crate::device_key_store::StoreTimeouts,
+        with_passphrase: bool,
+    ) -> (Arc<DaemonSharedState>, zeroize::Zeroizing<[u8; 32]>, String) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let dmk = KeyDerivation::generate_master_key();
+        let engine = CryptoEngine::from_key(*dmk);
+        let tag = engine.generate_vault_verification_token().unwrap();
+        let salt = [0x44u8; 16];
+        let wrapped_dmk = if with_passphrase {
+            let kek = KeyDerivation::derive_key("correct-pass-123", &salt).unwrap();
+            Some(KeyDerivation::wrap_key(&kek, &dmk).unwrap())
+        } else {
+            None
+        };
+        let cfg = DaemonConfig {
+            rclone_configured: true,
+            rclone_remote: "remote_a".to_string(),
+            vault_initialized: true,
+            vault_salt_base64: Some(base64::engine::general_purpose::STANDARD.encode(salt)),
+            vault_verification_tag: Some(tag.clone()),
+            wrapped_dmk,
+            ..DaemonConfig::default()
+        };
+        cfg.save_to(&dir.join("config.toml")).unwrap();
+        let state = Arc::new(DaemonSharedState {
+            sync_state: watch::channel(SyncState::Locked).0,
+            rclone_pid: Arc::new(RwLock::new(None)),
+            fuse_pid: Arc::new(RwLock::new(None)),
+            raw_mount_path: Arc::new(RwLock::new(dir.join("raw"))),
+            target_mount_path: dir.join("vault"),
+            config_path: dir.join("config.toml"),
+            daemon_config: Arc::new(RwLock::new(cfg)),
+            shutdown_sender: tokio::sync::mpsc::channel(1).0,
+            rclone_stats: Arc::new(RwLock::new(TransferStatsPayload::default())),
+            rclone_bin: "true".to_string(),
+            master_key: Arc::new(RwLock::new(None)),
+            vault_init_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
+            has_services: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            places_changed: Arc::new(tokio::sync::Notify::new()),
+            device_key_store: store,
+            store_timeouts: timeouts,
+            auto_unlock: crate::device_key_store::AutoUnlockState::default(),
+            auto_unlock_lock: tokio::sync::Mutex::new(()),
+            socket: std::sync::Mutex::default(),
+            sync_status: crate::home_sync::SyncStatusBoard::default(),
+            optimizations: crate::config::OptimizationConfig::default(),
+            rc_addr: "127.0.0.1:1".to_string(),
+            rc_user: "mycloud".to_string(),
+            rc_pass: "testpass".to_string(),
+        });
+        (state, dmk, tag)
+    }
+
+    async fn ipc_call(client: &mut BufReader<UnixStream>, command: IpcCommand) -> IpcResponse {
+        let line = serde_json::to_string(&command).unwrap() + "\n";
+        client.get_mut().write_all(line.as_bytes()).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+        let mut response = String::new();
+        client.read_line(&mut response).await.unwrap();
+        serde_json::from_str(response.trim()).unwrap()
+    }
+
+    fn assert_no_secret_in(haystack: &str, secret: &[u8; 32], label: &str) {
+        let hex_lower = hex::encode(secret);
+        let hex_upper = hex_lower.to_ascii_uppercase();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        assert!(
+            !haystack.contains(&hex_lower),
+            "hex secret leaked in {label}"
+        );
+        assert!(
+            !haystack.contains(&hex_upper),
+            "HEX secret leaked in {label}"
+        );
+        assert!(!haystack.contains(&b64), "base64 secret leaked in {label}");
+    }
+
+    fn fast_timeouts() -> crate::device_key_store::StoreTimeouts {
+        crate::device_key_store::StoreTimeouts {
+            availability: Duration::from_millis(50),
+            save: Duration::from_millis(50),
+            delete: Duration::from_millis(50),
+            load: Duration::from_millis(50),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auto_unlock_enable_disable_and_no_secret_leaks() {
+        let dir =
+            std::env::temp_dir().join(format!("mycloud_ipc_auto_on_off_{}", std::process::id()));
+        let store = Arc::new(crate::device_key_store::fake::FakeDeviceKeyStore::new());
+        let (state, dmk, tag) =
+            auto_unlock_fixture(&dir, Arc::clone(&store), fast_timeouts(), false);
+        assert!(IpcCommand::GetAutoUnlock.is_read_only());
+        assert!(!IpcCommand::SetAutoUnlock(true).is_read_only());
+
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+
+        // Old config has auto-unlock disabled and Status omits auto_unlock_waiting.
+        let old_cfg: DaemonConfig =
+            toml::from_str("vault_name = \"Default\"\nrclone_configured = true\n").unwrap();
+        assert!(old_cfg.wrapped_dmk_device.is_none());
+        let status_json = serde_json::to_string(&IpcResponse::Status {
+            state: SyncState::Locked,
+            rclone_pid: None,
+            fuse_pid: None,
+            raw_mount_path: String::new(),
+            target_mount_path: String::new(),
+            sync: crate::home_sync::SyncSummary::default(),
+            auto_unlock_waiting: false,
+        })
+        .unwrap();
+        assert!(!status_json.contains("auto_unlock_waiting"));
+
+        // Enabling while locked must fail.
+        let locked_err = ipc_call(&mut client, IpcCommand::SetAutoUnlock(true)).await;
+        assert!(matches!(locked_err, IpcResponse::Err(ref c) if c == "auto_unlock_vault_locked"));
+        assert!(!store.has_item(&tag));
+
+        // Unlock in memory, then enable auto-unlock.
+        state.set_master_key(Some(dmk.clone())).await;
+        state.set_sync_state(SyncState::Idle);
+        let enabled = ipc_call(&mut client, IpcCommand::SetAutoUnlock(true)).await;
+        assert!(matches!(
+            enabled,
+            IpcResponse::AutoUnlock(AutoUnlockStatusPayload {
+                enabled: true,
+                available: true
+            })
+        ));
+        let (device_key, item_meta) = store.inspect(|s| {
+            let item = s.items.get(&tag).expect("device key saved");
+            (
+                item.key.clone(),
+                (
+                    item.label.clone(),
+                    item.application.clone(),
+                    item.vault.clone(),
+                ),
+            )
+        });
+        assert_eq!(
+            item_meta,
+            (
+                crate::device_key_store::ITEM_LABEL.to_string(),
+                crate::device_key_store::ATTR_APPLICATION_VALUE.to_string(),
+                tag.clone()
+            )
+        );
+        assert_eq!(
+            store.inspect(|s| s.load_calls),
+            1,
+            "must read back and verify"
+        );
+
+        let cfg_text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+        assert!(cfg_text.contains("wrapped_dmk_device"));
+        assert_no_secret_in(&cfg_text, device_key.as_bytes(), "config.toml");
+        assert_no_secret_in(&cfg_text, &dmk, "config.toml");
+        let cfg_dbg = format!("{:?}", *state.daemon_config.read().await);
+        assert_no_secret_in(&cfg_dbg, device_key.as_bytes(), "DaemonConfig Debug");
+        assert_no_secret_in(&cfg_dbg, &dmk, "DaemonConfig Debug");
+        assert_no_secret_in(
+            &format!("{device_key:?}"),
+            device_key.as_bytes(),
+            "DeviceKey Debug",
+        );
+
+        // Disable when store deletion fails: option is still turned off in config first.
+        store.with_state(|s| {
+            s.delete_error = Some(crate::device_key_store::DeviceKeyStoreError::Failed)
+        });
+        let off_err = ipc_call(&mut client, IpcCommand::SetAutoUnlock(false)).await;
+        assert!(matches!(off_err, IpcResponse::Err(ref c) if c == "auto_unlock_off_delete_failed"));
+        assert!(state
+            .daemon_config
+            .read()
+            .await
+            .wrapped_dmk_device
+            .is_none());
+        assert!(matches!(
+            ipc_call(&mut client, IpcCommand::GetAutoUnlock).await,
+            IpcResponse::AutoUnlock(AutoUnlockStatusPayload {
+                enabled: false,
+                available: true
+            })
+        ));
+
+        // Clear error and disable again cleans up item.
+        store.with_state(|s| s.delete_error = None);
+        let off_ok = ipc_call(&mut client, IpcCommand::SetAutoUnlock(false)).await;
+        assert!(matches!(
+            off_ok,
+            IpcResponse::AutoUnlock(AutoUnlockStatusPayload {
+                enabled: false,
+                available: true
+            })
+        ));
+        assert!(!store.has_item(&tag));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_auto_unlock_enable_cleans_up_on_readback_mismatch_and_save_timeout() {
+        let dir =
+            std::env::temp_dir().join(format!("mycloud_ipc_auto_rollback_{}", std::process::id()));
+        let store = Arc::new(crate::device_key_store::fake::FakeDeviceKeyStore::new());
+        let (state, dmk, tag) =
+            auto_unlock_fixture(&dir, Arc::clone(&store), fast_timeouts(), false);
+        state.set_master_key(Some(dmk)).await;
+        state.set_sync_state(SyncState::Idle);
+
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+
+        // Read-back mismatch removes saved item and does not write config.
+        store.with_state(|s| {
+            s.corrupt_on_readback =
+                Some(crate::device_key_store::DeviceKey::from_bytes([0xee; 32]));
+        });
+        let err = ipc_call(&mut client, IpcCommand::SetAutoUnlock(true)).await;
+        assert!(matches!(err, IpcResponse::Err(ref c) if c == "auto_unlock_verify_failed"));
+        assert!(!store.has_item(&tag));
+        assert!(state
+            .daemon_config
+            .read()
+            .await
+            .wrapped_dmk_device
+            .is_none());
+
+        // Save timeout triggers best-effort delete and returns key_store_timeout.
+        store.with_state(|s| {
+            s.corrupt_on_readback = None;
+            s.save_hang = true;
+        });
+        let deletes_before = store.inspect(|s| s.delete_calls);
+        let err = ipc_call(&mut client, IpcCommand::SetAutoUnlock(true)).await;
+        assert!(matches!(err, IpcResponse::Err(ref c) if c == "key_store_timeout"));
+        assert_eq!(store.inspect(|s| s.delete_calls), deletes_before + 1);
+        assert!(state
+            .daemon_config
+            .read()
+            .await
+            .wrapped_dmk_device
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_auto_unlock_startup_succeeds_and_lock_stays_locked() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir =
+            std::env::temp_dir().join(format!("mycloud_ipc_auto_start_{}", std::process::id()));
+        let store = Arc::new(crate::device_key_store::fake::FakeDeviceKeyStore::new());
+        let (state, dmk, tag) =
+            auto_unlock_fixture(&dir, Arc::clone(&store), fast_timeouts(), false);
+        let device_key = crate::device_key_store::DeviceKey::generate();
+        let wrapped = KeyDerivation::wrap_key(device_key.as_bytes(), &dmk).unwrap();
+        store.insert_item(&tag, device_key);
+        state
+            .update_config(|cfg| {
+                cfg.wrapped_dmk_device = Some(wrapped);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+
+        let mut changes = state.sync_state.subscribe();
+        spawn_startup_auto_unlock(Arc::clone(&state)).await;
+        tokio::time::timeout(Duration::from_secs(2), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*state.sync_state.borrow(), SyncState::Connecting);
+        assert_eq!(
+            state.master_key.read().await.as_deref(),
+            Some(&*dmk),
+            "unwrapped DMK must match"
+        );
+        assert!(!state.auto_unlock.is_pending());
+
+        // Lock vault stays locked and never triggers auto-unlock again in this daemon run.
+        let lock = ipc_call(&mut client, IpcCommand::LockVault).await;
+        assert!(matches!(lock, IpcResponse::Ok(_)));
+        assert_eq!(*state.sync_state.borrow(), SyncState::Locked);
+        assert!(state.master_key.read().await.is_none());
+        let loads_before = store.inspect(|s| s.load_calls);
+        spawn_startup_auto_unlock(Arc::clone(&state)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*state.sync_state.borrow(), SyncState::Locked);
+        assert_eq!(store.inspect(|s| s.load_calls), loads_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_auto_unlock_startup_failures_stay_locked_without_deleting() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            Missing,
+            WrongKey,
+            OtherVault,
+            HangTimeout,
+            PromptDismissed,
+        }
+        for (idx, case) in [
+            Case::Missing,
+            Case::WrongKey,
+            Case::OtherVault,
+            Case::HangTimeout,
+            Case::PromptDismissed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "mycloud_ipc_auto_fail_{idx}_{}",
+                std::process::id()
+            ));
+            let store = Arc::new(crate::device_key_store::fake::FakeDeviceKeyStore::new());
+            let (state, dmk, tag) =
+                auto_unlock_fixture(&dir, Arc::clone(&store), fast_timeouts(), false);
+            let real_key = crate::device_key_store::DeviceKey::generate();
+            let wrapped = KeyDerivation::wrap_key(real_key.as_bytes(), &dmk).unwrap();
+            match case {
+                Case::Missing => {}
+                Case::WrongKey => {
+                    store.insert_item(&tag, crate::device_key_store::DeviceKey::generate());
+                }
+                Case::OtherVault => {
+                    store.insert_item("other-vault-tag", real_key);
+                }
+                Case::HangTimeout => {
+                    store.insert_item(&tag, real_key);
+                    store.with_state(|s| s.load_hang = true);
+                }
+                Case::PromptDismissed => {
+                    store.insert_item(&tag, real_key);
+                    store.with_state(|s| {
+                        s.load_error =
+                            Some(crate::device_key_store::DeviceKeyStoreError::PromptDismissed)
+                    });
+                }
+            }
+            state
+                .update_config(|cfg| {
+                    cfg.wrapped_dmk_device = Some(wrapped.clone());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            spawn_startup_auto_unlock(Arc::clone(&state)).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while state.auto_unlock.is_pending() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!state.auto_unlock.is_pending());
+            assert_eq!(*state.sync_state.borrow(), SyncState::Locked);
+            assert!(state.master_key.read().await.is_none());
+            assert_eq!(
+                store.inspect(|s| s.delete_calls),
+                0,
+                "failure must never delete"
+            );
+            assert_eq!(
+                state
+                    .daemon_config
+                    .read()
+                    .await
+                    .wrapped_dmk_device
+                    .as_deref(),
+                Some(wrapped.as_str()),
+                "failure must keep config"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_auto_unlock_waits_for_a_key_store_that_starts_later() {
+        use crate::device_key_store::{load_when_started, DeviceKey, DeviceKeyStoreError};
+        let store = crate::device_key_store::fake::FakeDeviceKeyStore::new();
+        store.insert_item("tag", DeviceKey::generate());
+        store.with_state(|s| s.load_error = Some(DeviceKeyStoreError::Unavailable));
+        let limit = Duration::from_secs(20);
+        assert_eq!(
+            load_when_started(&store, "tag", limit).await.err(),
+            Some(DeviceKeyStoreError::Unavailable),
+            "a key store that never starts ends the wait"
+        );
+
+        let late = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            late.with_state(|s| s.load_error = None);
+        });
+        assert!(matches!(
+            load_when_started(&store, "tag", limit).await,
+            Ok(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_auto_unlock_does_not_start_after_an_early_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("mycloud_ipc_auto_early_{}", std::process::id()));
+        let store = Arc::new(crate::device_key_store::fake::FakeDeviceKeyStore::new());
+        let (state, dmk, tag) =
+            auto_unlock_fixture(&dir, Arc::clone(&store), fast_timeouts(), false);
+        let key = crate::device_key_store::DeviceKey::generate();
+        let wrapped = KeyDerivation::wrap_key(key.as_bytes(), &dmk).unwrap();
+        store.insert_item(&tag, key);
+        state
+            .update_config(|cfg| {
+                cfg.wrapped_dmk_device = Some(wrapped);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        state.auto_unlock.cancel();
+        spawn_startup_auto_unlock(Arc::clone(&state)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.inspect(|s| s.load_calls), 0);
+        assert_eq!(*state.sync_state.borrow(), SyncState::Locked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_auto_unlock_typed_passphrase_wins_while_loading() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir =
+            std::env::temp_dir().join(format!("mycloud_ipc_auto_race_{}", std::process::id()));
+        let store = Arc::new(crate::device_key_store::fake::FakeDeviceKeyStore::new());
+        let timeouts = crate::device_key_store::StoreTimeouts {
+            availability: Duration::from_secs(1),
+            save: Duration::from_secs(1),
+            delete: Duration::from_secs(1),
+            load: Duration::from_secs(5),
+        };
+        let (state, dmk, tag) = auto_unlock_fixture(&dir, Arc::clone(&store), timeouts, true);
+        let device_key = crate::device_key_store::DeviceKey::generate();
+        let wrapped = KeyDerivation::wrap_key(device_key.as_bytes(), &dmk).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        store.insert_item(&tag, device_key);
+        store.with_state(|s| {
+            s.load_started = Some(Arc::clone(&started));
+            s.load_gate = Some(Arc::clone(&gate));
+        });
+        state
+            .update_config(|cfg| {
+                cfg.wrapped_dmk_device = Some(wrapped);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+
+        spawn_startup_auto_unlock(Arc::clone(&state)).await;
+        started.notified().await;
+
+        // IPC answers immediately while background load waits.
+        match ipc_call(&mut client, IpcCommand::GetStatus).await {
+            IpcResponse::Status {
+                state: sync_state,
+                auto_unlock_waiting,
+                ..
+            } => {
+                assert_eq!(sync_state, SyncState::Locked);
+                assert!(auto_unlock_waiting);
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+
+        // Typed passphrase succeeds immediately and cancels the in-flight load.
+        let unlocked = ipc_call(
+            &mut client,
+            IpcCommand::UnlockVault("correct-pass-123".to_string()),
+        )
+        .await;
+        assert!(matches!(unlocked, IpcResponse::Ok(_)));
+        assert_eq!(*state.sync_state.borrow(), SyncState::Connecting);
+        assert!(!state.auto_unlock.is_pending());
+
+        // Lock vault, then release the old gate: the cancelled load must never re-unlock.
+        let locked = ipc_call(&mut client, IpcCommand::LockVault).await;
+        assert!(matches!(locked, IpcResponse::Ok(_)));
+        gate.notify_waiters();
+        tokio::task::yield_now().await;
+        assert_eq!(*state.sync_state.borrow(), SyncState::Locked);
+        assert!(state.master_key.read().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_auto_unlock_kept_on_passphrase_change_and_removed_on_provider_switch() {
+        let _lock = crate::home_sync::TEST_SYNC_MUTEX.lock().await;
+        let dir =
+            std::env::temp_dir().join(format!("mycloud_ipc_auto_switch_{}", std::process::id()));
+        let store = Arc::new(crate::device_key_store::fake::FakeDeviceKeyStore::new());
+        let (state, dmk, tag) =
+            auto_unlock_fixture(&dir, Arc::clone(&store), fast_timeouts(), true);
+        state.set_master_key(Some(dmk)).await;
+        state.set_sync_state(SyncState::Idle);
+
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(IpcServer::handle_connection(server, Arc::clone(&state)));
+        let mut client = BufReader::new(client);
+
+        let on = ipc_call(&mut client, IpcCommand::SetAutoUnlock(true)).await;
+        assert!(matches!(
+            on,
+            IpcResponse::AutoUnlock(AutoUnlockStatusPayload { enabled: true, .. })
+        ));
+        assert!(store.has_item(&tag));
+
+        // Changing passphrase keeps both config entry and key store item.
+        let changed = ipc_call(
+            &mut client,
+            IpcCommand::ChangePassphrase(ChangePassphrasePayload {
+                current_password: "correct-pass-123".to_string(),
+                new_password: "new-strong-pass-456".to_string(),
+            }),
+        )
+        .await;
+        assert!(matches!(changed, IpcResponse::Ok(_)));
+        assert!(state
+            .daemon_config
+            .read()
+            .await
+            .wrapped_dmk_device
+            .is_some());
+        assert!(store.has_item(&tag));
+
+        // Switching provider/storage removes both parts.
+        let mut switch = CloudProviderConfigRequest::default();
+        switch.provider = "s3".to_string();
+        switch.remote_name = Some("remote_b".to_string());
+        switch.root_prefix = Some("bucket-b".to_string());
+        switch.s3_provider = Some("AWS".to_string());
+        switch.s3_region = Some("us-east-1".to_string());
+        switch.s3_access_key_id = Some("AKIAEXAMPLE".to_string());
+        switch.s3_secret_access_key = Some("secret-value".to_string());
+        let switched = ipc_call(
+            &mut client,
+            IpcCommand::ConfigureCloudProvider(Box::new(switch)),
+        )
+        .await;
+        assert!(matches!(switched, IpcResponse::Ok(_)), "{switched:?}");
+        assert!(state
+            .daemon_config
+            .read()
+            .await
+            .wrapped_dmk_device
+            .is_none());
+        assert!(!store.has_item(&tag));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -113,31 +113,102 @@ fn shown_path(path: &str) -> String {
     below.unwrap_or(path).to_string()
 }
 
-fn state_label(item: &TransferItem, lang: Language) -> String {
+fn state_label(item: &TransferItem, group: TransferGroup, lang: Language) -> String {
     match (item.state, item.percent) {
         (TransferState::Running, Some(percent)) => lang.percent(percent),
-        (TransferState::Running, None) => lang.transfer_running().to_string(),
+        (TransferState::Running, None) => match group {
+            TransferGroup::Uploads => lang.transfer_uploading().to_string(),
+            TransferGroup::Downloads => lang.transfer_downloading().to_string(),
+            TransferGroup::Verification => lang.transfer_running().to_string(),
+        },
+        (TransferState::Verifying, _) => lang.transfer_verifying().to_string(),
         (TransferState::Waiting, _) => lang.transfer_waiting().to_string(),
-        (TransferState::Confirming, _) => lang.transfer_confirming().to_string(),
+        (TransferState::VerificationPending, _) => lang.transfer_verification_pending().to_string(),
         (TransferState::Retrying, _) => lang.transfer_retrying().to_string(),
+        (TransferState::Unknown, _) => lang.transfer_unknown().to_string(),
     }
 }
 
-/// The transfers in one direction
+fn state_tooltip(item: &TransferItem, group: TransferGroup, lang: Language) -> &'static str {
+    match item.state {
+        TransferState::Running => match group {
+            TransferGroup::Uploads => lang.transfer_uploading_tooltip(),
+            TransferGroup::Downloads => lang.transfer_downloading_tooltip(),
+            TransferGroup::Verification => lang.transfer_verifying_tooltip(),
+        },
+        TransferState::Waiting => match group {
+            TransferGroup::Uploads => lang.transfer_waiting_upload_tooltip(),
+            TransferGroup::Downloads => lang.transfer_waiting_download_tooltip(),
+            TransferGroup::Verification => lang.transfer_waiting_verification_tooltip(),
+        },
+        TransferState::VerificationPending => lang.transfer_verification_pending_tooltip(),
+        TransferState::Verifying => lang.transfer_verifying_tooltip(),
+        TransferState::Retrying => lang.transfer_retrying_tooltip(),
+        TransferState::Unknown => lang.transfer_unknown_tooltip(),
+    }
+}
+
+/// Splits the daemon's upload list into unfinished uploads and already-uploaded files awaiting verification.
+fn split_uploads(uploads: &TransferList) -> (TransferList, TransferList) {
+    let mut active_items = Vec::new();
+    let mut verification_items = Vec::new();
+    for item in &uploads.items {
+        if item.state.is_verification() {
+            verification_items.push(item.clone());
+        } else {
+            active_items.push(item.clone());
+        }
+    }
+    let verification_total = uploads
+        .verification_total
+        .max(verification_items.len() as u64);
+    let active_total = uploads.total.saturating_sub(verification_total);
+    (
+        TransferList {
+            total: active_total,
+            verification_total: 0,
+            items: active_items,
+        },
+        TransferList {
+            total: verification_total,
+            verification_total,
+            items: verification_items,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TransferGroup {
+    Uploads,
+    Verification,
+    Downloads,
+}
+
+/// A group of active or pending transfers
 #[component]
 fn TransferSection(
     lang: ReadSignal<Language>,
     #[prop(into)] list: Signal<TransferList>,
-    kind: SyncActivityKind,
+    group: TransferGroup,
 ) -> impl IntoView {
-    let (icon, state) = look_of(kind);
+    let (icon, state) = match group {
+        TransferGroup::Uploads => look_of(SyncActivityKind::Uploaded),
+        TransferGroup::Verification => (Icon::Check, ""),
+        TransferGroup::Downloads => look_of(SyncActivityKind::Downloaded),
+    };
     let (is_open, set_is_open) = create_signal(false);
     let title = move || {
         let count = list.with(|list| list.total);
-        match kind {
-            SyncActivityKind::Downloaded => lang.get().transfers_downloads(count),
-            _ => lang.get().transfers_uploads(count),
+        match group {
+            TransferGroup::Uploads => lang.get().transfers_uploads(count),
+            TransferGroup::Verification => lang.get().transfers_waiting_verification(count),
+            TransferGroup::Downloads => lang.get().transfers_downloads(count),
         }
+    };
+    let hint = move || match group {
+        TransferGroup::Uploads => lang.get().transfers_uploads_hint(),
+        TransferGroup::Verification => lang.get().transfers_verification_hint(),
+        TransferGroup::Downloads => lang.get().transfers_downloads_hint(),
     };
     let rows = move || {
         let limit = if is_open.get() {
@@ -162,7 +233,7 @@ fn TransferSection(
                                 })}
                             </div>
                             <small class="nowrap">{size}</small>
-                            <small class="nowrap">{state_label(item, lang)}</small>
+                            <small class="nowrap" title=state_tooltip(item, group, lang)>{state_label(item, group, lang)}</small>
                         </div>
                     }
                 })
@@ -182,8 +253,18 @@ fn TransferSection(
     view! {
         <Show when=move || list.with(|list| list.total > 0) fallback=|| ()>
             <div class="section">
-                <span>{title}</span>
-                <div class="list">{rows}</div>
+                <div>
+                    <span>{title}</span>
+                    <p class="muted">{hint}</p>
+                </div>
+                <Show
+                    when=move || list.with(|list| !list.items.is_empty())
+                    fallback=move || view! {
+                        <p class="muted">{tr(lang, Language::transfers_names_later)}</p>
+                    }
+                >
+                    <div class="list">{rows}</div>
+                </Show>
                 <Show when=move || list.with(|list| list.items.len() > TRANSFER_ROWS) fallback=|| ()>
                     <button on:click=move |_| set_is_open.update(|open| *open = !*open)>
                         {move || if is_open.get() {
@@ -369,13 +450,18 @@ pub fn ActivityPage(
             >
                 <TransferSection
                     lang=lang
-                    list=Signal::derive(move || transfers.with(|t| t.uploads.clone()))
-                    kind=SyncActivityKind::Uploaded
+                    list=Signal::derive(move || transfers.with(|t| split_uploads(&t.uploads).0))
+                    group=TransferGroup::Uploads
+                />
+                <TransferSection
+                    lang=lang
+                    list=Signal::derive(move || transfers.with(|t| split_uploads(&t.uploads).1))
+                    group=TransferGroup::Verification
                 />
                 <TransferSection
                     lang=lang
                     list=Signal::derive(move || transfers.with(|t| t.downloads.clone()))
-                    kind=SyncActivityKind::Downloaded
+                    group=TransferGroup::Downloads
                 />
             </Show>
         </section>
@@ -429,5 +515,134 @@ pub fn ActivityPage(
                 </button>
             </Show>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(state: TransferState, percent: Option<u8>) -> TransferItem {
+        TransferItem {
+            path: "home/Documents/a.txt".to_string(),
+            state,
+            size_bytes: 100,
+            percent,
+        }
+    }
+
+    #[test]
+    fn transfer_state_labels_and_tooltips_are_plain_and_specific() {
+        let tr = Language::Turkish;
+        let en = Language::English;
+
+        assert_eq!(
+            state_label(
+                &item(TransferState::Running, None),
+                TransferGroup::Uploads,
+                tr
+            ),
+            "Yükleniyor"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Running, None),
+                TransferGroup::Downloads,
+                en
+            ),
+            "Downloading"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Waiting, None),
+                TransferGroup::Uploads,
+                tr
+            ),
+            "Sırada"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Waiting, None),
+                TransferGroup::Uploads,
+                en
+            ),
+            "Queued"
+        );
+        assert!(state_tooltip(
+            &item(TransferState::Waiting, None),
+            TransferGroup::Uploads,
+            tr
+        )
+        .contains('4'));
+        assert!(state_tooltip(
+            &item(TransferState::Waiting, None),
+            TransferGroup::Uploads,
+            en
+        )
+        .contains('4'));
+        assert_eq!(
+            state_label(
+                &item(TransferState::VerificationPending, None),
+                TransferGroup::Verification,
+                tr
+            ),
+            "Yüklendi, buluttan onay bekleniyor"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Verifying, None),
+                TransferGroup::Verification,
+                tr
+            ),
+            "Bulutta kontrol ediliyor"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::VerificationPending, None),
+                TransferGroup::Verification,
+                en
+            ),
+            "Uploaded, awaiting cloud confirmation"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Verifying, None),
+                TransferGroup::Verification,
+                en
+            ),
+            "Checking in cloud"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Unknown, None),
+                TransferGroup::Uploads,
+                tr
+            ),
+            "Durum bilinmiyor"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Unknown, None),
+                TransferGroup::Uploads,
+                en
+            ),
+            "Status unknown"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Running, Some(42)),
+                TransferGroup::Uploads,
+                tr
+            ),
+            "%42"
+        );
+        assert_eq!(
+            state_label(
+                &item(TransferState::Running, Some(42)),
+                TransferGroup::Uploads,
+                en
+            ),
+            "42%"
+        );
     }
 }

@@ -19,10 +19,24 @@ pub enum SyncState {
 pub struct SyncSummary {
     pub pending_files: u64,
     pub pending_bytes: u64,
+    pub verifying_files: u64,
+    pub verifying_bytes: u64,
     pub problems: u64,
     pub skipped: u64,
     pub cloud_unreachable: bool,
     pub last_complete_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening: Option<OpeningProgress>,
+}
+
+/// The uploads of earlier runs that are left while the vault opens
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct OpeningProgress {
+    pub total: u64,
+    pub left: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +71,8 @@ pub struct DaemonStatusPayload {
     pub target_mount_path: String,
     #[serde(default)]
     pub sync: Option<SyncSummary>,
+    #[serde(default)]
+    pub auto_unlock_waiting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +301,8 @@ pub struct TrayLabels {
     pub pause: String,
     pub resume: String,
     pub quit: String,
+    #[serde(default)]
+    pub status_tooltip: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -507,6 +525,38 @@ pub async fn set_new_folders_upload_only(upload_only: bool) -> Result<bool, Stri
     call("set_new_folders_upload_only", &Args { upload_only }).await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AutoUnlockStatusPayload {
+    pub enabled: bool,
+    pub available: bool,
+}
+
+pub async fn get_auto_unlock() -> Result<AutoUnlockStatusPayload, String> {
+    call("get_auto_unlock", &NoArgs {}).await
+}
+
+pub async fn set_auto_unlock(enabled: bool) -> Result<AutoUnlockStatusPayload, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        enabled: bool,
+    }
+    call("set_auto_unlock", &Args { enabled }).await
+}
+
+pub async fn get_file_manager_places() -> Result<bool, String> {
+    call("get_file_manager_places", &NoArgs {}).await
+}
+
+pub async fn set_file_manager_places(enabled: bool) -> Result<bool, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        enabled: bool,
+    }
+    call("set_file_manager_places", &Args { enabled }).await
+}
+
 /// Settings and use of the old versions in the vault Trash
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VersionSettings {
@@ -548,7 +598,7 @@ pub async fn delete_old_versions() -> Result<VersionSettings, String> {
 }
 
 /// The settings of one folder. `None`: the general setting applies
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct FolderSettings {
     pub sync_hidden_files: Option<bool>,
@@ -558,6 +608,9 @@ pub struct FolderSettings {
     pub keep_versions: Option<bool>,
     pub version_retention_days: Option<u32>,
     pub version_max_size_mb: Option<u64>,
+    /// Names of files and folders that are not synced
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -580,7 +633,7 @@ impl AllFolderSettings {
         let mut folders = self.folders.iter();
         folders
             .find(|entry| entry.scope == scope && entry.folder == folder)
-            .map(|entry| entry.settings)
+            .map(|entry| entry.settings.clone())
             .unwrap_or_default()
     }
 }
@@ -937,9 +990,18 @@ pub enum SyncActivityKind {
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
     Running,
+    Verifying,
     Waiting,
     Retrying,
-    Confirming,
+    VerificationPending,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TransferState {
+    pub fn is_verification(self) -> bool {
+        matches!(self, Self::VerificationPending | Self::Verifying)
+    }
 }
 
 /// One file that is being transferred or waits for it
@@ -957,6 +1019,8 @@ pub struct TransferItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TransferList {
     pub total: u64,
+    #[serde(default)]
+    pub verification_total: u64,
     pub items: Vec<TransferItem>,
 }
 

@@ -10,6 +10,8 @@ use crate::error::CryptoError;
 
 pub const DIRIV_FILENAME: &str = ".aksync_diriv";
 pub const MAX_RAW_FILENAME_LEN: usize = 255;
+/// Longest plaintext name, in bytes, whose encrypted name needs no sidecar file
+pub const MAX_SHORT_FILENAME_LEN: usize = MAX_RAW_FILENAME_LEN * 5 / 8 - NONCE_SIZE - MAC_SIZE;
 pub const LONGNAME_PREFIX: &str = "AKS_LN_";
 pub const LONGNAME_SUFFIX: &str = ".name";
 
@@ -169,6 +171,18 @@ pub fn decrypt_filename(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_longest_name_without_a_sidecar() {
+        let engine = CryptoEngine::from_key([7; 32]);
+        let raw_len = |len: usize| {
+            encrypt_filename(&engine, &"a".repeat(len), None)
+                .unwrap()
+                .len()
+        };
+        assert!(raw_len(MAX_SHORT_FILENAME_LEN) <= MAX_RAW_FILENAME_LEN);
+        assert!(raw_len(MAX_SHORT_FILENAME_LEN + 1) > MAX_RAW_FILENAME_LEN);
+    }
 
     #[test]
     fn test_filename_roundtrip() {

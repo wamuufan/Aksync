@@ -17,6 +17,8 @@ DESKTOP_FILE="${HOME:?}/.local/share/applications/aksync.desktop"
 CONFIG_DIR="${HOME:?}/.config/mycloud"
 CACHE_DIR="${HOME:?}/.cache/mycloud"
 STATE_DIR="${HOME:?}/.local/share/mycloud/sync_state"
+# Where rclone keeps the encrypted files of the vault, next to those of the user's own rclone programs
+RCLONE_CACHE_DIR="${RCLONE_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rclone}"
 LOG_DIR="${XDG_STATE_HOME:-${HOME:?}/.local/state}/aksync"
 
 OWN_UID="$(id -u)"
@@ -57,6 +59,14 @@ caches_with_uploads() {
                 printf '%s\0' "$(dirname "${meta}")"
             fi
         done
+}
+
+# Whether a file of a vault waits in the cache that rclone shares with other programs. Only the names of vault files
+# look like this: Base32 with at least 66 characters, or a hash after AKS_LN_.
+vault_uploads_in_rclone_cache() {
+    # Without -q, which would end the pipe early and make the first command fail
+    { grep -rlsE '"Dirty": *true' "${RCLONE_CACHE_DIR}/vfsMeta" || true; } \
+        | grep -E '/([A-Z2-7]{66,}|AKS_LN_[A-Z2-7]+)$' >/dev/null
 }
 
 # Deletes the cache directory except for the given caches in it
@@ -119,11 +129,16 @@ case "${REPLY}" in
         while IFS= read -r -d '' cache; do
             UNFINISHED+=("${cache}")
         done < <(caches_with_uploads)
+        KEEP_CONFIG=0
+        if vault_uploads_in_rclone_cache; then
+            UNFINISHED+=("${RCLONE_CACHE_DIR}")
+            KEEP_CONFIG=1
+        fi
         if [ "${#UNFINISHED[@]}" -eq 0 ]; then
             rm -rf --one-file-system "${CONFIG_DIR:?}" "${CACHE_DIR:?}" "${STATE_DIR:?}"
             echo "[INFO] Local configuration, cache and sync state removed."
+            echo "[NOTE] If automatic unlock was enabled, remove the \"AkSync\" entry from your desktop key store (the configuration part was deleted, so that entry alone cannot open the vault)."
         else
-            KEEP_CONFIG=0
             echo "[WARN] Some files were not uploaded to the cloud yet. The only copy may be in these caches, which are kept:"
             for cache in "${UNFINISHED[@]}"; do
                 echo "         ${cache}"
@@ -139,6 +154,7 @@ case "${REPLY}" in
                 echo "[INFO] Install AkSync again and unlock the vault to finish the uploads."
             else
                 rm -rf --one-file-system "${CONFIG_DIR:?}"
+                echo "[NOTE] If automatic unlock was enabled, remove the \"AkSync\" entry from your desktop key store (the configuration part was deleted, so that entry alone cannot open the vault)."
                 echo "[INFO] The files themselves are in the folder 'vfs' there. Copy them, then delete the caches by hand."
             fi
             echo "[INFO] Everything else was removed."

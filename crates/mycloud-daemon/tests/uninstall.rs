@@ -117,6 +117,37 @@ fn test_key_is_kept_with_encrypted_files_that_are_not_uploaded() {
     assert!(!home.path(".local/share/mycloud/sync_state").exists());
 }
 
+/// Adds a file to the cache that rclone uses by default, which is that of the vault, too.
+fn add_to_rclone_cache(home: &Home, name: &str, notes: &str) {
+    home.write(&format!(".cache/rclone/vfsMeta/cloud/Vault/{name}"), notes);
+    home.write(&format!(".cache/rclone/vfs/cloud/Vault/{name}"), "hello");
+}
+
+#[test]
+fn test_key_is_kept_while_vault_files_wait_in_the_default_cache_of_rclone() {
+    for (case, name) in [
+        ("short", "UZNS3XM2".repeat(10)),
+        ("long", format!("AKS_LN_{}", "A7".repeat(26))),
+    ] {
+        let home = Home::new(&format!("default_{case}"));
+        add_to_rclone_cache(&home, &name, DIRTY);
+        let text = home.uninstall("y");
+        assert!(text.contains(".cache/rclone"), "{text}");
+        assert!(home.path(".config/mycloud/config.toml").exists(), "{text}");
+        assert!(!home.path(".cache/mycloud/mycloud.lock").exists());
+    }
+}
+
+#[test]
+fn test_other_files_in_the_default_cache_of_rclone_do_not_matter() {
+    let home = Home::new("foreign");
+    add_to_rclone_cache(&home, &"UZNS3XM2".repeat(10), UPLOADED);
+    add_to_rclone_cache(&home, "film.mkv", DIRTY);
+    let text = home.uninstall("y");
+    assert!(!home.path(".config/mycloud").exists(), "{text}");
+    assert!(home.path(".cache/rclone/vfs/cloud/Vault/film.mkv").exists());
+}
+
 #[test]
 fn test_nothing_is_deleted_without_a_yes() {
     let home = Home::new("no");

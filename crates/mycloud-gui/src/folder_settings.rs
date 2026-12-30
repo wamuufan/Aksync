@@ -8,7 +8,7 @@ use crate::settings_draft::{
     parse_number, MAX_DELETE_THRESHOLD, MAX_RETENTION_DAYS, MAX_TRASH_SIZE_MB,
 };
 use crate::tauri_bridge::{self, AllFolderSettings, FolderSettings};
-use crate::widgets::{ButtonLabel, Dialog, Group, NumberRow, OutcomeNotice, SelectRow};
+use crate::widgets::{ButtonLabel, Dialog, Group, NumberRow, OutcomeNotice, SelectRow, TextRow};
 
 /// A folder whose settings the dialog shows
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,20 @@ impl OwnNumber {
     }
 }
 
+/// The names in a list with commas, each of them once
+fn parse_names(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in text
+        .split(',')
+        .map(|name| name.trim().trim_end_matches('/'))
+    {
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
 #[derive(Clone, Copy)]
 struct Fields {
     hidden_files: RwSignal<Option<bool>>,
@@ -66,6 +80,8 @@ struct Fields {
     keep_versions: RwSignal<Option<bool>>,
     version_days: OwnNumber,
     version_size: OwnNumber,
+    /// Separated by commas
+    excluded_names: RwSignal<String>,
 }
 
 impl Fields {
@@ -78,6 +94,7 @@ impl Fields {
             keep_versions: create_rw_signal(None),
             version_days: OwnNumber::new(MAX_RETENTION_DAYS),
             version_size: OwnNumber::new(MAX_TRASH_SIZE_MB),
+            excluded_names: create_rw_signal(String::new()),
         }
     }
 
@@ -92,6 +109,7 @@ impl Fields {
         self.version_days
             .show(settings.version_retention_days.map(u64::from));
         self.version_size.show(settings.version_max_size_mb);
+        self.excluded_names.set(settings.excluded_names.join(", "));
     }
 
     fn read(self) -> Result<FolderSettings, ()> {
@@ -103,6 +121,7 @@ impl Fields {
             keep_versions: self.keep_versions.get_untracked(),
             version_retention_days: self.version_days.value_u32()?,
             version_max_size_mb: self.version_size.value()?,
+            excluded_names: self.excluded_names.with_untracked(|text| parse_names(text)),
         })
     }
 }
@@ -119,7 +138,7 @@ pub fn FolderSettingsDialog(
     let is_saving = create_rw_signal(false);
     let error = create_rw_signal(None::<String>);
     let general = create_memo(move |_| {
-        all.with(|all| all.as_ref().map(|all| all.general))
+        all.with(|all| all.as_ref().map(|all| all.general.clone()))
             .unwrap_or_default()
     });
 
@@ -224,6 +243,13 @@ pub fn FolderSettingsDialog(
                         fields.max_deletions,
                         |s| s.max_delete_threshold.map(u64::from),
                     )}
+                    <TextRow
+                        label=tr(lang, Language::excluded_names_label)
+                        hint=tr(lang, Language::excluded_names_hint)
+                        value=fields.excluded_names
+                        placeholder="target, node_modules"
+                        on_input=move |text| fields.excluded_names.set(text)
+                    />
                 </div>
                 <Group title=tr(lang, Language::folder_settings_trash_group)>
                     {number(
@@ -272,5 +298,17 @@ pub fn FolderSettingsDialog(
                 </button>
             </footer>
         </Dialog>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_split_at_commas() {
+        let names = parse_names(" target, node_modules/ ,,target, my folder ");
+        assert_eq!(names, ["target", "node_modules", "my folder"]);
+        assert!(parse_names(" , ").is_empty());
     }
 }

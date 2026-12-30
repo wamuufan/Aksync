@@ -17,11 +17,19 @@ pub const MAX_ITEMS: usize = 200;
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
     Running,
+    /// Being checked against the cloud right now
+    Verifying,
     Waiting,
     /// The cloud has refused it at least once, and it is tried again
     Retrying,
     /// Sent, but the cloud has not been asked yet whether it has arrived
-    Confirming,
+    VerificationPending,
+}
+
+impl TransferState {
+    pub fn is_verification(self) -> bool {
+        matches!(self, Self::VerificationPending | Self::Verifying)
+    }
 }
 
 /// One file on its way
@@ -40,6 +48,9 @@ pub struct TransferItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TransferList {
     pub total: u64,
+    /// How many entries in `total` are in `VerificationPending` or `Verifying`
+    #[serde(default)]
+    pub verification_total: u64,
     pub items: Vec<TransferItem>,
 }
 
@@ -68,6 +79,8 @@ struct FolderTransfers {
     uploads: FileSizes,
     /// Copied into the vault. If rclone does not have them in its queue any more, they are sent.
     unconfirmed: FileSizes,
+    /// Uploaded files that `confirm_uploads` is asking the cloud about right now
+    verifying: BTreeSet<String>,
     downloads: FileSizes,
     /// The download that the cycle is working on
     running: Option<String>,
@@ -123,8 +136,15 @@ impl TransferBoard {
             add(
                 &mut planned_up,
                 &folder.unconfirmed,
-                TransferState::Confirming,
+                TransferState::VerificationPending,
             );
+            for rel_path in &folder.verifying {
+                if let Some((_, state)) = planned_up.get_mut(&in_vault(rel_path)) {
+                    if *state == TransferState::VerificationPending {
+                        *state = TransferState::Verifying;
+                    }
+                }
+            }
             // Also those that were edited again after they were sent
             add(&mut planned_up, &folder.uploads, TransferState::Waiting);
             add(&mut planned_down, &folder.downloads, TransferState::Waiting);
@@ -178,11 +198,20 @@ fn merge_list(mut planned: Planned, cloud: Vec<CloudTransfer>) -> TransferList {
     items.sort_by_key(|item| match item.state {
         TransferState::Running => 0,
         TransferState::Waiting | TransferState::Retrying => 1,
-        TransferState::Confirming => 2,
+        TransferState::Verifying => 2,
+        TransferState::VerificationPending => 3,
     });
     let total = items.len() as u64;
+    let verification_total = items
+        .iter()
+        .filter(|item| item.state.is_verification())
+        .count() as u64;
     items.truncate(MAX_ITEMS);
-    TransferList { total, items }
+    TransferList {
+        total,
+        verification_total,
+        items,
+    }
 }
 
 /// Reports to the board as long as the vault is the one that the cycle has begun with
@@ -212,6 +241,7 @@ impl TransferReporter {
             *folder = FolderTransfers {
                 uploads,
                 unconfirmed,
+                verifying: BTreeSet::new(),
                 downloads,
                 running: None,
             };
@@ -223,6 +253,14 @@ impl TransferReporter {
         self.update(key, |folder| {
             folder.uploads = uploads;
             folder.unconfirmed = unconfirmed;
+            folder.verifying.clear();
+        });
+    }
+
+    /// Marks the given uploaded files as currently being verified against the cloud.
+    pub fn set_verifying(&self, key: &FolderKey, files: BTreeSet<String>) {
+        self.update(key, |folder| {
+            folder.verifying = files;
         });
     }
 
@@ -268,14 +306,20 @@ mod tests {
 
     #[test]
     fn uploads_of_the_cycle_and_of_the_queue_are_listed_once() {
-        use TransferState::{Confirming, Retrying, Running, Waiting};
+        use TransferState::{Retrying, Running, VerificationPending, Verifying, Waiting};
         let board = Arc::new(TransferBoard::default());
         let key = FolderKey::home("Documents");
         let uploads = sizes(&[("edited", 4), ("later", 3)]);
-        let unconfirmed = sizes(&[("a", 1), ("b", 2), ("edited", 1), ("sent", 5)]);
-        board
-            .reporter()
-            .plan(&key, uploads, unconfirmed, FileSizes::new());
+        let unconfirmed = sizes(&[
+            ("a", 1),
+            ("b", 2),
+            ("edited", 1),
+            ("checking", 6),
+            ("sent", 5),
+        ]);
+        let reporter = board.reporter();
+        reporter.plan(&key, uploads, unconfirmed, FileSizes::new());
+        reporter.set_verifying(&key, BTreeSet::from(["checking".to_string()]));
         let queue = vec![
             cloud("home/Documents/a", false, 0),
             cloud("put/directly", false, 2),
@@ -283,7 +327,8 @@ mod tests {
             cloud("home/Documents/b", true, 0),
         ];
         let merged = board.merge(queue, Vec::new());
-        assert_eq!(merged.uploads.total, 6);
+        assert_eq!(merged.uploads.total, 7);
+        assert_eq!(merged.uploads.verification_total, 2);
         assert_eq!(
             list(&merged.uploads),
             [
@@ -292,9 +337,17 @@ mod tests {
                 ("put/directly", Retrying, 999, None),
                 ("home/Documents/edited", Waiting, 4, None),
                 ("home/Documents/later", Waiting, 3, None),
-                ("home/Documents/sent", Confirming, 5, None),
+                ("home/Documents/checking", Verifying, 6, None),
+                ("home/Documents/sent", VerificationPending, 5, None),
             ]
         );
+        reporter.set_verifying(&key, BTreeSet::new());
+        let cleared = board.merge(Vec::new(), Vec::new());
+        assert!(cleared
+            .uploads
+            .items
+            .iter()
+            .any(|i| i.path == "home/Documents/checking" && i.state == VerificationPending));
         assert_eq!(merged.downloads, TransferList::default());
     }
 

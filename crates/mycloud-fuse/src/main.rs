@@ -1,8 +1,10 @@
-use std::collections::{BinaryHeap, HashMap, HashSet};
+mod stale_copies;
+
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::ControlFlow;
+use std::ops::{Bound, ControlFlow};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,7 +23,8 @@ use parking_lot::RwLock;
 use tracing::{error, info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use mycloud_crypto::vault_query::{self, PathMessage, VaultQuery};
+use mycloud_crypto::cloud_notice::StaleCopy;
+use mycloud_crypto::vault_query::{self, PathMessage, StaleCopyAnswer, VaultQuery};
 use mycloud_crypto::{
     decrypt_filename, encrypt_filename, hash_long_cipher_name, is_longname_file,
     is_longname_sidecar, is_longname_sidecar_tmp, longname_sidecar_for, longname_sidecar_tmp,
@@ -29,13 +32,25 @@ use mycloud_crypto::{
     DIRIV_FILENAME, FILE_ID_SIZE, HEADER_SIZE_V3, LONGNAME_SUFFIX, MAX_RAW_FILENAME_LEN,
 };
 
+use stale_copies::{Notices, RawCache};
+
 const FUSE_ROOT_ID: u64 = INodeNo::ROOT.0;
+/// How much longer than other operations deleting and renaming may take. They wait for the cloud, and rclone tries again
+/// by itself when the connection is lost for a short time. Dolphin stops a whole deletion at the first error.
+const CLOUD_CHANGE_FACTOR: u64 = 3;
 const VAULT_META_FILENAME: &str = ".aksync_vault.json";
 const DIRIV_TMP_PREFIX: &str = ".aksync_diriv.tmp.";
 /// Minimum time between two looks at the identity file of a directory that holds undecryptable names.
 /// Reading it can be a cloud request.
 const DIR_ID_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 const TRASH_DIR_NAME: &str = "Trash";
+/// The identity file of a directory that is younger than this may be on its way to the cloud
+const NEW_IDENTITY_AGE: Duration = Duration::from_secs(15);
+/// One that is younger than this is not on its way yet: the daemon mounts rclone with `--vfs-write-back 1s`. Programs like
+/// Git make and remove temporary directories all the time.
+const UNSENT_IDENTITY_AGE: Duration = Duration::from_millis(500);
+/// How long removing such a directory waits for it
+const IDENTITY_UPLOAD_LIMIT: Duration = Duration::from_secs(5);
 const TTL: Duration = Duration::from_secs(1);
 const FUSE_SUPER_MAGIC: u64 = 0x65735546;
 const MAX_SPARSE_EXPANSION_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB sparse gap guard
@@ -84,7 +99,16 @@ pub struct Args {
     #[arg(long)]
     pub raw_cache_path: Option<PathBuf>,
 
-    /// Timeout in seconds for any single FUSE filesystem operation before returning EIO
+    /// Where rclone keeps its notes about these copies
+    #[arg(long)]
+    pub raw_cache_notes_path: Option<PathBuf>,
+
+    /// Private directory for notes to the daemon about the cloud
+    #[arg(long)]
+    pub notices_path: Option<PathBuf>,
+
+    /// Timeout in seconds for any single FUSE filesystem operation before returning EIO; deleting and renaming may take
+    /// three times as long
     #[arg(long, default_value_t = 60)]
     pub op_timeout_secs: u64,
 }
@@ -103,10 +127,24 @@ fn expand_home_dir(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
+/// The paths of a sorted map or set that are `root` or below it. Paths are sorted by their components, so these
+/// follow each other, and the many others need not be looked at.
+fn paths_in<'a>(paths_from_root: impl Iterator<Item = &'a PathBuf>, root: &Path) -> Vec<PathBuf> {
+    paths_from_root
+        .take_while(|path| path.starts_with(root))
+        .cloned()
+        .collect()
+}
+
+/// The range of a sorted map or set that begins with `root`
+fn from_path(root: &Path) -> (Bound<&Path>, Bound<&Path>) {
+    (Bound::Included(root), Bound::Unbounded)
+}
+
 /// Inode tracking table maintaining two-way mapping between inodes and relative paths
 pub struct InodeTable {
     pub ino_to_path: HashMap<u64, PathBuf>,
-    pub path_to_ino: HashMap<PathBuf, u64>,
+    pub path_to_ino: BTreeMap<PathBuf, u64>,
     pub next_ino: u64,
 }
 
@@ -127,7 +165,7 @@ impl Default for InodeTable {
 impl InodeTable {
     pub fn new() -> Self {
         let mut ino_to_path = HashMap::new();
-        let mut path_to_ino = HashMap::new();
+        let mut path_to_ino = BTreeMap::new();
         let root_path = PathBuf::new();
         ino_to_path.insert(FUSE_ROOT_ID, root_path.clone());
         path_to_ino.insert(root_path, FUSE_ROOT_ID);
@@ -167,17 +205,16 @@ impl InodeTable {
     }
 
     pub fn remove(&mut self, path: &Path) {
-        let matching: Vec<(PathBuf, u64)> = self
-            .path_to_ino
-            .iter()
-            .filter(|(p, _)| p.as_path() == path || p.starts_with(path))
-            .map(|(p, &ino)| (p.clone(), ino))
-            .collect();
-
-        for (p, ino) in matching {
-            self.path_to_ino.remove(&p);
-            self.ino_to_path.remove(&ino);
+        for p in self.paths_in(path) {
+            if let Some(ino) = self.path_to_ino.remove(&p) {
+                self.ino_to_path.remove(&ino);
+            }
         }
+    }
+
+    fn paths_in(&self, root: &Path) -> Vec<PathBuf> {
+        let from_root = self.path_to_ino.range::<Path, _>(from_path(root));
+        paths_in(from_root.map(|(path, _)| path), root)
     }
 
     pub fn rename(&mut self, old_path: &Path, new_path: PathBuf) {
@@ -189,21 +226,14 @@ impl InodeTable {
             self.ino_to_path.remove(&old_target_ino);
         }
 
-        let matching: Vec<(PathBuf, u64)> = self
-            .path_to_ino
-            .iter()
-            .filter(|(p, _)| p.as_path() == old_path || p.starts_with(old_path))
-            .map(|(p, &ino)| (p.clone(), ino))
-            .collect();
-
-        for (old_p, ino) in matching {
-            if let Ok(rel) = old_p.strip_prefix(old_path) {
+        for old_p in self.paths_in(old_path) {
+            let ino = self.path_to_ino.remove(&old_p);
+            if let Some((ino, rel)) = ino.zip(old_p.strip_prefix(old_path).ok()) {
                 let updated_p = if rel.as_os_str().is_empty() {
                     new_path.clone()
                 } else {
                     new_path.join(rel)
                 };
-                self.path_to_ino.remove(&old_p);
                 if let Some(overwritten_ino) = self.path_to_ino.get(&updated_p).copied() {
                     if overwritten_ino != ino {
                         self.ino_to_path.remove(&overwritten_ino);
@@ -360,6 +390,32 @@ fn read_dir_id_header(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     file.take(HEADER_SIZE_V3 as u64 + 1)
         .read_to_end(&mut content)?;
     Ok((content.len() == HEADER_SIZE_V3).then_some(content))
+}
+
+/// Removes a directory if nothing but empty directories is in it. Success also means that there is no directory.
+/// Never removes a file.
+fn remove_empty_dirs(dir: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_dirs(&entry.path())?;
+        }
+    }
+    match fs::remove_dir(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
+/// Returns true for the name under which the daemon writes a file into the vault before it renames it.
+fn is_unfinished_own_copy(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp") && name.contains(".aksync.")
 }
 
 /// Returns true if a raw directory holds at least one encrypted entry.
@@ -947,6 +1003,19 @@ enum DirIdFile {
     Missing,
     /// Empty or shorter than a header. rclone also shows a file like this whose upload was lost.
     Truncated,
+    /// As long as a header, but not one that was written with the key of this vault
+    Damaged,
+}
+
+impl DirIdFile {
+    /// What is wrong with a file that is there but tells no identity
+    fn defect(&self) -> Option<&'static str> {
+        match self {
+            Self::Valid(_) | Self::Missing => None,
+            Self::Truncated => Some("empty or too short"),
+            Self::Damaged => Some("damaged"),
+        }
+    }
 }
 
 /// Whether a cached directory identity may be used as it is
@@ -1002,6 +1071,9 @@ pub struct FsInner {
     pub raw_root: PathBuf,
     /// Where rclone keeps its cached copies of the raw files; empty if that is not known
     raw_cache: std::sync::OnceLock<PathBuf>,
+    /// Where rclone keeps its notes about these copies; empty if that is not known
+    raw_cache_notes: std::sync::OnceLock<PathBuf>,
+    notices: std::sync::OnceLock<Notices>,
     pub inodes: Arc<RwLock<InodeTable>>,
     pub health: RawMountHealth,
     pub handles: HandleTable,
@@ -1012,14 +1084,16 @@ pub struct FsInner {
     pub worker_pool: WorkerPool,
     pub timeout_scheduler: TimeoutScheduler,
     pub op_timeout_secs: u64,
-    pub dir_ids: RwLock<HashMap<PathBuf, String>>,
+    pub dir_ids: RwLock<BTreeMap<PathBuf, String>>,
     /// Directories in `dir_ids` whose identity was derived because their identity file has no content
-    memory_only_dir_ids: RwLock<HashSet<PathBuf>>,
+    memory_only_dir_ids: RwLock<BTreeSet<PathBuf>>,
+    /// Directories whose defective identity file is in the log already, with their raw path
+    noted_id_files: parking_lot::Mutex<BTreeMap<PathBuf, PathBuf>>,
     /// Identities that are known to fit: a name in the directory decrypted with it in the last listing, or
     /// this process has created an entry with it since. While a directory is empty, nothing would show that
     /// another device has replaced it.
-    proven_dir_ids: RwLock<HashMap<PathBuf, String>>,
-    undecryptable: parking_lot::Mutex<HashMap<PathBuf, UndecryptableNames>>,
+    proven_dir_ids: RwLock<BTreeMap<PathBuf, String>>,
+    undecryptable: parking_lot::Mutex<BTreeMap<PathBuf, UndecryptableNames>>,
     /// Held for reading by every running operation, and for writing at the end of this process
     running: RwLock<()>,
 }
@@ -1060,6 +1134,24 @@ impl FsInner {
         R: ReplyError,
         F: FnOnce(ReplyGuard<R>, Arc<FsInner>) + Send + 'static,
     {
+        self.dispatch_within(self.op_timeout_secs, reply, op);
+    }
+
+    /// For operations that change something in the cloud before they return
+    fn dispatch_cloud_change<R, F>(self: &Arc<Self>, reply: R, op: F)
+    where
+        R: ReplyError,
+        F: FnOnce(ReplyGuard<R>, Arc<FsInner>) + Send + 'static,
+    {
+        let limit = self.op_timeout_secs.saturating_mul(CLOUD_CHANGE_FACTOR);
+        self.dispatch_within(limit, reply, op);
+    }
+
+    fn dispatch_within<R, F>(self: &Arc<Self>, timeout_secs: u64, reply: R, op: F)
+    where
+        R: ReplyError,
+        F: FnOnce(ReplyGuard<R>, Arc<FsInner>) + Send + 'static,
+    {
         if !self.health.is_healthy() {
             reply.fail(libc::EIO);
             return;
@@ -1067,11 +1159,10 @@ impl FsInner {
 
         let (guard, cell) = ReplyGuard::new(reply);
         let completed = guard.completed_flag();
-        let deadline = Instant::now() + Duration::from_secs(self.op_timeout_secs);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
         let cell_clone = cell.clone();
         let completed_clone = completed.clone();
-        let timeout_secs = self.op_timeout_secs;
         self.timeout_scheduler
             .schedule(deadline, completed.clone(), move || {
                 completed_clone.store(true, Ordering::Release);
@@ -1184,32 +1275,56 @@ impl FsInner {
         Err(libc::EBUSY)
     }
 
-    /// Forgets everything cached about the directories for which `is_gone` returns true.
-    fn forget_dirs(&self, is_gone: impl Fn(&Path) -> bool) {
-        self.dir_ids.write().retain(|dir, _| !is_gone(dir));
-        self.memory_only_dir_ids.write().retain(|dir| !is_gone(dir));
-        self.proven_dir_ids.write().retain(|dir, _| !is_gone(dir));
-        self.undecryptable.lock().retain(|dir, _| !is_gone(dir));
+    /// Forgets everything cached about `root` and the directories below it.
+    fn forget_dirs_in(&self, root: &Path) {
+        self.forget_dirs(root, |_| true);
+    }
+
+    /// Forgets everything cached about those directories in `root` (which is one of them) for which `is_gone` is true.
+    fn forget_dirs(&self, root: &Path, is_gone: impl Fn(&Path) -> bool) {
+        fn forget<V>(
+            dirs: &mut BTreeMap<PathBuf, V>,
+            root: &Path,
+            is_gone: impl Fn(&Path) -> bool,
+        ) {
+            let from_root = dirs.range::<Path, _>(from_path(root));
+            for dir in paths_in(from_root.map(|(dir, _)| dir), root) {
+                if is_gone(&dir) {
+                    dirs.remove(&dir);
+                }
+            }
+        }
+        forget(&mut self.dir_ids.write(), root, &is_gone);
+        forget(&mut self.proven_dir_ids.write(), root, &is_gone);
+        forget(&mut self.undecryptable.lock(), root, &is_gone);
+        let mut memory_only = self.memory_only_dir_ids.write();
+        for dir in paths_in(memory_only.range::<Path, _>(from_path(root)), root) {
+            if is_gone(&dir) {
+                memory_only.remove(&dir);
+            }
+        }
     }
 
     /// Keeps the cached identities of a renamed directory and the directories below it.
     fn move_dir_ids(&self, old: &Path, new: &Path) {
         let renamed = |dir: &Path| dir.strip_prefix(old).ok().map(|rest| new.join(rest));
-        self.forget_dirs(|dir| dir.starts_with(new));
+        self.forget_dirs_in(new);
         {
             let mut dir_ids = self.dir_ids.write();
             let moved: Vec<(PathBuf, String)> = dir_ids
-                .iter()
+                .range::<Path, _>(from_path(old))
+                .take_while(|(dir, _)| dir.starts_with(old))
                 .filter_map(|(dir, id)| Some((renamed(dir)?, id.clone())))
                 .collect();
             dir_ids.extend(moved);
         }
         {
             let mut memory_only = self.memory_only_dir_ids.write();
-            let moved: Vec<PathBuf> = memory_only.iter().filter_map(|dir| renamed(dir)).collect();
+            let below = paths_in(memory_only.range::<Path, _>(from_path(old)), old);
+            let moved: Vec<PathBuf> = below.iter().filter_map(|dir| renamed(dir)).collect();
             memory_only.extend(moved);
         }
-        self.forget_dirs(|dir| dir.starts_with(old));
+        self.forget_dirs_in(old);
     }
 
     /// Caches the identity of a directory. If it replaces another one, the directories below are read again.
@@ -1219,7 +1334,7 @@ impl FsInner {
             .write()
             .insert(rel_dir.to_path_buf(), id.to_string());
         if previous.is_some_and(|previous| previous != id) {
-            self.forget_dirs(|dir| dir != rel_dir && dir.starts_with(rel_dir));
+            self.forget_dirs(rel_dir, |dir| dir != rel_dir);
         }
         let mut memory_only = self.memory_only_dir_ids.write();
         if is_on_disk {
@@ -1241,12 +1356,22 @@ impl FsInner {
     /// identity file is read again: names written with an outdated identity would be unreadable everywhere.
     fn confirm_dir_id(&self, rel_dir: &Path) -> Result<String, i32> {
         if let Some(id) = self.dir_ids.read().get(rel_dir) {
-            if self.proven_dir_ids.read().get(rel_dir) == Some(id) {
+            let is_file_checked = !self.memory_only_dir_ids.read().contains(rel_dir);
+            if is_file_checked && self.proven_dir_ids.read().get(rel_dir) == Some(id) {
                 return Ok(id.clone());
             }
         }
         let raw_dir = self.to_raw_path_for_write(rel_dir)?;
-        self.load_dir_id(&raw_dir, rel_dir, true, DirIdCache::Verify)
+        let id = self.load_dir_id(&raw_dir, rel_dir, true, DirIdCache::Verify)?;
+
+        // With the identity file of another directory, a new name would be the only readable one here, and it would be
+        // lost when the right file comes back
+        let entries = encrypted_entries(&raw_dir).map_err(|e| io_err_to_errno(&e))?;
+        if matches!(entries, EncryptedEntries::Named) && !self.any_name_decrypts(&raw_dir, &id)? {
+            error!("No name in {raw_dir:?} belongs to its {DIRIV_FILENAME}; refusing to add another one");
+            return Err(libc::EIO);
+        }
+        Ok(id)
     }
 
     /// Records that the entry `raw_entry` exists in a directory under this identity.
@@ -1285,10 +1410,24 @@ impl FsInner {
         }
         match self.engine.verify_v3_header(&hdr) {
             Ok(id) => Ok(DirIdFile::Valid(id)),
-            Err(e) => {
-                error!("Failed to verify {DIRIV_FILENAME} header in {raw_dir:?}: {e:?}");
-                Err(libc::EIO)
-            }
+            Err(_) => Ok(DirIdFile::Damaged),
+        }
+    }
+
+    /// Records in the log that a directory is used although its identity file is defective, once per directory. The
+    /// file itself stays as it is.
+    fn note_defective_id_file(&self, raw_dir: &Path, rel_dir: &Path, defect: &str) {
+        if self
+            .noted_id_files
+            .lock()
+            .insert(rel_dir.to_path_buf(), raw_dir.to_path_buf())
+            .is_none_or(|noted| noted != raw_dir)
+        {
+            warn!(
+                "The identity file of the vault folder {rel_dir:?} is {defect} ({:?}). The names in the folder prove its \
+                 identity, so it is used without the file, which is left as it is",
+                raw_dir.join(DIRIV_FILENAME)
+            );
         }
     }
 
@@ -1331,25 +1470,58 @@ impl FsInner {
             .any(|name| self.decrypt_raw_name(raw_dir, name, dir_id).is_some()))
     }
 
+    /// Returns the derived identity of a directory if every name in it was encrypted with it. Names are authenticated, so
+    /// they prove it, and the identity file need not be read. That matters in the cloud, where each of these small files
+    /// is a download of its own (0.7 s on Google Drive, 40 minutes for 3,500 directories after each start).
+    ///
+    /// `None` if anything is unusual: no identity file, no name that proves something, or one that does not fit.
+    fn identity_proven_by_names(
+        &self,
+        raw_dir: &Path,
+        derived: &[u8; FILE_ID_SIZE],
+    ) -> Option<String> {
+        let id = hex::encode(derived);
+        let (mut has_id_file, mut is_proven) = (false, false);
+        for entry in fs::read_dir(raw_dir).ok()? {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            has_id_file |= name == DIRIV_FILENAME;
+            // A long name is in a file of its own, which would be a download as well
+            if !looks_encrypted(&name) || is_longname_file(&name) {
+                continue;
+            }
+            self.decrypt_raw_name(raw_dir, &name, &id)?;
+            is_proven = true;
+        }
+        (has_id_file && is_proven).then_some(id)
+    }
+
     /// Finds the identity of a directory that holds encrypted names but has no usable identity file. Only a
     /// derived identity that is proven by these names is accepted; anything else would hide them for good.
     fn recover_dir_id(
         &self,
         raw_dir: &Path,
         derived: Result<Option<[u8; FILE_ID_SIZE]>, i32>,
+        file: &DirIdFile,
     ) -> Result<String, i32> {
         if let Ok(Some(id)) = derived {
             let id = hex::encode(id);
-            if self.any_name_decrypts(raw_dir, &id)? {
+            let is_proven = if matches!(file, DirIdFile::Damaged) {
+                // The right content may come back, so no name may speak against the derived identity
+                let listing = self.read_raw_listing(raw_dir, &id)?;
+                listing.decrypted > 0 && !listing.has_foreign_names()
+            } else {
+                self.any_name_decrypts(raw_dir, &id)?
+            };
+            if is_proven {
                 warn!(
-                    "{DIRIV_FILENAME} is missing or empty in {raw_dir:?}; using the derived identity, \
+                    "{DIRIV_FILENAME} is missing, empty or damaged in {raw_dir:?}; using the derived identity, \
                      which decrypts the names in it"
                 );
                 return Ok(id);
             }
         }
         error!(
-            "{DIRIV_FILENAME} is missing or empty in non-empty directory {raw_dir:?}; refusing to replace it"
+            "{DIRIV_FILENAME} is missing, empty or damaged in non-empty directory {raw_dir:?}; refusing to replace it"
         );
         Err(libc::EIO)
     }
@@ -1392,7 +1564,9 @@ impl FsInner {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 match self.read_dir_id_file(raw_dir)? {
                     DirIdFile::Valid(id) => Ok(id),
-                    DirIdFile::Missing | DirIdFile::Truncated => Err(libc::EIO),
+                    DirIdFile::Missing | DirIdFile::Truncated | DirIdFile::Damaged => {
+                        Err(libc::EIO)
+                    }
                 }
             }
             Err(e) => {
@@ -1448,17 +1622,26 @@ impl FsInner {
             return Ok(id);
         }
 
-        let file = self.read_dir_id_file(raw_dir_path)?;
-        let is_missing = match file {
-            DirIdFile::Valid(id) => {
-                let id = hex::encode(id);
-                self.remember_dir_id(rel_dir_path, &id, true);
+        if let (DirIdCache::Trust, false, Ok(Some(derived))) = (cache, create_if_missing, &derived)
+        {
+            if let Some(id) = self.identity_proven_by_names(raw_dir_path, derived) {
+                // Nobody has looked at the file. Whoever writes or renames has to do that first.
+                self.remember_dir_id(rel_dir_path, &id, false);
                 return Ok(id);
             }
-            DirIdFile::Missing => true,
-            DirIdFile::Truncated => false,
-        };
-        if !is_missing && self.memory_only_dir_ids.read().contains(rel_dir_path) {
+        }
+
+        let file = self.read_dir_id_file(raw_dir_path)?;
+        let defect = file.defect();
+        if let DirIdFile::Valid(id) = &file {
+            let id = hex::encode(id);
+            self.remember_dir_id(rel_dir_path, &id, true);
+            return Ok(id);
+        }
+        let is_missing = defect.is_none();
+        if matches!(file, DirIdFile::Truncated)
+            && self.memory_only_dir_ids.read().contains(rel_dir_path)
+        {
             // Recovered earlier. The file stays as it is: its content may still be intact in the cloud.
             if let Some(id) = self.cached_dir_id(rel_dir_path, false) {
                 return Ok(id);
@@ -1477,7 +1660,10 @@ impl FsInner {
                 EncryptedEntries::Named => true,
             };
         if must_be_proven {
-            let mut id = self.recover_dir_id(raw_dir_path, derived)?;
+            let mut id = self.recover_dir_id(raw_dir_path, derived, &file)?;
+            if let Some(defect) = defect {
+                self.note_defective_id_file(raw_dir_path, rel_dir_path, defect);
+            }
             let save = create_if_missing && is_missing;
             if save {
                 let mut bytes = [0u8; FILE_ID_SIZE];
@@ -1487,8 +1673,8 @@ impl FsInner {
             self.remember_dir_id(rel_dir_path, &id, save);
             return Ok(id);
         }
-        if !is_missing {
-            error!("{DIRIV_FILENAME} in {raw_dir_path:?} is empty or too short");
+        if let Some(defect) = defect {
+            error!("{DIRIV_FILENAME} in {raw_dir_path:?} is {defect}");
             return Err(libc::EIO);
         }
         if !(create_if_missing || is_root) || !raw_dir_path.exists() {
@@ -1523,12 +1709,15 @@ impl FsInner {
         let derived = self.derived_dir_id(raw_dir, rel_dir);
         let _guard = self.diriv_create_lock.lock();
         // Errors were logged. The caller then reports what the cached identity gives.
-        let (id, is_on_disk) = match self.read_dir_id_file(raw_dir).ok()? {
+        let file = self.read_dir_id_file(raw_dir).ok()?;
+        let (id, is_on_disk) = match &file {
             DirIdFile::Valid(id) => (hex::encode(id), true),
             // Without a file, an identity that fits some of the names is not given up for another one
-            DirIdFile::Missing | DirIdFile::Truncated if any_decrypted => return None,
-            DirIdFile::Missing | DirIdFile::Truncated => {
-                (self.recover_dir_id(raw_dir, derived).ok()?, false)
+            DirIdFile::Missing | DirIdFile::Truncated | DirIdFile::Damaged if any_decrypted => {
+                return None
+            }
+            DirIdFile::Missing | DirIdFile::Truncated | DirIdFile::Damaged => {
+                (self.recover_dir_id(raw_dir, derived, &file).ok()?, false)
             }
         };
         self.remember_dir_id(rel_dir, &id, is_on_disk);
@@ -1607,7 +1796,7 @@ impl FsInner {
         }
         self.get_or_create_dir_id(raw_dir, rel_dir, true)?;
         if self.memory_only_dir_ids.read().contains(rel_dir) {
-            error!("Refusing to rename {raw_dir:?}: its {DIRIV_FILENAME} is empty");
+            error!("Refusing to rename {raw_dir:?}: its {DIRIV_FILENAME} is empty or damaged");
             return Err(libc::EIO);
         }
         Ok(())
@@ -1619,23 +1808,21 @@ impl FsInner {
         // Before taking the lock, which is not reentrant
         let derived = self.derived_dir_id(raw_dir, rel_dir);
         let _guard = self.diriv_create_lock.lock();
-        match self.read_dir_id_file(raw_dir)? {
-            DirIdFile::Valid(id) => {
-                self.remember_dir_id(rel_dir, &hex::encode(id), true);
-                return Ok(());
-            }
-            DirIdFile::Truncated => {
-                error!("Refusing to rename {raw_dir:?}: its {DIRIV_FILENAME} is empty");
-                return Err(libc::EIO);
-            }
-            DirIdFile::Missing => {}
+        let file = self.read_dir_id_file(raw_dir)?;
+        if let Some(defect) = file.defect() {
+            error!("Refusing to rename {raw_dir:?}: its {DIRIV_FILENAME} is {defect}");
+            return Err(libc::EIO);
+        }
+        if let DirIdFile::Valid(id) = &file {
+            self.remember_dir_id(rel_dir, &hex::encode(id), true);
+            return Ok(());
         }
         let id = match encrypted_entries(raw_dir).map_err(|e| io_err_to_errno(&e))? {
             EncryptedEntries::None => return Ok(()),
             EncryptedEntries::OnlyOrphans => known.to_string(),
             EncryptedEntries::Named if self.any_name_decrypts(raw_dir, known)? => known.to_string(),
             // Another device has replaced the directory since the identity was cached
-            EncryptedEntries::Named => self.recover_dir_id(raw_dir, derived)?,
+            EncryptedEntries::Named => self.recover_dir_id(raw_dir, derived, &file)?,
         };
         let mut bytes = [0u8; FILE_ID_SIZE];
         hex::decode_to_slice(&id, &mut bytes).map_err(|_| libc::EIO)?;
@@ -1823,7 +2010,11 @@ impl FsInner {
         let created = Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
         if let Err(e) = created {
             self.undo_sidecar(&raw_child, sidecar);
-            return Err(io_err_to_errno(&e));
+            // rclone answers with an I/O error, which looks like a broken disk or connection to the user
+            return Err(match io_err_to_errno(&e) {
+                libc::EIO | libc::ENOSYS => libc::EPERM,
+                errno => errno,
+            });
         }
         Ok(raw_child)
     }
@@ -1887,8 +2078,83 @@ impl FsInner {
     }
 
     /// Resolves a relative plaintext path for mutating creation/destination operations, initializing missing `.aksync_diriv`.
+    /// What is at the path from now on is no copy of a cancelled upload.
     pub fn to_raw_path_for_write(&self, rel_plain: &Path) -> Result<PathBuf, i32> {
-        self.to_raw_path_opts(rel_plain, true)
+        let raw_path = self.to_raw_path_opts(rel_plain, true)?;
+        self.path_is_used(&raw_path);
+        Ok(raw_path)
+    }
+
+    fn path_is_used(&self, raw_path: &Path) {
+        let rel = raw_path.strip_prefix(&self.raw_root).ok();
+        if let Some((notices, rel)) = self.notices.get().zip(rel) {
+            notices.path_is_used(rel);
+        }
+    }
+
+    fn known_raw_cache(&self) -> Option<RawCache<'_>> {
+        Some(RawCache {
+            files: self.raw_cache.get()?,
+            notes: self.raw_cache_notes.get()?,
+        })
+    }
+
+    /// The files at or below a raw path that rclone may be uploading. To be asked before they are deleted or moved.
+    fn uploads_at(&self, raw_path: &Path, name: &str, raw_new: Option<&Path>) -> Vec<StaleCopy> {
+        // Every file that is synced has such a name first. The daemon looks for those that are left behind.
+        if self.notices.get().is_none() || is_unfinished_own_copy(name) {
+            return Vec::new();
+        }
+        let rel_of = |path: &Path| {
+            path.strip_prefix(&self.raw_root)
+                .ok()
+                .map(Path::to_path_buf)
+        };
+        let new = raw_new.and_then(rel_of);
+        let cache = self.known_raw_cache().zip(rel_of(raw_path));
+        cache.map_or_else(Vec::new, |(cache, rel)| {
+            cache.waiting_files(&rel, new.as_deref())
+        })
+    }
+
+    fn note_cancelled_uploads(&self, uploads: Vec<StaleCopy>) {
+        if let Some(notices) = self.notices.get() {
+            notices.note_copies(uploads);
+        }
+    }
+
+    /// Renames in the raw directory. If the cloud refuses it, rclone (v1.76) lists the new name in the old directory
+    /// until it reads both again.
+    fn rename_raw(&self, raw_old: &Path, raw_new: &Path) -> std::io::Result<()> {
+        self.make_room_in_cache(raw_old);
+        self.make_room_in_cache(raw_new);
+        let renamed = fs::rename(raw_old, raw_new);
+        if renamed
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(libc::EIO))
+        {
+            let dir_of = |path: &Path| {
+                let dir = path.parent()?.strip_prefix(&self.raw_root).ok()?;
+                dir.to_str().map(str::to_string)
+            };
+            let dirs = [raw_old, raw_new].into_iter().filter_map(dir_of).collect();
+            if let Some(notices) = self.notices.get() {
+                notices.ask_to_forget(dirs);
+            }
+        }
+        renamed
+    }
+
+    fn settle_stale_copy(&self, raw_path: &str, is_kept: bool) -> Result<StaleCopyAnswer, i32> {
+        vault_query::check_relative_path(raw_path)?;
+        let rel = Path::new(raw_path);
+        let notices = self.notices.get().ok_or(libc::ENODATA)?;
+        if is_kept {
+            notices.path_is_used(rel);
+            return Ok(StaleCopyAnswer::Done);
+        }
+        let cache = self.known_raw_cache().ok_or(libc::ENODATA)?;
+        Ok(notices.remove_copy(&self.raw_root, rel, cache))
     }
 
     /// Returns true if the first normal path component is the Trash root directory.
@@ -1950,7 +2216,7 @@ impl FsInner {
 
                     if !next_raw.exists() {
                         // What is cached belongs to an earlier directory of this name
-                        self.forget_dirs(|dir| dir.starts_with(&next_rel));
+                        self.forget_dirs_in(&next_rel);
                     }
                     fs::create_dir_all(&next_raw).map_err(|e| io_err_to_errno(&e))?;
                     self.get_or_create_dir_id(&next_raw, &next_rel, true)?;
@@ -2036,32 +2302,8 @@ impl FsInner {
         &s[..end]
     }
 
-    fn make_deleted_trash_filename(name: &str, unix_secs: u64, attempt: usize) -> String {
-        let tag = if attempt == 0 {
-            format!(".deleted-{}", unix_secs)
-        } else {
-            format!(".deleted-{}-{}", unix_secs, attempt)
-        };
-
-        let path = Path::new(name);
-        if let (Some(stem), Some(ext)) = (
-            path.file_stem().and_then(|s| s.to_str()),
-            path.extension()
-                .and_then(|e| e.to_str())
-                .filter(|e| !e.is_empty()),
-        ) {
-            let suffix = format!("{}.{}", tag, ext);
-            let max_stem_bytes = 255usize.saturating_sub(suffix.len());
-            let truncated_stem = Self::truncate_utf8_to_max_bytes(stem, max_stem_bytes);
-            let candidate = format!("{}{}", truncated_stem, suffix);
-            if candidate.len() <= 255 {
-                return candidate;
-            }
-        }
-
-        let max_name_bytes = 255usize.saturating_sub(tag.len());
-        let truncated_name = Self::truncate_utf8_to_max_bytes(name, max_name_bytes);
-        format!("{}{}", truncated_name, tag)
+    fn make_deleted_trash_filename(name: &str, unix_secs: i64, attempt: usize) -> String {
+        mycloud_crypto::trash_name::deleted_filename(name, unix_secs, attempt)
     }
 
     fn resolve_trash_destination(
@@ -2069,23 +2311,12 @@ impl FsInner {
         trash_parent_rel: &Path,
         name: &str,
     ) -> Result<(String, PathBuf), i32> {
-        let first_dest_rel = trash_parent_rel.join(name);
-        let first_raw_dest = self.to_raw_path(&first_dest_rel)?;
-
-        match fs::symlink_metadata(&first_raw_dest) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((name.to_string(), first_raw_dest));
-            }
-            Err(err) => return Err(io_err_to_errno(&err)),
-        }
-
         let unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        for attempt in 0..1000 {
+        for attempt in 0..10_000 {
             let candidate_name = Self::make_deleted_trash_filename(name, unix_secs, attempt);
             let candidate_rel = trash_parent_rel.join(&candidate_name);
             let candidate_raw = self.to_raw_path(&candidate_rel)?;
@@ -2118,6 +2349,7 @@ impl FsInner {
         let trash_dir_id = self.confirm_dir_id(&trash_parent_rel)?;
         let (final_trash_filename, raw_trash_dest) =
             self.resolve_trash_destination(&trash_parent_rel, name)?;
+        self.path_is_used(&raw_trash_dest);
 
         let sidecar =
             self.write_sidecar_for(&raw_trash_dest, &trash_parent_rel, &final_trash_filename)?;
@@ -2125,10 +2357,12 @@ impl FsInner {
         if fs::symlink_metadata(raw_child).is_ok_and(|meta| meta.is_file()) {
             self.check_cached_copy(raw_child);
         }
-        if let Err(e) = fs::rename(raw_child, &raw_trash_dest) {
+        let uploads = self.uploads_at(raw_child, name, Some(&raw_trash_dest));
+        if let Err(e) = self.rename_raw(raw_child, &raw_trash_dest) {
             self.undo_sidecar(&raw_trash_dest, sidecar);
             return Err(io_err_to_errno(&e));
         }
+        self.note_cancelled_uploads(uploads);
         self.prove_dir_id(&trash_parent_rel, &trash_dir_id, &raw_trash_dest);
 
         self.remove_longname_sidecar_if_any(raw_child);
@@ -3052,11 +3286,38 @@ impl FsInner {
         }
     }
 
+    /// Lets rclone use a file at a path where its cache still has a folder that another computer has removed.
+    fn make_room_in_cache(&self, raw_path: &Path) {
+        let Some(cache) = self.known_raw_cache() else {
+            return;
+        };
+        let Ok(rel) = raw_path.strip_prefix(&self.raw_root) else {
+            return;
+        };
+        // The local question first, it is nearly always answered with no
+        if !fs::symlink_metadata(cache.files.join(rel)).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        let is_folder_gone = match fs::symlink_metadata(raw_path) {
+            Ok(meta) => !meta.is_dir(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !is_folder_gone {
+            return;
+        }
+        match cache.drop_removed_dir(rel) {
+            Ok(()) => info!("Removed the cached folder at {rel:?}, which is no folder any more"),
+            Err(e) => warn!("Could not remove the cached folder at {rel:?}: {e}"),
+        }
+    }
+
     /// Opens the raw file of an inode. Never returns another file that has taken over the path.
     fn open_raw_of_ino(&self, ino: u64, want_write: bool) -> Result<File, i32> {
         self.with_current_path(ino, |path| {
             let raw_path = self.to_raw_path(path)?;
+            self.make_room_in_cache(&raw_path);
             let opened = if want_write {
+                self.path_is_used(&raw_path);
                 open_raw_readwrite(&raw_path, false)
             } else {
                 open_raw_readonly(&raw_path)
@@ -3107,7 +3368,11 @@ impl FsInner {
     fn write_inner(&self, ino: u64, fh: u64, offset: u64, data: &[u8]) -> Result<usize, i32> {
         match self.handles.get(fh) {
             Some(handle) => self.write_payload_to_file(&mut handle.lock(), offset, data),
-            None => self.write_payload(&self.raw_path_of_ino(ino)?, offset, data),
+            None => {
+                let raw_path = self.raw_path_of_ino(ino)?;
+                self.path_is_used(&raw_path);
+                self.write_payload(&raw_path, offset, data)
+            }
         }
     }
 
@@ -3174,6 +3439,7 @@ impl FsInner {
             let acc_mode = flags & libc::O_ACCMODE;
             let want_write = acc_mode == libc::O_WRONLY || acc_mode == libc::O_RDWR;
 
+            self.make_room_in_cache(&raw_child);
             let file = match open_raw_create(&raw_child, true, Some(effective_mode)) {
                 Ok(mut f) => {
                     let (v3_header, _) = self.engine.create_v3_header();
@@ -3268,10 +3534,10 @@ impl FsInner {
             // Best effort: an empty directory that stays behind does no harm
             let _ = fs::remove_file(raw_dir.join(DIRIV_FILENAME));
             if fs::remove_dir(raw_dir).is_ok() {
-                Self::clear_stale_cache_dir(raw_dir);
+                self.clear_stale_cache_dir(raw_dir);
             }
         }
-        self.forget_dirs(|dir| dir.starts_with(rel_dir));
+        self.forget_dirs_in(rel_dir);
     }
 
     pub fn mkdir_inner(
@@ -3303,12 +3569,12 @@ impl FsInner {
             }
             // What is cached belongs to an earlier directory of this name, which another device has moved
             // away. Without this the new directory would not get an identity file.
-            self.forget_dirs(|dir| dir.starts_with(child_path));
+            self.forget_dirs_in(child_path);
 
             if let Err(errno) = self.get_or_create_dir_id(&raw_child, child_path, true) {
                 // Best effort, as in `undo_mkdir`
                 if fs::remove_dir(&raw_child).is_ok() {
-                    Self::clear_stale_cache_dir(&raw_child);
+                    self.clear_stale_cache_dir(&raw_child);
                 }
                 return Err(errno);
             }
@@ -3370,6 +3636,7 @@ impl FsInner {
                 return self.move_to_trash(parent_path, child_path, name, &raw_child);
             }
 
+            let uploads = self.uploads_at(&raw_child, name, None);
             let mut remove_res = fs::remove_file(&raw_child);
             if let Err(ref err) = remove_res {
                 if err.kind() != std::io::ErrorKind::NotFound {
@@ -3392,6 +3659,7 @@ impl FsInner {
                 }
             }
 
+            self.note_cancelled_uploads(uploads);
             self.remove_longname_sidecar_if_any(&raw_child);
             self.inodes.write().remove(child_path);
             Ok(())
@@ -3416,11 +3684,22 @@ impl FsInner {
     /// Makes rclone forget the raw directory that was just removed at `raw_path`.
     ///
     /// rclone keeps an empty directory in its cache, and then a file that is renamed to this path can neither
-    /// be read nor uploaded (measured with v1.76). Only creating a file there makes rclone remove it.
+    /// be read nor uploaded (measured with v1.76). So the empty directories are removed from its cache. If the place of
+    /// the cache is not known, creating a file at the path makes rclone do it. That costs requests to the cloud, and
+    /// fails if rclone's notes still have a directory with content there.
     ///
     /// Best effort: the directory is gone either way. The caller holds the locks that keep other operations
     /// from replacing the file before it is removed again.
-    fn clear_stale_cache_dir(raw_path: &Path) {
+    fn clear_stale_cache_dir(&self, raw_path: &Path) {
+        let caches = self.raw_cache.get().zip(self.raw_cache_notes.get());
+        if let Some(((cache, notes), rel)) = caches.zip(raw_path.strip_prefix(&self.raw_root).ok())
+        {
+            let cleared = [cache, notes].map(|dir| remove_empty_dirs(&dir.join(rel)));
+            if cleared.iter().all(Result::is_ok) {
+                return;
+            }
+            tracing::debug!("Not all cached directories of {raw_path:?} are empty: {cleared:?}");
+        }
         match open_raw_create(raw_path, true, Some(0o600)) {
             Ok(file) => drop(file),
             Err(e) => {
@@ -3436,7 +3715,7 @@ impl FsInner {
     /// Cleans up at the path of a raw directory that was just removed. The sidecar file goes last, and only
     /// if nothing is left at the path.
     fn clean_up_removed_dir(&self, raw_dir: &Path) {
-        Self::clear_stale_cache_dir(raw_dir);
+        self.clear_stale_cache_dir(raw_dir);
         self.remove_sidecar_of_free_path(raw_dir);
     }
 
@@ -3480,6 +3759,30 @@ impl FsInner {
         Ok(meta_files)
     }
 
+    /// Lets the upload of the identity file of a new directory end, before the directory is removed. If rclone cancels it,
+    /// the cloud often has the file already, and refuses to remove the directory that rclone takes for empty (`EIO`).
+    fn await_identity_upload(&self, raw_dir: &Path) {
+        let Some(cache) = self.known_raw_cache() else {
+            return;
+        };
+        let Ok(rel) = raw_dir.strip_prefix(&self.raw_root) else {
+            return;
+        };
+        let id_file = rel.join(DIRIV_FILENAME);
+        let is_new = fs::metadata(cache.files.join(&id_file))
+            .and_then(|meta| meta.modified())
+            .and_then(|time| time.elapsed().map_err(std::io::Error::other))
+            .is_ok_and(|age| (UNSENT_IDENTITY_AGE..NEW_IDENTITY_AGE).contains(&age));
+        // An older one waits because the cloud does not answer, and that can last
+        if !is_new {
+            return;
+        }
+        let deadline = Instant::now() + IDENTITY_UPLOAD_LIMIT;
+        while cache.is_waiting(&id_file).unwrap_or(false) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Removes a raw directory that has no content, together with its identity and everything cached about
     /// it. The caller holds the locks of the directory and its parent, and of the Trash if it is in there.
     fn remove_empty_raw_dir(&self, raw_dir: &Path, rel_dir: &Path) -> Result<(), i32> {
@@ -3517,20 +3820,31 @@ impl FsInner {
                         .is_ok()
                 });
                 if !restored {
-                    self.forget_dirs(|dir| dir == rel_dir);
+                    self.forget_dirs(rel_dir, |dir| dir == rel_dir);
                 }
                 return Err(io_err_to_errno(&err));
             }
         }
 
         self.clean_up_removed_dir(raw_dir);
-        self.forget_dirs(|dir| dir.starts_with(rel_dir));
+        self.forget_dirs_in(rel_dir);
         self.inodes.write().remove(rel_dir);
         Ok(())
     }
 
     pub fn rmdir_inner(&self, parent: u64, name: &str) -> Result<(), i32> {
         validate_entry_name(name)?;
+        // Before the locks, which would keep others waiting
+        let path = self
+            .inodes
+            .read()
+            .child_paths(parent, name)
+            .map(|p| p.child);
+        if let Some(Ok(raw_dir)) = path.map(|path| self.to_raw_path(&path)) {
+            if Self::files_of_empty_dir(&raw_dir).is_ok() {
+                self.await_identity_upload(&raw_dir);
+            }
+        }
         // The directory itself is locked too, so nothing can be created in it while it is taken apart
         self.with_child_locked(parent, name, |paths| {
             let _trash_guard = self.lock_trash_for(&[&paths.child]);
@@ -3654,7 +3968,14 @@ impl FsInner {
                 if old_meta.is_file() {
                     self.check_cached_copy(&raw_old);
                 }
-                fs::rename(&raw_old, &raw_new).map_err(|e| io_err_to_errno(&e))
+                let rel_new = raw_new.strip_prefix(&self.raw_root).ok();
+                if let Some((notices, rel_new)) = self.notices.get().zip(rel_new) {
+                    notices.tree_is_used(rel_new);
+                }
+                let uploads = self.uploads_at(&raw_old, name, Some(&raw_new));
+                self.rename_raw(&raw_old, &raw_new)
+                    .map(|()| self.note_cancelled_uploads(uploads))
+                    .map_err(|e| io_err_to_errno(&e))
             };
             if let Err(errno) = moved {
                 self.undo_sidecar(&raw_new, sidecar);
@@ -3700,7 +4021,9 @@ impl FsInner {
         }
         match self.read_dir_id_file(&self.raw_root) {
             Ok(DirIdFile::Valid(_)) => Ok(()),
-            Ok(DirIdFile::Missing | DirIdFile::Truncated) | Err(_) => Err(libc::EIO),
+            Ok(DirIdFile::Missing | DirIdFile::Truncated | DirIdFile::Damaged) | Err(_) => {
+                Err(libc::EIO)
+            }
         }
     }
 
@@ -3800,6 +4123,14 @@ impl FsInner {
                     return Err(libc::EPERM);
                 }
                 (self.query_plain_path(request.path()?)?, 0)
+            }
+            VaultQuery::RemoveStaleCopy | VaultQuery::DropStaleCopy => {
+                if ino != FUSE_ROOT_ID {
+                    return Err(libc::EPERM);
+                }
+                let is_kept = query == VaultQuery::DropStaleCopy;
+                let answer = self.settle_stale_copy(request.path()?, is_kept)?;
+                (PathBuf::new(), u32::from(answer == StaleCopyAnswer::Later))
             }
         };
         PathMessage::new(path.to_str().ok_or(libc::EIO)?, undecryptable)
@@ -3982,12 +4313,15 @@ impl EncryptedFs {
             worker_pool,
             timeout_scheduler,
             op_timeout_secs,
-            dir_ids: RwLock::new(HashMap::new()),
-            memory_only_dir_ids: RwLock::new(HashSet::new()),
-            proven_dir_ids: RwLock::new(HashMap::new()),
-            undecryptable: parking_lot::Mutex::new(HashMap::new()),
+            dir_ids: RwLock::new(BTreeMap::new()),
+            memory_only_dir_ids: RwLock::new(BTreeSet::new()),
+            noted_id_files: parking_lot::Mutex::new(BTreeMap::new()),
+            proven_dir_ids: RwLock::new(BTreeMap::new()),
+            undecryptable: parking_lot::Mutex::new(BTreeMap::new()),
             running: RwLock::new(()),
             raw_cache: std::sync::OnceLock::new(),
+            raw_cache_notes: std::sync::OnceLock::new(),
+            notices: std::sync::OnceLock::new(),
         });
 
         Self { inner }
@@ -4235,9 +4569,10 @@ impl Filesystem for EncryptedFs {
             reply.fail(libc::EINVAL);
             return;
         };
-        self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_unlink(parent.0, &name, guard);
-        });
+        self.inner
+            .dispatch_cloud_change(reply, move |guard, inner| {
+                inner.do_unlink(parent.0, &name, guard);
+            });
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
@@ -4245,9 +4580,10 @@ impl Filesystem for EncryptedFs {
             reply.fail(libc::EINVAL);
             return;
         };
-        self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_rmdir(parent.0, &name, guard);
-        });
+        self.inner
+            .dispatch_cloud_change(reply, move |guard, inner| {
+                inner.do_rmdir(parent.0, &name, guard);
+            });
     }
 
     fn rename(
@@ -4269,9 +4605,10 @@ impl Filesystem for EncryptedFs {
             reply.fail(libc::EINVAL);
             return;
         };
-        self.inner.dispatch(reply, move |guard, inner| {
-            inner.do_rename(parent.0, &name, newparent.0, &newname, flags.bits(), guard);
-        });
+        self.inner
+            .dispatch_cloud_change(reply, move |guard, inner| {
+                inner.do_rename(parent.0, &name, newparent.0, &newname, flags.bits(), guard);
+            });
     }
 
     fn symlink(
@@ -4509,6 +4846,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(raw_cache) = args.raw_cache_path {
         // Set only here
         let _ = fs.inner.raw_cache.set(raw_cache);
+    }
+    if let Some(notes) = args.raw_cache_notes_path {
+        // Set only here
+        let _ = fs.inner.raw_cache_notes.set(notes);
+    }
+    if let Some(dir) = args.notices_path {
+        match Notices::open(dir) {
+            // Set only here
+            Ok(notices) => drop(fs.inner.notices.set(notices)),
+            Err(e) => warn!("Cancelled uploads are not followed: {e}"),
+        }
     }
 
     #[cfg(unix)]
@@ -4790,6 +5138,35 @@ mod tests {
     }
 
     #[test]
+    fn test_nothing_is_added_to_a_folder_with_the_identity_file_of_another_one() {
+        let root = new_raw_root("exchanged_identity");
+        let vault = computer(&root);
+        for dir in ["a", "b"] {
+            make_dir(&vault, dir);
+            put(&vault, &format!("{dir}/old.txt"), "old").unwrap();
+        }
+        put(&vault, "other", "other").unwrap();
+        let (file_a, file_b) = (
+            raw_of(&vault, "a").join(DIRIV_FILENAME),
+            raw_of(&vault, "b").join(DIRIV_FILENAME),
+        );
+        let original = fs::read(&file_a).unwrap();
+        fs::copy(&file_b, &file_a).unwrap();
+
+        let fresh = computer(&root);
+        assert_eq!(put(&fresh, "a/new.txt", "new"), Err(libc::EIO));
+        assert_eq!(mkdir(&fresh, "a/dir"), Err(libc::EIO));
+        assert_eq!(rename(&fresh, "other", "a/other"), Err(libc::EIO));
+
+        fs::write(&file_a, original).unwrap();
+        let fresh = computer(&root);
+        put(&fresh, "a/new.txt", "new").unwrap();
+        assert_eq!(list(&fresh, "a"), names(["new.txt", "old.txt"]));
+        assert_eq!(undecryptable(&fresh, "a"), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_v7_identity_is_used_and_never_changed() {
         let root = new_raw_root("v7_identity");
         let vault = computer(&root);
@@ -4872,7 +5249,7 @@ mod tests {
     }
 
     #[test]
-    fn test_damaged_identity_file_stays_an_error() {
+    fn test_damaged_identity_file_is_never_replaced() {
         let root = new_raw_root("damaged_identity");
         let vault = computer(&root);
         make_dir(&vault, "docs");
@@ -4885,8 +5262,24 @@ mod tests {
             fs::write(&id, &damaged).unwrap();
 
             let fresh = computer(&root);
-            assert_eq!(list(&fresh, dir), Err(libc::EIO));
-            assert_eq!(put(&fresh, &format!("{dir}/b.txt"), "b"), Err(libc::EIO));
+            if dir == "docs" {
+                // The names prove the identity without the file. Under another name it could not be derived any more.
+                assert_eq!(list(&fresh, dir), names(["a.txt"]));
+                assert_eq!(rename(&fresh, dir, "renamed"), Err(libc::EIO));
+                // Also if nobody has looked into it before
+                assert_eq!(rename(&computer(&root), dir, "renamed"), Err(libc::EIO));
+                for (vault, name) in [(&fresh, "b.txt"), (&computer(&root), "c.txt")] {
+                    put(vault, &format!("docs/{name}"), "new").unwrap();
+                    put(vault, &format!("docs/again-{name}"), "new").unwrap();
+                    // Recorded for the user, once
+                    assert_eq!(vault.inner.noted_id_files.lock().len(), 1);
+                }
+                let all = names(["a.txt", "again-b.txt", "again-c.txt", "b.txt", "c.txt"]);
+                assert_eq!(list(&computer(&root), dir), all);
+            } else {
+                assert_eq!(list(&fresh, dir), Err(libc::EIO));
+                assert_eq!(put(&fresh, &format!("{dir}/b.txt"), "b"), Err(libc::EIO));
+            }
             assert_eq!(fs::read(&id).unwrap(), damaged);
         }
         let _ = fs::remove_dir_all(&root);
@@ -5135,8 +5528,17 @@ mod tests {
             .unlink_inner(ino_of(&second, "docs"), "a.txt")
             .unwrap();
         let fresh = computer(&root);
-        assert_eq!(list(&fresh, "Trash/docs"), names(["a.txt"]));
-        assert_eq!(get(&fresh, "Trash/docs/a.txt").unwrap(), "a");
+        let trashed_entries = list(&fresh, "Trash/docs").unwrap();
+        assert_eq!(trashed_entries.len(), 1, "{trashed_entries:?}");
+        let trashed_name = trashed_entries.into_iter().next().unwrap();
+        assert!(
+            trashed_name.starts_with("a.deleted-") && trashed_name.ends_with(".txt"),
+            "{trashed_name}"
+        );
+        assert_eq!(
+            get(&fresh, &format!("Trash/docs/{trashed_name}")).unwrap(),
+            "a"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5688,6 +6090,154 @@ mod tests {
     }
 
     #[test]
+    fn test_clean_up_of_a_removed_folder_empties_the_cache_without_touching_files() {
+        let root = new_raw_root("rmdir_cache");
+        let vault = computer(&root);
+        let (cache, notes) = (root.with_extension("vfs"), root.with_extension("notes"));
+        vault.inner.raw_cache.set(cache.clone()).unwrap();
+        vault.inner.raw_cache_notes.set(notes.clone()).unwrap();
+        for dir in [&cache, &notes] {
+            let _ = fs::remove_dir_all(dir);
+            fs::create_dir_all(dir.join("gone/sub/deep")).unwrap();
+            fs::create_dir_all(dir.join("busy/empty")).unwrap();
+            fs::write(dir.join("busy/waiting"), "content").unwrap();
+        }
+        for name in ["gone", "busy", "never"] {
+            vault.inner.clear_stale_cache_dir(&root.join(name));
+            assert!(!root.join(name).exists(), "{name}");
+        }
+        for dir in [&cache, &notes] {
+            assert!(!dir.join("gone").exists());
+            assert_eq!(
+                fs::read_to_string(dir.join("busy/waiting")).unwrap(),
+                "content"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_file_that_replaced_a_folder_can_be_opened_although_the_folder_is_cached() {
+        let root = new_raw_root("replaced_dir");
+        let vault = computer(&root);
+        let (cache, notes) = (root.with_extension("vfs"), root.with_extension("notes"));
+        vault.inner.raw_cache.set(cache.clone()).unwrap();
+        vault.inner.raw_cache_notes.set(notes.clone()).unwrap();
+        for (name, is_waiting) in [("uploaded", false), ("waiting", true)] {
+            put(&vault, name, "content").unwrap();
+            let raw = raw_of(&vault, name);
+            let rel = Path::new(raw.file_name().unwrap());
+            let note = format!("{{\"Dirty\":{is_waiting}}}");
+            for (dir, content) in [(&cache, "copy"), (&notes, "{\"Dirty\":true}")] {
+                fs::create_dir_all(dir.join(rel).join("sub/empty")).unwrap();
+                fs::write(dir.join(rel).join(DIRIV_FILENAME), content).unwrap();
+            }
+            fs::write(cache.join(rel).join("sub/file"), "copy").unwrap();
+            fs::write(notes.join(rel).join("sub/file"), note).unwrap();
+            let fh = vault.inner.open_inner(ino_of(&vault, name), libc::O_RDONLY);
+            assert!(vault.inner.handles.remove(fh.unwrap()).is_some());
+            for dir in [&cache, &notes] {
+                assert_eq!(dir.join(rel).join("sub/file").exists(), is_waiting);
+                assert!(!dir.join(rel).join(DIRIV_FILENAME).exists());
+                assert_eq!(dir.join(rel).exists(), is_waiting, "{name}");
+            }
+        }
+        // A cached folder that is still one is left alone
+        make_dir(&vault, "folder");
+        let raw = raw_of(&vault, "folder");
+        let cached = cache.join(raw.file_name().unwrap());
+        fs::create_dir_all(&cached).unwrap();
+        vault.inner.make_room_in_cache(&raw);
+        assert!(cached.is_dir());
+        for dir in [&cache, &notes, &root] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_removing_a_new_folder_waits_for_its_identity_upload_but_not_for_long() {
+        let root = new_raw_root("rmdir_waits");
+        let vault = computer(&root);
+        let (cache, notes) = (root.with_extension("vfs"), root.with_extension("notes"));
+        vault.inner.raw_cache.set(cache.clone()).unwrap();
+        vault.inner.raw_cache_notes.set(notes.clone()).unwrap();
+        make_dir(&vault, "d");
+        let raw = raw_of(&vault, "d");
+        let id_file = Path::new(raw.file_name().unwrap()).join(DIRIV_FILENAME);
+        for (dir, content) in [(&cache, "id"), (&notes, "{\"Dirty\":true}")] {
+            fs::create_dir_all(dir.join(id_file.parent().unwrap())).unwrap();
+            fs::write(dir.join(&id_file), content).unwrap();
+        }
+        let set_age = |age: Duration| {
+            let file = File::options()
+                .write(true)
+                .open(cache.join(&id_file))
+                .unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        // Its upload has not begun yet
+        let start = Instant::now();
+        vault.inner.await_identity_upload(&raw);
+        assert!(start.elapsed() < Duration::from_millis(400));
+        set_age(UNSENT_IDENTITY_AGE);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                fs::write(notes.join(&id_file), "{\"Dirty\":false}").unwrap();
+            });
+            vault.inner.await_identity_upload(&raw);
+        });
+        assert!(start.elapsed() >= Duration::from_millis(400));
+        // An old one waits for the connection, perhaps for hours
+        fs::write(notes.join(&id_file), "{\"Dirty\":true}").unwrap();
+        set_age(NEW_IDENTITY_AGE * 2);
+        let start = Instant::now();
+        vault.inner.await_identity_upload(&raw);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        for dir in [&root, &cache, &notes] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_identity_file_is_not_read_if_all_names_prove_the_derived_identity() {
+        let root = new_raw_root("proven_by_names");
+        let vault = computer(&root);
+        make_dir(&vault, "d");
+        make_dir(&vault, "d/sub");
+        put(&vault, "d/sub/a", "content").unwrap();
+        put(&vault, &format!("d/sub/{}", long("l")), "long").unwrap();
+        make_dir(&vault, "d/empty");
+        // Whoever reads these files gets an error
+        for dir in ["d", "d/sub", "d/empty"] {
+            fs::write(id_file(&vault, dir), [7; HEADER_SIZE_V3]).unwrap();
+        }
+        let fresh = computer(&root);
+        assert_eq!(list(&fresh, "d"), names(["sub", "empty"]));
+        assert_eq!(list(&fresh, "d/sub").unwrap().len(), 2);
+        assert_eq!(get(&fresh, "d/sub/a").unwrap(), "content");
+        // Nothing proves it here
+        assert_eq!(list(&fresh, "d/empty"), Err(libc::EIO));
+
+        // A single name of another identity: the file decides
+        let raw = raw_of(&vault, "d/sub");
+        let foreign = encrypt_filename(
+            &vault.inner.engine,
+            "x",
+            Some(&hex::encode([9; FILE_ID_SIZE])),
+        );
+        fs::write(raw.join(foreign.unwrap()), "").unwrap();
+        assert_eq!(list(&computer(&root), "d/sub"), Err(libc::EIO));
+        // Also for somebody who has used the folder before the name came
+        for vault in [&fresh, &computer(&root)] {
+            assert_eq!(put(vault, "d/sub/b", "new"), Err(libc::EIO));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_clean_up_of_a_removed_folder_survives_a_failing_create() {
         use std::os::unix::fs::PermissionsExt;
         let root = new_raw_root("rmdir_create_fails");
@@ -6025,9 +6575,16 @@ mod tests {
                 make_dir(&vault, "docs");
                 make_dir(&vault, "docs/sub");
             }
+            make_dir(&vault, "Trash");
+            if !prefix.is_empty() {
+                make_dir(&vault, "Trash/docs");
+                if prefix == "docs/sub/" {
+                    make_dir(&vault, "Trash/docs/sub");
+                }
+            }
             let a = format!("{prefix}a");
-            put(&vault, &a, "file a").unwrap();
-            delete(&vault, &a).unwrap();
+            // Simulate a legacy deleted file occupying the exact name `a` in Trash
+            put(&vault, &format!("Trash/{a}"), "file a").unwrap();
             make_dir(&vault, &a);
             make_dir(&vault, &format!("{a}/deep"));
             for name in ["b", "c", "deep/d"] {
@@ -6045,17 +6602,25 @@ mod tests {
             assert_eq!(list(&fresh, &a), names(["deep"]));
             assert_eq!(get(&fresh, &format!("Trash/{a}")).unwrap(), "file a");
             let moved = format!("Trash/{a}.deleted-folder");
-            for name in ["b", "c", "deep/d"] {
-                assert_eq!(get(&fresh, &format!("{moved}/{name}")).unwrap(), name);
-            }
-            let mut rest = list(&fresh, &moved).unwrap();
-            for name in ["b", "c", "deep"] {
-                assert!(rest.remove(name));
-            }
-            let second_b = rest.pop_first().unwrap();
-            assert!(second_b.starts_with("b.deleted-") && rest.is_empty());
-            let content = get(&fresh, &format!("{moved}/{second_b}")).unwrap();
-            assert_eq!(content, "second b");
+            let moved_entries = list(&fresh, &moved).unwrap();
+            let b_entries: Vec<_> = moved_entries
+                .iter()
+                .filter(|n| n.starts_with("b.deleted-"))
+                .cloned()
+                .collect();
+            assert_eq!(b_entries.len(), 2, "{moved_entries:?}");
+            let b_contents: std::collections::BTreeSet<_> = b_entries
+                .iter()
+                .map(|n| get(&fresh, &format!("{moved}/{n}")).unwrap())
+                .collect();
+            assert_eq!(
+                b_contents,
+                ["b", "second b"].into_iter().map(str::to_string).collect()
+            );
+            assert!(moved_entries.iter().any(|n| n.starts_with("c.deleted-")));
+            let deep_entries = list(&fresh, &format!("{moved}/deep")).unwrap();
+            assert!(deep_entries.iter().any(|n| n.starts_with("d.deleted-")));
+            assert_eq!(moved_entries.len(), 4, "{moved_entries:?}");
             let _ = fs::remove_dir_all(&root);
         }
     }
@@ -6064,9 +6629,9 @@ mod tests {
     fn test_repeated_trash_clashes_use_the_first_free_replacement() {
         let root = new_raw_root("trash_clash_repeated");
         let vault = computer(&root);
+        make_dir(&vault, "Trash");
         for taken in ["a", "a.deleted-folder", "a.deleted-folder-2"] {
-            put(&vault, taken, taken).unwrap();
-            delete(&vault, taken).unwrap();
+            put(&vault, &format!("Trash/{taken}"), taken).unwrap();
         }
         make_dir(&vault, "a");
         for name in ["b", "c"] {
@@ -6083,7 +6648,10 @@ mod tests {
                 "a.deleted-folder-3"
             ])
         );
-        assert_eq!(list(&fresh, "Trash/a.deleted-folder-3"), names(["b", "c"]));
+        let moved_entries = list(&fresh, "Trash/a.deleted-folder-3").unwrap();
+        assert_eq!(moved_entries.len(), 2, "{moved_entries:?}");
+        assert!(moved_entries.iter().any(|n| n.starts_with("b.deleted-")));
+        assert!(moved_entries.iter().any(|n| n.starts_with("c.deleted-")));
         for taken in ["a", "a.deleted-folder", "a.deleted-folder-2"] {
             assert_eq!(get(&fresh, &format!("Trash/{taken}")).unwrap(), taken);
         }
@@ -6094,6 +6662,7 @@ mod tests {
     fn test_trash_replacements_of_long_names_fit_and_stay_readable() {
         let root = new_raw_root("trash_clash_long");
         let vault = computer(&root);
+        make_dir(&vault, "Trash");
         // 255 bytes, cut in the middle of a character by both suffixes
         for name in [format!("x{}", "ğ".repeat(127)), "€".repeat(85)] {
             assert_eq!(name.len(), 255);
@@ -6101,8 +6670,7 @@ mod tests {
                 let replacement = FsInner::make_replacement_trash_dirname(&name, number);
                 assert!((252..=255).contains(&replacement.len()), "{replacement}");
             }
-            put(&vault, &name, "file").unwrap();
-            delete(&vault, &name).unwrap();
+            put(&vault, &format!("Trash/{name}"), "file").unwrap();
             make_dir(&vault, &name);
             for file in ["b".to_string(), long("b")] {
                 put(&vault, &format!("{name}/{file}"), "b").unwrap();
@@ -6113,7 +6681,10 @@ mod tests {
             assert!(list(&fresh, "Trash").unwrap().contains(&moved));
             assert_eq!(undecryptable(&fresh, "Trash"), 0);
             let moved = format!("Trash/{moved}");
-            assert_eq!(list(&fresh, &moved), names(["b", long("b").as_str()]));
+            let moved_entries = list(&fresh, &moved).unwrap();
+            assert_eq!(moved_entries.len(), 2, "{moved_entries:?}");
+            assert!(moved_entries.iter().any(|n| n.starts_with("b.deleted-")));
+            assert!(moved_entries.iter().any(|n| n.contains(".deleted-")));
             assert_eq!(get(&fresh, &format!("Trash/{name}")).unwrap(), "file");
         }
         let _ = fs::remove_dir_all(&root);
@@ -6126,45 +6697,73 @@ mod tests {
         let name = long("a");
         let path = format!("docs/{name}");
         make_dir(&vault, "docs");
-        put(&vault, &path, "file").unwrap();
-        delete(&vault, &path).unwrap();
+        make_dir(&vault, "Trash");
+        make_dir(&vault, "Trash/docs");
+        put(&vault, &format!("Trash/{path}"), "file").unwrap();
         lose_metadata(&raw_of(&vault, "Trash/docs"));
         make_dir(&vault, &path);
         put(&vault, &format!("{path}/b"), "b").unwrap();
 
         let fresh = computer(&root);
         delete(&fresh, &format!("{path}/b")).unwrap();
-        let moved = format!("Trash/{path}.deleted-folder/b");
-        assert_eq!(get(&fresh, &moved).unwrap(), "b");
+        let moved_dir = format!("Trash/{path}.deleted-folder");
+        let moved_entries = list(&fresh, &moved_dir).unwrap();
+        assert_eq!(moved_entries.len(), 1, "{moved_entries:?}");
+        let moved_name = moved_entries.into_iter().next().unwrap();
+        assert!(moved_name.starts_with("b.deleted-"), "{moved_name}");
+        assert_eq!(
+            get(&fresh, &format!("{moved_dir}/{moved_name}")).unwrap(),
+            "b"
+        );
         assert_eq!(get(&fresh, &format!("Trash/{path}")).unwrap(), "file");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The names that a file gets in the Trash during the next seconds
+    fn trash_names_soon(name: &str) -> Vec<String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        (0..20)
+            .map(|i| FsInner::make_deleted_trash_filename(name, now.as_secs() as i64 + i, 0))
+            .collect()
     }
 
     #[test]
     fn test_failed_move_to_a_replacement_trash_folder_is_rolled_back() {
         let root = new_raw_root("trash_clash_rollback");
         let vault = computer(&root);
-        put(&vault, "a", "file a").unwrap();
-        delete(&vault, "a").unwrap();
+        make_dir(&vault, "Trash");
+        put(&vault, "Trash/a", "file a").unwrap();
         make_dir(&vault, "a");
         put(&vault, "a/b", "b").unwrap();
         delete(&vault, "a/b").unwrap();
         let name = long("c");
         let path = format!("a/{name}");
         put(&vault, &path, "c").unwrap();
-        let trashed = format!("Trash/a.deleted-folder/{name}");
-        let sidecar = sidecar_of(&raw_of(&vault, &trashed));
-        // Sidecar files are never written through a symlink
-        std::os::unix::fs::symlink("nowhere", &sidecar).unwrap();
+        let sidecars: Vec<PathBuf> = trash_names_soon(&name)
+            .iter()
+            .map(|name| sidecar_of(&raw_of(&vault, &format!("Trash/a.deleted-folder/{name}"))))
+            .collect();
+        for sidecar in &sidecars {
+            // Sidecar files are never written through a symlink
+            std::os::unix::fs::symlink("nowhere", sidecar).unwrap();
+        }
 
         assert_eq!(delete(&vault, &path), Err(libc::ELOOP));
         assert_eq!(list(&computer(&root), "a"), names([name.as_str()]));
         assert_eq!(get(&vault, &path).unwrap(), "c");
-        assert!(!raw_of(&vault, &trashed).exists());
 
-        fs::remove_file(&sidecar).unwrap();
+        for sidecar in &sidecars {
+            fs::remove_file(sidecar).unwrap();
+        }
         delete(&vault, &path).unwrap();
         let fresh = computer(&root);
+        let trashed = list(&fresh, "Trash/a.deleted-folder").unwrap();
+        let trashed: Vec<&String> = trashed
+            .iter()
+            .filter(|n| n.starts_with(&name[..9]))
+            .collect();
+        assert_eq!(trashed.len(), 1);
+        let trashed = format!("Trash/a.deleted-folder/{}", trashed[0]);
         assert_eq!(get(&fresh, &trashed).unwrap(), "c");
         assert_eq!(get(&fresh, "Trash/a").unwrap(), "file a");
         let _ = fs::remove_dir_all(&root);
@@ -6317,11 +6916,13 @@ mod tests {
             .unwrap();
         // Sidecar files are never written through a symlink, so none of these moves gets a name
         let link_dest = format!("docs/{}", long("l"));
-        for dest in [
-            &format!("Trash/{name}"),
-            &format!("docs/{name}"),
-            &link_dest,
-        ] {
+        let mut dests = vec![format!("docs/{name}"), link_dest.clone()];
+        dests.extend(
+            trash_names_soon(&name)
+                .iter()
+                .map(|name| format!("Trash/{name}")),
+        );
+        for dest in &dests {
             let sidecar = sidecar_of(&raw_of(&vault, dest));
             let _ = fs::remove_file(&sidecar);
             std::os::unix::fs::symlink("nowhere", &sidecar).unwrap();
@@ -7697,16 +8298,31 @@ mod tests {
             "Unlinked file inode must be removed"
         );
 
-        let trashed_rel = PathBuf::from("Trash/home/Belgeler/report.txt");
-        let raw_trashed = fs_inst.inner.to_raw_path(&trashed_rel).unwrap();
+        let trash_parent_rel = PathBuf::from("Trash/home/Belgeler");
+        let raw_trash_parent = fs_inst.inner.to_raw_path(&trash_parent_rel).unwrap();
+        let trash_dir_id = fs_inst
+            .inner
+            .get_or_create_dir_id(&raw_trash_parent, &trash_parent_rel, false)
+            .unwrap();
+        let mut trashed_entries = Vec::new();
+        for entry in fs::read_dir(&raw_trash_parent).unwrap() {
+            let entry = entry.unwrap();
+            let raw_name = entry.file_name().into_string().unwrap();
+            if raw_name == DIRIV_FILENAME || is_longname_sidecar(&raw_name) {
+                continue;
+            }
+            let plain_name =
+                decrypt_filename(&fs_inst.inner.engine, &raw_name, Some(&trash_dir_id)).unwrap();
+            trashed_entries.push((plain_name, entry.path()));
+        }
+        assert_eq!(trashed_entries.len(), 1, "{trashed_entries:?}");
+        let (plain_name, raw_trashed) = &trashed_entries[0];
         assert!(
-            raw_trashed.exists(),
-            "File must exist under Trash/home/Belgeler/report.txt"
+            plain_name.starts_with("report.deleted-") && plain_name.ends_with(".txt"),
+            "{plain_name}"
         );
 
-        let read_back = fs_inst
-            .read_payload(&raw_trashed, 0, payload.len())
-            .unwrap();
+        let read_back = fs_inst.read_payload(raw_trashed, 0, payload.len()).unwrap();
         assert_eq!(read_back, payload);
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -7736,15 +8352,36 @@ mod tests {
             .write_payload(&raw_file, 0, b"delete me twice")
             .unwrap();
 
-        // First unlink moves it to Trash/home/Belgeler/report.txt
+        // First unlink moves it into Trash/home/Belgeler with a timestamped name
         fs_inst
             .inner
             .unlink_inner(parent_ino, "report.txt")
             .unwrap();
 
         let trash_parent_rel = PathBuf::from("Trash/home/Belgeler");
-        let trash_file_rel = trash_parent_rel.join("report.txt");
-        let raw_trashed = fs_inst.inner.to_raw_path(&trash_file_rel).unwrap();
+        let raw_trash_parent = fs_inst.inner.to_raw_path(&trash_parent_rel).unwrap();
+        let trash_dir_id = fs_inst
+            .inner
+            .get_or_create_dir_id(&raw_trash_parent, &trash_parent_rel, false)
+            .unwrap();
+        let (trashed_name, raw_trashed) = fs::read_dir(&raw_trash_parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let raw_name = e.file_name().into_string().ok()?;
+                if raw_name == DIRIV_FILENAME || is_longname_sidecar(&raw_name) {
+                    return None;
+                }
+                let plain =
+                    decrypt_filename(&fs_inst.inner.engine, &raw_name, Some(&trash_dir_id)).ok()?;
+                Some((plain, e.path()))
+            })
+            .next()
+            .unwrap();
+        assert!(
+            trashed_name.starts_with("report.deleted-") && trashed_name.ends_with(".txt"),
+            "{trashed_name}"
+        );
         assert!(raw_trashed.exists());
 
         // Second unlink inside Trash permanently deletes from raw storage
@@ -7755,7 +8392,7 @@ mod tests {
             .get_or_insert_ino(trash_parent_rel);
         fs_inst
             .inner
-            .unlink_inner(trash_parent_ino, "report.txt")
+            .unlink_inner(trash_parent_ino, &trashed_name)
             .unwrap();
 
         assert!(
@@ -7843,10 +8480,12 @@ mod tests {
             "Both trashed versions must be preserved"
         );
         assert!(
-            decrypted_files
-                .iter()
-                .any(|(name, data)| name == "report.txt" && data.as_slice() == v1_payload),
-            "First trashed file must remain intact as report.txt"
+            decrypted_files.iter().any(|(name, data)| {
+                name.starts_with("report.deleted-")
+                    && name.ends_with(".txt")
+                    && data.as_slice() == v1_payload
+            }),
+            "First trashed file must have a .deleted-<timestamp>-<host>.txt suffix and intact contents"
         );
         assert!(
             decrypted_files.iter().any(|(name, data)| {
@@ -7854,7 +8493,11 @@ mod tests {
                     && name.ends_with(".txt")
                     && data.as_slice() == v2_payload
             }),
-            "Second trashed file must have a .deleted-<timestamp>.txt suffix and intact contents"
+            "Second trashed file must have a .deleted-<timestamp>-<host>.txt suffix and intact contents"
+        );
+        assert_ne!(
+            decrypted_files[0].0, decrypted_files[1].0,
+            "Both trashed files must have distinct names"
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -8046,6 +8689,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_paths_in_a_directory_are_found_between_similar_names() {
+        // Many of these characters sort before the separator `/`
+        let names = ["a", "a b", "a!", "a-b", "a.txt", "a/", "a0", "aa", "ä", "b"];
+        let mut all = BTreeSet::from([PathBuf::new()]);
+        for first in names {
+            for second in names {
+                all.insert(PathBuf::from(first));
+                all.insert(Path::new(first).join(second));
+                all.insert(Path::new(first).join(second).join("x"));
+            }
+        }
+        for root in all.iter().chain([&PathBuf::from("a/missing")]) {
+            let found = paths_in(all.range::<Path, _>(from_path(root)), root);
+            let expected: Vec<_> = all.iter().filter(|p| p.starts_with(root)).collect();
+            assert_eq!(found.iter().collect::<Vec<_>>(), expected, "{root:?}");
+        }
+    }
+
+    #[test]
+    fn test_renaming_or_removing_one_entry_leaves_its_neighbours_alone() {
+        let mut table = InodeTable::new();
+        let ino = |table: &mut InodeTable, path: &str| table.get_or_insert_ino(path.into());
+        let inside = ino(&mut table, "a/x/y");
+        let neighbours: Vec<_> = ["a b", "a-b/x", "a.txt", "ab"]
+            .map(|path| (path, ino(&mut table, path)))
+            .into();
+        ino(&mut table, "a");
+
+        table.rename(Path::new("a"), "c/d".into());
+        assert_eq!(table.get_path(inside), Some("c/d/x/y".into()));
+        assert!(!table.path_to_ino.contains_key(Path::new("a/x/y")));
+        table.remove(Path::new("c"));
+        assert_eq!(table.get_path(inside), None);
+        for (path, ino) in neighbours {
+            assert_eq!(table.get_path(ino), Some(path.into()));
+        }
+        assert_eq!(table.ino_to_path.len(), table.path_to_ino.len());
     }
 
     #[test]

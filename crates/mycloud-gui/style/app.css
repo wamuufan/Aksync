@@ -47,7 +47,7 @@ p { margin: 0; }
     background: color-mix(in srgb, var(--text) 4%, var(--window-bg));
 }
 .workspace > main { display: grid; align-content: start; gap: 1.5rem; padding: 1.2rem 1.5rem; overflow-y: auto; }
-.page { display: grid; gap: 1.5rem; min-width: 0; }
+.page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; min-width: 0; }
 .storage { display: grid; gap: 0.6rem; padding: 0.9rem; border-top: 1px solid var(--separator); }
 .storage > div { display: flex; justify-content: space-between; gap: 0.5rem; }
 .storage > progress { width: 100%; }
@@ -55,16 +55,14 @@ p { margin: 0; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .toolbar > .status { display: flex; flex: 1 1 14rem; align-items: center; gap: 0.65rem; min-width: 0; }
 .toolbar-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.status > div { min-width: 0; overflow-wrap: break-word; }
+.status > div { min-width: 0; overflow-wrap: anywhere; }
 .dot { flex: none; width: 0.65rem; height: 0.65rem; border-radius: 50%; background: var(--text-muted); }
 .dot.idle { background: var(--positive); }
-.dot.busy-dot { background: var(--accent); animation: pulse 1.4s infinite ease-in-out; }
+.dot.busy-dot { background: transparent; border: 2px solid var(--accent); }
 .dot.warning { background: var(--warning); }
 .dot.error { background: var(--negative); }
-@keyframes pulse { 50% { opacity: 0.4; } }
-.spinning { animation: spin 0.9s linear infinite; }
 
-.section { display: grid; gap: 0.6rem; min-width: 0; }
+.section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.6rem; min-width: 0; }
 .section h2 { margin: 0; font-size: 1rem; }
 .section > button { justify-self: center; }
 .section-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }
@@ -94,6 +92,5 @@ p { margin: 0; }
 }
 .color-choice > input[type="text"] { width: 6.5rem; }
 
-@media (prefers-reduced-motion: reduce) { .dot, .spinning { animation: none !important; } }
 .folder { display: flex; flex: 1 1 12rem; align-items: center; gap: 0.75rem; min-width: 0; }
 .fact { max-width: 65%; text-align: end; overflow-wrap: anywhere; }

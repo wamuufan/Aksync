@@ -18,6 +18,8 @@ const NAME_MAX: usize = 255;
 const IOCTL_TYPE: u32 = 0xAC;
 const RAW_PATH: libc::Ioctl = libc::_IOWR::<PathMessage>(IOCTL_TYPE, 1);
 const PLAIN_PATH: libc::Ioctl = libc::_IOWR::<PathMessage>(IOCTL_TYPE, 2);
+const REMOVE_STALE_COPY: libc::Ioctl = libc::_IOWR::<PathMessage>(IOCTL_TYPE, 3);
+const DROP_STALE_COPY: libc::Ioctl = libc::_IOWR::<PathMessage>(IOCTL_TYPE, 4);
 
 /// The questions `mycloud-fuse` answers
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,13 +29,34 @@ pub enum VaultQuery {
     RawPath,
     /// On the vault root. In: a path relative to the raw root. Out: the plaintext path.
     PlainPath,
+    /// On the vault root. In: the raw path of a noted copy (see `cloud_notice`). Removes it if it still is the noted
+    /// one. Out: a `StaleCopyAnswer` in the number.
+    RemoveStaleCopy,
+    /// The same, but only the note is removed
+    DropStaleCopy,
+}
+
+/// What has become of a noted copy
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleCopyAnswer {
+    /// Nothing is left to do, and the note is gone
+    Done,
+    /// The copy cannot be seen or removed now
+    Later,
 }
 
 impl VaultQuery {
+    const ALL: [Self; 4] = [
+        Self::RawPath,
+        Self::PlainPath,
+        Self::RemoveStaleCopy,
+        Self::DropStaleCopy,
+    ];
+
     /// Recognizes the command number of an `ioctl` request.
     pub fn from_command(command: u32) -> Option<Self> {
         // The kernel hands the number to the filesystem as 32 bits, whatever type libc uses
-        [Self::RawPath, Self::PlainPath]
+        Self::ALL
             .into_iter()
             .find(|query| query.command() as u32 == command)
     }
@@ -42,6 +65,8 @@ impl VaultQuery {
         match self {
             Self::RawPath => RAW_PATH,
             Self::PlainPath => PLAIN_PATH,
+            Self::RemoveStaleCopy => REMOVE_STALE_COPY,
+            Self::DropStaleCopy => DROP_STALE_COPY,
         }
     }
 }
@@ -164,6 +189,25 @@ pub fn plain_path(vault_root: &Path, raw_path: &str) -> io::Result<Option<String
     answer.map(|answer| answer_path(&answer)).transpose()
 }
 
+/// Asks to remove a noted copy, or only its note. Returns `None` if `vault_root` is not a mounted vault.
+pub fn settle_stale_copy(
+    vault_root: &Path,
+    raw_path: &str,
+    is_kept: bool,
+) -> io::Result<Option<StaleCopyAnswer>> {
+    check_relative_path(raw_path).map_err(io::Error::from_raw_os_error)?;
+    let query = if is_kept {
+        VaultQuery::DropStaleCopy
+    } else {
+        VaultQuery::RemoveStaleCopy
+    };
+    let answer = ask(vault_root, query, raw_path)?;
+    Ok(answer.map(|answer| match answer.undecryptable() {
+        0 => StaleCopyAnswer::Done,
+        _ => StaleCopyAnswer::Later,
+    }))
+}
+
 fn answer_path(answer: &PathMessage) -> io::Result<String> {
     let path = answer.path().map_err(io::Error::from_raw_os_error)?;
     if Path::new(path)
@@ -249,7 +293,7 @@ mod tests {
 
     #[test]
     fn test_only_known_commands_are_recognized() {
-        for query in [VaultQuery::RawPath, VaultQuery::PlainPath] {
+        for query in VaultQuery::ALL {
             assert_eq!(
                 VaultQuery::from_command(query.command() as u32),
                 Some(query)

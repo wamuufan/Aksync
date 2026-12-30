@@ -1,5 +1,7 @@
 use leptos::{ReadSignal, SignalGet};
 
+use crate::tauri_bridge::OpeningProgress;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     English,
@@ -62,15 +64,15 @@ impl Language {
 
     pub fn state_setup_required(&self) -> &'static str {
         match self {
-            Self::English => "Setup Required",
-            Self::Turkish => "Kurulum Gerekli",
+            Self::English => "Setup required",
+            Self::Turkish => "Kurulum gerekli",
         }
     }
 
     pub fn state_connecting(&self) -> &'static str {
         match self {
-            Self::English => "Connecting to cloud...",
-            Self::Turkish => "Buluta bağlanıyor...",
+            Self::English => "Opening vault and connecting to cloud...",
+            Self::Turkish => "Kasa açılıyor, buluta bağlanılıyor...",
         }
     }
 
@@ -81,31 +83,66 @@ impl Language {
         }
     }
 
+    pub fn status_not_checked_yet(&self) -> &'static str {
+        match self {
+            Self::English => "Sync not complete yet",
+            Self::Turkish => "Eşitleme henüz tamamlanmadı",
+        }
+    }
+
+    pub fn status_not_checked_yet_hint(&self) -> &'static str {
+        match self {
+            Self::English => "It continues by itself with the next check.",
+            Self::Turkish => "Bir sonraki denetimde kendiliğinden devam eder.",
+        }
+    }
+
     pub fn state_syncing(&self) -> &'static str {
         match self {
-            Self::English => "Syncing in progress...",
-            Self::Turkish => "Eşitleme devam ediyor...",
+            Self::English => "Finding and syncing changes...",
+            Self::Turkish => "Değişiklikler aranıyor ve eşitleniyor...",
         }
     }
 
     pub fn state_paused(&self) -> &'static str {
         match self {
-            Self::English => "Sync Paused",
-            Self::Turkish => "Eşitleme Duraklatıldı",
+            Self::English => "Sync paused",
+            Self::Turkish => "Eşitleme duraklatıldı",
+        }
+    }
+
+    pub fn state_paused_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Click Resume to continue.",
+            Self::Turkish => "Devam etmek için Sürdür'e tıklayın.",
         }
     }
 
     pub fn state_locked(&self) -> &'static str {
         match self {
-            Self::English => "Vault Locked",
-            Self::Turkish => "Kasa Kilitli",
+            Self::English => "Vault locked",
+            Self::Turkish => "Kasa kilitli",
+        }
+    }
+
+    pub fn state_locked_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Enter your vault password to access your files.",
+            Self::Turkish => "Dosyalarınıza erişmek için kasa şifrenizi girin.",
         }
     }
 
     pub fn state_offline(&self) -> &'static str {
         match self {
-            Self::English => "Daemon Offline",
-            Self::Turkish => "Daemon Çevrimdışı",
+            Self::English => "Background service is not running",
+            Self::Turkish => "Arka plan hizmeti çalışmıyor",
+        }
+    }
+
+    pub fn state_offline_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Connects automatically when the background service starts.",
+            Self::Turkish => "Hizmet başlatıldığında bağlantı otomatik kurulur.",
         }
     }
 
@@ -118,10 +155,10 @@ impl Language {
 
     pub fn vault_locked_subtitle(&self) -> &'static str {
         match self {
-            Self::English => {
-                "Enter your master vault password to mount your zero-knowledge cloud drive."
+            Self::English => "Enter your vault password to access your files and start syncing.",
+            Self::Turkish => {
+                "Şifreli dosyalarınıza erişmek ve eşitlemeyi başlatmak için kasa şifrenizi girin."
             }
-            Self::Turkish => "Sıfır-bilgi bulut sürücünüzü bağlamak için ana kasa şifrenizi girin.",
         }
     }
 
@@ -134,8 +171,8 @@ impl Language {
 
     pub fn unlocking_btn(&self) -> &'static str {
         match self {
-            Self::English => "Unlocking & Mounting...",
-            Self::Turkish => "Açılıyor ve Bağlanıyor...",
+            Self::English => "Unlocking vault...",
+            Self::Turkish => "Kasa açılıyor...",
         }
     }
 
@@ -381,6 +418,22 @@ impl Language {
         }
     }
 
+    pub fn excluded_names_label(&self) -> &'static str {
+        match self {
+            Self::English => "Leave out",
+            Self::Turkish => "Eşitleme dışında",
+        }
+    }
+
+    pub fn excluded_names_hint(&self) -> &'static str {
+        match self {
+            Self::English => {
+                "Names of files and folders, separated by commas. Copies in the vault stay."
+            }
+            Self::Turkish => "Virgülle ayrılmış dosya ve klasör adları. Kasadaki kopyalar kalır.",
+        }
+    }
+
     pub fn folder_settings_btn(&self) -> &'static str {
         match self {
             Self::English => "Folder settings",
@@ -503,6 +556,27 @@ impl Language {
         match self {
             Self::English => "Synchronization",
             Self::Turkish => "Eşitleme",
+        }
+    }
+
+    pub fn settings_desktop_section(&self) -> &'static str {
+        match self {
+            Self::English => "Desktop",
+            Self::Turkish => "Masaüstü",
+        }
+    }
+
+    pub fn settings_file_manager_places_label(&self) -> &'static str {
+        match self {
+            Self::English => "Show in file manager",
+            Self::Turkish => "Dosya yöneticisinde göster",
+        }
+    }
+
+    pub fn settings_file_manager_places_desc(&self) -> &'static str {
+        match self {
+            Self::English => "Adds the cloud drive and the vault as network places. Large copies are more reliable through a synced folder.",
+            Self::Turkish => "Bulut sürücüsünü ve kasayı ağ konumu olarak ekler. Büyük kopyalar için eşitlenen klasör daha güvenilirdir.",
         }
     }
 
@@ -1281,6 +1355,49 @@ impl Language {
         }
     }
 
+    pub fn vault_auto_unlock_waiting(&self) -> &'static str {
+        match self {
+            Self::English => {
+                "Waiting for the desktop key store to unlock automatically. You can also enter your password now."
+            }
+            Self::Turkish => {
+                "Otomatik açma için masaüstü anahtar deposu bekleniyor. Şifrenizi girerek şimdi de açabilirsiniz."
+            }
+        }
+    }
+
+    pub fn settings_auto_unlock_section(&self) -> &'static str {
+        match self {
+            Self::English => "Automatic Unlock",
+            Self::Turkish => "Otomatik Kasa Açma",
+        }
+    }
+
+    pub fn settings_auto_unlock_label(&self) -> &'static str {
+        match self {
+            Self::English => "Open the vault by itself on this computer",
+            Self::Turkish => "Bu bilgisayarda kasayı kendiliğinden aç",
+        }
+    }
+
+    pub fn settings_auto_unlock_hint(&self) -> &'static str {
+        match self {
+            Self::English => {
+                "The key is kept in the key store of your desktop. Anyone who can use your session can open the vault."
+            }
+            Self::Turkish => {
+                "Anahtar, masaüstünün anahtar deposunda saklanır. Oturumunu kullanabilen herkes kasayı açabilir."
+            }
+        }
+    }
+
+    pub fn settings_auto_unlock_unavailable_hint(&self) -> &'static str {
+        match self {
+            Self::English => "No desktop key store is available.",
+            Self::Turkish => "Kullanılabilir bir masaüstü anahtar deposu yok.",
+        }
+    }
+
     // --- Trash & Deletion Protection Translations ---
 
     pub fn settings_trash_protection_section(&self) -> &'static str {
@@ -1549,8 +1666,8 @@ impl Language {
 
     pub fn settings_metered_badge(&self) -> &'static str {
         match self {
-            Self::English => "Metered connection active",
-            Self::Turkish => "Tarifeli bağlantı algılandı",
+            Self::English => "On a metered connection",
+            Self::Turkish => "Tarifeli bağlantı kullanılıyor",
         }
     }
 
@@ -1670,10 +1787,10 @@ impl Language {
     pub fn activity_subtitle(&self) -> &'static str {
         match self {
             Self::English => {
-                "The last 1,000 uploads, 1,000 downloads and 1,000 other events. An upload is listed when the cloud has confirmed it."
+                "The last 1,000 uploads, 1,000 downloads and 1,000 other events. An upload appears once confirmed in the cloud."
             }
             Self::Turkish => {
-                "Son 1.000 yükleme, 1.000 indirme ve 1.000 diğer olay. Yükleme, bulut dosyayı onaylayınca listeye girer."
+                "Son 1.000 yükleme, 1.000 indirme ve 1.000 diğer olay. Yükleme, buluttan onay alınca listeye girer."
             }
         }
     }
@@ -1757,22 +1874,52 @@ impl Language {
 
     pub fn transfers_none(&self) -> &'static str {
         match self {
-            Self::English => "Nothing is being transferred.",
-            Self::Turkish => "Şu an aktarılan veya bekleyen dosya yok.",
+            Self::English => "Nothing is being transferred or queued.",
+            Self::Turkish => "Şu an aktarılan veya sırada bekleyen dosya yok.",
         }
     }
 
     pub fn transfers_uploads(&self, count: u64) -> String {
         match self {
-            Self::English => format!("Uploads ({count})"),
-            Self::Turkish => format!("Yüklenenler ve bekleyenler ({count})"),
+            Self::English => format!("Uploads and queue ({count})"),
+            Self::Turkish => format!("Yüklenenler ve sıradakiler ({count})"),
+        }
+    }
+
+    pub fn transfers_uploads_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Up to 4 files upload at a time.",
+            Self::Turkish => "Aynı anda en fazla 4 dosya yüklenir.",
+        }
+    }
+
+    pub fn transfers_waiting_verification(&self, count: u64) -> String {
+        match self {
+            Self::English => format!("Uploaded, awaiting cloud confirmation ({count})"),
+            Self::Turkish => format!("Yüklendi, buluttan onay bekleniyor ({count})"),
+        }
+    }
+
+    pub fn transfers_verification_hint(&self) -> &'static str {
+        match self {
+            Self::English => {
+                "Files whose upload finished wait here until the cloud confirms they arrived."
+            }
+            Self::Turkish => "Yüklemesi biten dosyaların buluta ulaştığı burada onaylanır.",
         }
     }
 
     pub fn transfers_downloads(&self, count: u64) -> String {
         match self {
-            Self::English => format!("Downloads ({count})"),
-            Self::Turkish => format!("İndirilenler ve bekleyenler ({count})"),
+            Self::English => format!("Downloads and queue ({count})"),
+            Self::Turkish => format!("İndirilenler ve sıradakiler ({count})"),
+        }
+    }
+
+    pub fn transfers_downloads_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Files download to this computer in order.",
+            Self::Turkish => "Dosyalar sırayla bu bilgisayara indirilir.",
         }
     }
 
@@ -1806,29 +1953,122 @@ impl Language {
 
     pub fn transfer_running(&self) -> &'static str {
         match self {
-            Self::English => "Running",
+            Self::English => "Transferring",
             Self::Turkish => "Aktarılıyor",
+        }
+    }
+
+    pub fn transfer_uploading(&self) -> &'static str {
+        match self {
+            Self::English => "Uploading",
+            Self::Turkish => "Yükleniyor",
+        }
+    }
+
+    pub fn transfer_downloading(&self) -> &'static str {
+        match self {
+            Self::English => "Downloading",
+            Self::Turkish => "İndiriliyor",
+        }
+    }
+
+    pub fn transfer_uploading_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => "Uploading to the cloud right now.",
+            Self::Turkish => "Şu an buluta yükleniyor.",
+        }
+    }
+
+    pub fn transfer_downloading_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => "Downloading to this computer right now.",
+            Self::Turkish => "Şu an bu bilgisayara indiriliyor.",
         }
     }
 
     pub fn transfer_waiting(&self) -> &'static str {
         match self {
-            Self::English => "Waiting",
-            Self::Turkish => "Bekliyor",
+            Self::English => "Queued",
+            Self::Turkish => "Sırada",
         }
     }
 
-    pub fn transfer_confirming(&self) -> &'static str {
+    pub fn transfer_waiting_upload_tooltip(&self) -> &'static str {
         match self {
-            Self::English => "Being confirmed",
-            Self::Turkish => "Onay bekliyor",
+            Self::English => "Waiting in queue; up to 4 files upload at a time.",
+            Self::Turkish => "Aynı anda en fazla 4 dosya yüklendiği için sırada bekliyor.",
+        }
+    }
+
+    pub fn transfer_waiting_download_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => "Waiting in queue to download.",
+            Self::Turkish => "İndirilmek üzere sırada bekliyor.",
+        }
+    }
+
+    pub fn transfer_waiting_verification_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => "Waiting in queue for cloud confirmation.",
+            Self::Turkish => "Buluttan onay için sırada bekliyor.",
+        }
+    }
+
+    pub fn transfer_verification_pending(&self) -> &'static str {
+        match self {
+            Self::English => "Uploaded, awaiting cloud confirmation",
+            Self::Turkish => "Yüklendi, buluttan onay bekleniyor",
+        }
+    }
+
+    pub fn transfer_verification_pending_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => {
+                "Upload finished; the app will soon check with the cloud that the file arrived."
+            }
+            Self::Turkish => "Yükleme bitti; dosyanın buluta ulaşıp ulaşmadığı birazdan sorulacak.",
+        }
+    }
+
+    pub fn transfer_verifying(&self) -> &'static str {
+        match self {
+            Self::English => "Checking in cloud",
+            Self::Turkish => "Bulutta kontrol ediliyor",
+        }
+    }
+
+    pub fn transfer_verifying_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => "Asking the cloud right now whether the file arrived.",
+            Self::Turkish => "Dosyanın buluta ulaşıp ulaşmadığı şu an soruluyor.",
+        }
+    }
+
+    pub fn transfer_unknown(&self) -> &'static str {
+        match self {
+            Self::English => "Status unknown",
+            Self::Turkish => "Durum bilinmiyor",
+        }
+    }
+
+    pub fn transfer_unknown_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => "The background service reported an unrecognized state.",
+            Self::Turkish => "Arka plan hizmeti tanınmayan bir durum bildirdi.",
         }
     }
 
     pub fn transfer_retrying(&self) -> &'static str {
         match self {
-            Self::English => "Trying again",
-            Self::Turkish => "Yeniden denenecek",
+            Self::English => "Will retry",
+            Self::Turkish => "Tekrar denenecek",
+        }
+    }
+
+    pub fn transfer_retrying_tooltip(&self) -> &'static str {
+        match self {
+            Self::English => "The cloud refused this file at least once; it will be tried again.",
+            Self::Turkish => "Bulut bu dosyayı en az bir kez reddetti; tekrar denenecek.",
         }
     }
 
@@ -1979,20 +2219,27 @@ impl Language {
         match self {
             Self::English => {
                 if pending_files == 0 {
-                    "No connection to the cloud".to_string()
+                    "Cannot reach the cloud".to_string()
                 } else if pending_files == 1 {
-                    "No connection to the cloud: 1 file is waiting".to_string()
+                    "Cannot reach the cloud: 1 file waiting to upload".to_string()
                 } else {
-                    format!("No connection to the cloud: {pending_files} files are waiting")
+                    format!("Cannot reach the cloud: {pending_files} files waiting to upload")
                 }
             }
             Self::Turkish => {
                 if pending_files == 0 {
-                    "Buluta bağlanılamıyor".to_string()
+                    "Buluta ulaşılamıyor".to_string()
                 } else {
-                    format!("Buluta bağlanılamıyor: {pending_files} dosya bekliyor")
+                    format!("Buluta ulaşılamıyor: {pending_files} dosya gönderilmeyi bekliyor")
                 }
             }
+        }
+    }
+
+    pub fn status_cloud_unreachable_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Syncing continues automatically when the connection returns.",
+            Self::Turkish => "Bağlantı geri gelince eşitleme otomatik devam eder.",
         }
     }
 
@@ -2010,18 +2257,40 @@ impl Language {
     }
 
     /// Shown while the vault opens and rclone goes through the files that are not uploaded yet
-    pub fn status_checking_waiting(&self, count: u64) -> String {
+    pub fn status_opening(&self, opening: &OpeningProgress) -> String {
+        let OpeningProgress {
+            total,
+            left,
+            remaining_secs,
+        } = *opening;
+        let minutes = remaining_secs.map(|secs| secs.div_ceil(60).max(1));
         match self {
             Self::English => {
-                if count == 1 {
-                    "Opening the vault: checking 1 file that waits for upload".to_string()
-                } else {
-                    format!("Opening the vault: checking {count} files that wait for upload. This can take a few minutes.")
-                }
+                let time = minutes.map_or(String::new(), |min| format!(", about {min} min"));
+                format!("Opening vault: {left} of {total} previous uploads left{time}")
             }
-            Self::Turkish => format!(
-                "Kasa açılıyor: yüklenmeyi bekleyen {count} dosya kontrol ediliyor. Birkaç dakika sürebilir."
-            ),
+            Self::Turkish => {
+                let time = minutes.map_or(String::new(), |min| format!(", yaklaşık {min} dk"));
+                format!("Kasa açılıyor: önceki yüklemelerden {left}/{total} dosya kaldı{time}")
+            }
+        }
+    }
+
+    pub fn status_opening_hint(&self) -> &'static str {
+        match self {
+            Self::English => {
+                "The vault opens once the files left from the last session are checked. They upload meanwhile."
+            }
+            Self::Turkish => {
+                "Önceki oturumdan kalan dosyalar denetlenince kasa açılır. Bu sırada yüklenmeye devam ederler."
+            }
+        }
+    }
+
+    pub fn transfers_names_later(&self) -> &'static str {
+        match self {
+            Self::English => "File names appear once the vault finishes opening.",
+            Self::Turkish => "Dosya adları kasa açılınca görünür.",
         }
     }
 
@@ -2038,6 +2307,59 @@ impl Language {
         }
     }
 
+    pub fn status_uploading_and_verifying(
+        &self,
+        uploading: u64,
+        size_str: &str,
+        verifying: u64,
+    ) -> String {
+        match self {
+            Self::English => {
+                if uploading == 1 {
+                    format!(
+                        "Uploading: 1 file left ({size_str}), {verifying} awaiting confirmation"
+                    )
+                } else {
+                    format!(
+                        "Uploading: {uploading} files left ({size_str}), {verifying} awaiting confirmation"
+                    )
+                }
+            }
+            Self::Turkish => {
+                format!(
+                    "Yükleniyor: {uploading} dosya kaldı ({size_str}), {verifying} dosya onay bekliyor"
+                )
+            }
+        }
+    }
+
+    pub fn status_uploading_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Up to 4 files upload at a time.",
+            Self::Turkish => "Aynı anda en fazla 4 dosya yüklenir.",
+        }
+    }
+
+    pub fn status_verifying_uploaded(&self, count: u64) -> String {
+        match self {
+            Self::English => {
+                if count == 1 {
+                    "Uploaded, awaiting cloud confirmation for 1 file".to_string()
+                } else {
+                    format!("Uploaded, awaiting cloud confirmation for {count} files")
+                }
+            }
+            Self::Turkish => format!("Yüklendi, {count} dosya için buluttan onay bekleniyor"),
+        }
+    }
+
+    pub fn status_verifying_uploaded_hint(&self) -> &'static str {
+        match self {
+            Self::English => "Waiting for the cloud to confirm the files arrived.",
+            Self::Turkish => "Bulutun dosyaların ulaştığını onaylaması bekleniyor.",
+        }
+    }
+
     pub fn sync_problems_title(&self) -> &'static str {
         match self {
             Self::English => "Sync Problems",
@@ -2049,12 +2371,12 @@ impl Language {
         match self {
             Self::English => {
                 if count == 1 {
-                    "Not synced: 1 item".to_string()
+                    "Skipped on purpose: 1 item".to_string()
                 } else {
-                    format!("Not synced: {count} items")
+                    format!("Skipped on purpose: {count} items")
                 }
             }
-            Self::Turkish => format!("Eşitlenmeyenler: {count} öğe"),
+            Self::Turkish => format!("Bilerek atlananlar: {count} öğe"),
         }
     }
 
@@ -2124,7 +2446,7 @@ impl Language {
                 "Bu dosya, bu bilgisayarın diskinden daha büyük.".to_string()
             }
             (Self::English, "disk_missing") => {
-                "The disk for this folder is not mounted.".to_string()
+                "The disk for this folder is not connected.".to_string()
             }
             (Self::Turkish, "disk_missing") => {
                 "Bu klasörün bulunduğu disk bağlı değil.".to_string()
@@ -2182,7 +2504,7 @@ impl Language {
             (Self::Turkish, "too_large") => {
                 Some("Bu dosyayı eşitlenen klasörün dışına taşıyın.")
             }
-            (Self::English, "disk_missing") => Some("Connect and mount the disk."),
+            (Self::English, "disk_missing") => Some("Connect the disk."),
             (Self::Turkish, "disk_missing") => Some("Diski bağlayın."),
             (Self::English, "folder_missing") => {
                 Some("Connect the disk, restore the folder, or remove it from the sync list.")
@@ -2216,7 +2538,7 @@ impl Language {
         match (self, code) {
             (Self::English, "temporary_name") => "Temporary",
             (Self::Turkish, "temporary_name") => "Geçici",
-            (Self::English, "symlink") => "Symlink",
+            (Self::English, "symlink") => "Symbolic link",
             (Self::Turkish, "symlink") => "Sembolik bağ",
             (Self::English, "special_file") => "Special file",
             (Self::Turkish, "special_file") => "Özel dosya",
@@ -2229,16 +2551,30 @@ impl Language {
 
     pub fn sync_skipped_reason(&self, code: &str) -> &'static str {
         match (self, code) {
-            (Self::English, "temporary_name") => "Temporary file name; not synced.",
-            (Self::Turkish, "temporary_name") => "Geçici dosya adı; eşitlenmez.",
-            (Self::English, "symlink") => "Symbolic link; not synced.",
-            (Self::Turkish, "symlink") => "Sembolik bağ; eşitlenmez.",
-            (Self::English, "special_file") => {
-                "Special file (pipe, socket, or device); not synced."
+            (Self::English, "temporary_name") => {
+                "Skipped because its name marks it as a temporary file."
             }
-            (Self::Turkish, "special_file") => "Özel dosya (boru, soket veya aygıt); eşitlenmez.",
-            (Self::English, "invalid_name") => "File name is not supported for syncing.",
-            (Self::Turkish, "invalid_name") => "Dosya adı eşitleme için desteklenmiyor.",
+            (Self::Turkish, "temporary_name") => {
+                "Geçici dosya olarak adlandırıldığı için eşitlenmez."
+            }
+            (Self::English, "symlink") => {
+                "Shortcut pointing to another file (symbolic link); not synced."
+            }
+            (Self::Turkish, "symlink") => {
+                "Başka bir dosyaya işaret eden kısayol (sembolik bağ); eşitlenmez."
+            }
+            (Self::English, "special_file") => {
+                "System item that is not a regular file (such as a pipe, socket, or device); not synced."
+            }
+            (Self::Turkish, "special_file") => {
+                "Normal bir dosya olmayan sistem öğesi (ör. aygıt veya soket); eşitlenmez."
+            }
+            (Self::English, "invalid_name") => {
+                "File name uses unsupported characters; rename it to sync."
+            }
+            (Self::Turkish, "invalid_name") => {
+                "Dosya adı desteklenmeyen karakterler içeriyor; yeniden adlandırılmadıkça eşitlenmez."
+            }
             (Self::English, _) => "Not synced.",
             (Self::Turkish, _) => "Eşitlenmiyor.",
         }
@@ -2263,17 +2599,22 @@ impl Language {
                     "Kasa klasörü bulutta yok; büyük olasılıkla orada silindi, taşındı veya adı değiştirildi. Bu bilgisayarda hiçbir şey değiştirilmedi. Devam etmek için klasörü geri getirin.".to_string()
                 } else if clean.contains("Invalid master password") {
                     "Geçersiz ana şifre. Lütfen şifrenizi kontrol edin.".to_string()
+                } else if clean.starts_with("Invalid excluded name ") {
+                    "Eşitleme dışındaki adlardan biri geçersiz. Yol değil, yalnızca ad yazın."
+                        .to_string()
+                } else if clean.starts_with("Too many excluded names") {
+                    "Eşitleme dışında en fazla 100 ad olabilir.".to_string()
                 } else if clean.contains("Invalid recovery key") {
                     "Geçersiz kurtarma anahtarı.".to_string()
                 } else if clean.contains("Invalid current master password") {
                     "Mevcut ana şifre hatalı.".to_string()
                 } else if clean.contains("Daemon IPC request timed out") {
-                    "Arka plan servisi zamanında yanıt vermedi.".to_string()
+                    "Arka plan hizmeti zamanında yanıt vermedi.".to_string()
                 } else if clean.contains("Daemon offline")
                     || clean.contains("Failed to contact daemon")
                     || clean.contains("socket")
                 {
-                    "Arka plan servisi çevrimdışı. Bağlanılamadı.".to_string()
+                    "Arka plan hizmeti çalışmıyor; bağlantı kurulamadı.".to_string()
                 } else if clean.contains("Vault is not initialized") {
                     "Kasa henüz başlatılmamış.".to_string()
                 } else if clean.contains("belong to no known vault") {
@@ -2419,6 +2760,32 @@ impl Language {
                     "Uzak konum adı yalnızca 1-64 karakter arası ASCII harf, rakam, '_' ve '-' içerebilir.".to_string()
                 } else if clean.contains("Root prefix cannot contain") {
                     "Kök ön ek '..' veya geçersiz karakterler içeremez.".to_string()
+                } else if clean == "auto_unlock_vault_locked" {
+                    "Bu ayarı açmak için kasa açık olmalıdır.".to_string()
+                } else if clean == "auto_unlock_no_vault_id" {
+                    "Bu kasa için otomatik açma desteklenmiyor.".to_string()
+                } else if clean == "auto_unlock_wrap_failed" {
+                    "Kasa anahtarı anahtar deposu için sarılamadı.".to_string()
+                } else if clean == "auto_unlock_config_save_failed" {
+                    "Yapılandırma dosyası kaydedilemedi.".to_string()
+                } else if clean == "auto_unlock_vault_changed" {
+                    "İşlem sırasında kasa değişti. Lütfen yeniden deneyin.".to_string()
+                } else if clean == "auto_unlock_verify_failed" {
+                    "Anahtar deposuna yazılan anahtar doğrulanamadı; geri alındı.".to_string()
+                } else if clean == "auto_unlock_off_delete_failed" {
+                    "Ayar kapatıldı ancak anahtar deposundaki kayıt silinemedi.".to_string()
+                } else if clean == "key_store_unavailable" {
+                    "Masaüstünün anahtar deposuna ulaşılamadı.".to_string()
+                } else if clean == "key_store_locked" {
+                    "Masaüstünün anahtar deposu kilitli.".to_string()
+                } else if clean == "key_store_prompt_dismissed" {
+                    "Anahtar deposu istemi iptal edildi.".to_string()
+                } else if clean == "key_store_timeout" {
+                    "Masaüstünün anahtar deposu zaman aşımına uğradı.".to_string()
+                } else if clean == "key_store_invalid_data" {
+                    "Anahtar deposundaki veri okunamadı.".to_string()
+                } else if clean == "key_store_failed" {
+                    "Masaüstünün anahtar deposuyla iletişim kurulamadı.".to_string()
                 } else {
                     clean.to_string()
                 }
@@ -2432,6 +2799,41 @@ impl Language {
                     "Invalid recovery key.".to_string()
                 } else if clean.contains("Invalid current master password") {
                     "Current master password is incorrect.".to_string()
+                } else if clean.contains("Daemon IPC request timed out") {
+                    "The background service did not respond in time.".to_string()
+                } else if clean.contains("Daemon offline")
+                    || clean.contains("Failed to contact daemon")
+                    || clean.contains("socket")
+                {
+                    "The background service is not running; could not connect.".to_string()
+                } else if clean == "auto_unlock_vault_locked" {
+                    "The vault must be unlocked to turn this on.".to_string()
+                } else if clean == "auto_unlock_no_vault_id" {
+                    "Automatic unlock is not supported for this vault.".to_string()
+                } else if clean == "auto_unlock_wrap_failed" {
+                    "Could not protect the vault key for the key store.".to_string()
+                } else if clean == "auto_unlock_config_save_failed" {
+                    "Could not save the configuration file.".to_string()
+                } else if clean == "auto_unlock_vault_changed" {
+                    "The vault changed while saving. Please try again.".to_string()
+                } else if clean == "auto_unlock_verify_failed" {
+                    "Could not verify the key written to the desktop key store; reverted."
+                        .to_string()
+                } else if clean == "auto_unlock_off_delete_failed" {
+                    "Turned off, but the entry could not be deleted from the desktop key store."
+                        .to_string()
+                } else if clean == "key_store_unavailable" {
+                    "The desktop key store is not available.".to_string()
+                } else if clean == "key_store_locked" {
+                    "The desktop key store is locked.".to_string()
+                } else if clean == "key_store_prompt_dismissed" {
+                    "The desktop key store prompt was dismissed.".to_string()
+                } else if clean == "key_store_timeout" {
+                    "The desktop key store timed out.".to_string()
+                } else if clean == "key_store_invalid_data" {
+                    "The key store entry could not be read.".to_string()
+                } else if clean == "key_store_failed" {
+                    "Could not communicate with the desktop key store.".to_string()
                 } else {
                     clean.to_string()
                 }

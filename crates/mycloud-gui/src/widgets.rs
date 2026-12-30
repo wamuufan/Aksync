@@ -105,6 +105,28 @@ pub fn NumberRow(
     }
 }
 
+/// A line of text that the user types in
+#[component]
+pub fn TextRow(
+    #[prop(into)] label: TextProp,
+    #[prop(into, optional)] hint: Option<TextProp>,
+    #[prop(into)] value: Signal<String>,
+    #[prop(into)] on_input: Callback<String>,
+    placeholder: &'static str,
+) -> impl IntoView {
+    view! {
+        <label class="row">
+            <RowLabel label hint/>
+            <input
+                type="text"
+                placeholder=placeholder
+                prop:value=move || value.get()
+                on:input=move |event| on_input.call(event_target_value(&event))
+            />
+        </label>
+    }
+}
+
 /// One of a few fixed choices. `options` holds the value and its visible name.
 #[component]
 pub fn Select<T>(

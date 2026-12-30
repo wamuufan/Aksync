@@ -6,11 +6,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::config::DaemonConfig;
-use crate::home_sync::{FolderKey, SyncSafetyPolicy};
+use crate::home_sync::{FolderKey, NameFilter, SyncSafetyPolicy};
 
 const MAX_RETENTION_DAYS: u32 = 3650;
 const MAX_TRASH_SIZE_MB: u64 = 1_048_576;
 const MAX_DELETE_THRESHOLD: u32 = 1_000_000;
+const MAX_EXCLUDED_NAMES: usize = 100;
 
 /// Checks the limits of the vault Trash, for deleted files as well as for old versions.
 pub fn check_trash_limits(retention_days: u32, max_size_mb: u64) -> Result<(), String> {
@@ -30,8 +31,26 @@ pub fn check_delete_threshold(max_delete_threshold: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn check_excluded_names(names: &[String]) -> Result<(), String> {
+    if names.len() > MAX_EXCLUDED_NAMES {
+        return Err(format!(
+            "Too many excluded names (limit {MAX_EXCLUDED_NAMES})"
+        ));
+    }
+    let is_name = |name: &String| {
+        !matches!(name.as_str(), "" | "." | "..")
+            && name.len() <= 255
+            && name.trim() == name
+            && !name.contains(['/', '\0'])
+    };
+    match names.iter().find(|name| !is_name(name)) {
+        Some(name) => Err(format!("Invalid excluded name '{name}'")),
+        None => Ok(()),
+    }
+}
+
 /// The settings of one folder. `None` means that the general setting applies, also when that changes later.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FolderSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_hidden_files: Option<bool>,
@@ -49,6 +68,9 @@ pub struct FolderSettings {
     /// The old versions of this folder then do not count towards the general limit
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_max_size_mb: Option<u64>,
+    /// Names of files and folders that are not synced, wherever they are in the folder. There is no general list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_names: Vec<String>,
 }
 
 impl FolderSettings {
@@ -61,7 +83,8 @@ impl FolderSettings {
             self.version_retention_days.unwrap_or(0),
             self.version_max_size_mb.unwrap_or(0),
         )?;
-        check_delete_threshold(self.max_delete_threshold.unwrap_or(0))
+        check_delete_threshold(self.max_delete_threshold.unwrap_or(0))?;
+        check_excluded_names(&self.excluded_names)
     }
 
     /// The general settings in the same form, so that a client can show what applies
@@ -74,6 +97,7 @@ impl FolderSettings {
             keep_versions: Some(cfg.keep_versions),
             version_retention_days: Some(cfg.version_retention_days),
             version_max_size_mb: Some(cfg.version_max_size_mb),
+            excluded_names: Vec::new(),
         }
     }
 }
@@ -107,6 +131,15 @@ impl DaemonConfig {
         }
     }
 
+    pub fn name_filter(&self, folder: &FolderKey) -> NameFilter<'_> {
+        let mut entries = self.folder_settings.iter();
+        let own = entries.find(|entry| entry.is_of(folder));
+        NameFilter {
+            sync_hidden: self.syncs_hidden_files(folder),
+            excluded: own.map_or(&[], |entry| &entry.settings.excluded_names),
+        }
+    }
+
     pub fn syncs_hidden_files(&self, folder: &FolderKey) -> bool {
         let mut entries = self.folder_settings.iter();
         entries
@@ -136,13 +169,13 @@ impl OwnSettings {
     pub fn new(entries: &[FolderSettingsEntry]) -> Self {
         let parse = |entry: &FolderSettingsEntry| {
             let folder = crate::direction::parse_folder(&entry.scope, &entry.folder);
-            folder.ok().map(|folder| (folder, entry.settings))
+            folder.ok().map(|folder| (folder, entry.settings.clone()))
         };
         Self(entries.iter().filter_map(parse).collect())
     }
 
     pub fn of(&self, folder: &FolderKey) -> FolderSettings {
-        self.0.get(folder).copied().unwrap_or_default()
+        self.0.get(folder).cloned().unwrap_or_default()
     }
 
     /// The folder that a file belongs to. `path` begins with the scope, as in the vault.
@@ -203,11 +236,12 @@ mod tests {
         let own = FolderSettings {
             sync_hidden_files: Some(true),
             trash_max_size_mb: Some(0),
+            excluded_names: vec!["target".to_string(), "Çöp, eski".to_string()],
             ..FolderSettings::default()
         };
         let (work, documents) = (FolderKey::custom("Work"), FolderKey::home("Documents"));
-        cfg.set_folder_settings(&work, own);
-        cfg.set_folder_settings(&documents, own);
+        cfg.set_folder_settings(&work, own.clone());
+        cfg.set_folder_settings(&documents, own.clone());
         cfg.set_folder_settings(&documents, FolderSettings::default());
 
         let text = toml::to_string_pretty(&cfg).unwrap();
@@ -218,6 +252,8 @@ mod tests {
         assert_eq!(loaded.folder_settings, cfg.folder_settings);
         assert_eq!(OwnSettings::new(&loaded.folder_settings).of(&work), own);
         assert!(loaded.syncs_hidden_files(&work));
+        assert_eq!(loaded.name_filter(&work).excluded, own.excluded_names);
+        assert!(loaded.name_filter(&documents).excluded.is_empty());
         // Back to the general settings: nothing is left of it
         assert_eq!(loaded.folder_settings.len(), 1);
         assert!(!loaded.syncs_hidden_files(&documents));
@@ -264,6 +300,19 @@ mod tests {
     fn impossible_limits_are_refused() {
         let check = |settings: FolderSettings| settings.check().is_ok();
         assert!(check(FolderSettings::default()));
+        for (name, is_valid) in [
+            ("target", true),
+            ("a/b", false),
+            ("", false),
+            ("..", false),
+            (" x", false),
+        ] {
+            let settings = FolderSettings {
+                excluded_names: vec![name.to_string()],
+                ..FolderSettings::default()
+            };
+            assert_eq!(check(settings), is_valid, "{name:?}");
+        }
         assert!(!check(FolderSettings {
             version_retention_days: Some(3651),
             ..FolderSettings::default()

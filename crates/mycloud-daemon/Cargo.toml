@@ -20,4 +20,8 @@ hex = "0.4"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 sha-1 = "0.10"
+secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
 mycloud-crypto = { path = "../mycloud-crypto" }
+
+[dev-dependencies]
+tokio = { version = "1.38", features = ["test-util"] }

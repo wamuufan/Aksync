@@ -93,7 +93,7 @@ pub(super) fn sync_folders(
     manifest: &FolderSyncManifest,
     local_scan: &TreeScan,
     vault_scan: &TreeScan,
-    sync_hidden: bool,
+    filter: NameFilter<'_>,
 ) -> Result<Option<KnownFolders>, String> {
     // While uploads are left over, the vault may not show everything
     if !mount.is_leftover_known() {
@@ -117,10 +117,8 @@ pub(super) fn sync_folders(
                 known.synced.insert(dir.clone());
             }
         };
-        // Nobody looks at hidden folders while they are not wanted
-        let is_excluded = dir
-            .split('/')
-            .any(|name| is_excluded_name(name, sync_hidden));
+        // Nobody looks at folders that are left out
+        let is_excluded = dir.split('/').any(|name| is_excluded_name(name, filter));
         let is_unclear = is_excluded
             || local_scan.is_unknown(dir)
             || vault_scan.is_unknown(dir)

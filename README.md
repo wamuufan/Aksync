@@ -79,8 +79,8 @@ Passing cryptographic keys via CLI arguments (`--key-hex`) or environment variab
   - Automatic memory scrubbing via `zeroize::Zeroizing<[u8; 32]>` whenever the vault is locked (`LockVault`) or the daemon terminates.
 
 ### D. Native KDE Plasma & GNOME Integration (`KWallet` + `user-places.xbel` + Live Theme Sync)
-- **Loopback WebDAV:** The two local WebDAV servers listen on `127.0.0.1` only and are protected by a random URL path, so Dolphin never asks for a password. Setting `MYCLOUD_WEBDAV_PASS` switches to Basic Auth with a `0600` `.htpasswd` file; `read_kwallet_webdav_password` then takes over a password that Dolphin saved in KWallet.
-- **Dolphin Places Integration:** `update_kde_places` dynamically registers the mounted vault in `~/.local/share/user-places.xbel` with native `folder-cloud` iconography.
+- **Loopback WebDAV (off by default):** Enable *Show in file manager* in Settings to expose the cloud drive and the decrypted vault as local network places. Both servers listen on `127.0.0.1` only and are protected by a random URL path, so Dolphin never asks for a password. Setting `MYCLOUD_WEBDAV_PASS` switches to Basic Auth with a `0600` `.htpasswd` file; `read_kwallet_webdav_password` then takes over a password that Dolphin saved in KWallet. For large copies, a synced folder is more reliable.
+- **Dolphin Places Integration:** While *Show in file manager* is enabled, `update_kde_places` dynamically registers the cloud drive and mounted vault in `~/.local/share/user-places.xbel` with native `folder-cloud` iconography, and removes them when switched off or when the daemon stops. If the cloud drive WebDAV upload cache still has pending uploads when switched off, that server stays running without a bookmark until they finish.
 - **Look of the desktop:** The window takes its colors, fonts and font size from Plasma (`kdeglobals`, the color scheme, or the settings portal) or from GNOME and other GTK desktops (the user's `gtk.css`, the theme, accent color and dark style), and follows changes while it is open. Light, dark, own colors and the size can be chosen in the settings.
 
 ### E. Two-Way Encrypted Folder Sync (`home_sync.rs`)
@@ -119,6 +119,7 @@ The cryptographic engine ([`crates/mycloud-crypto`](crates/mycloud-crypto)) impl
 ### Passphrase and Recovery Key
 - **Passphrase:** Opens the vault on a computer where it is already set up. The salt and the passphrase-wrapped key are stored only in the local `config.toml`, never in the cloud, so someone with access to your cloud account cannot try to guess your passphrase.
 - **Recovery Key:** Opens the vault on a new computer, or if `config.toml` is lost. The cloud holds only the copy of the key wrapped with this 260-bit random key (`.aksync_vault.json`).
+- **Optional automatic unlock (off by default):** You can let AkSync open the vault when the daemon starts by storing a random 32-byte device key in the desktop's Secret Service key store (KWallet/`ksecretd`, GNOME Keyring) over a Diffie-Hellman encrypted D-Bus session and saving the DMK wrapped with that device key (`wrapped_dmk_device`) in `config.toml`. Neither part alone can open the vault, and the passphrase is never stored. Trade-off: anyone who can use your unlocked desktop session can open the vault without typing the passphrase. After locking the vault manually, it stays locked until you type the passphrase or restart AkSync. Switching providers or vaults, recovering another vault, or creating a new vault removes both parts; changing the passphrase keeps it.
 
 > **Keep the Recovery Key somewhere safe outside this computer.** If you lose both it and `config.toml`, nobody can open the vault again, even with the correct passphrase.
 

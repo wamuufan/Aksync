@@ -1,18 +1,19 @@
 use mycloud_crypto::{
-    CHUNK_NONCE_SIZE_V3, FILE_ID_SIZE, HEADER_SIZE_V3, HEADER_TAG_SIZE, MAGIC_V3,
+    hash_long_cipher_name, is_longname_sidecar, looks_encrypted, CHUNK_NONCE_SIZE_V3,
+    DIRIV_FILENAME, FILE_ID_SIZE, HEADER_SIZE_V3, HEADER_TAG_SIZE, LONGNAME_SUFFIX, MAGIC_V3,
 };
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Error, Debug)]
 pub enum ProcessError {
@@ -436,6 +437,40 @@ fn has_exited(child: &mut Option<Child>) -> bool {
     child
         .as_mut()
         .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+}
+
+/// How far rclone is with the uploads of earlier runs while the vault opens. It uploads them while it still asks the
+/// cloud about the others, and only the uploads can be seen from outside.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpeningProgress {
+    /// Files that waited when rclone was started
+    pub total: u64,
+    pub left: u64,
+    /// How long the rest takes at the speed so far; `None` as long as that says nothing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u64>,
+}
+
+impl OpeningProgress {
+    /// Before this time the speed is mostly chance
+    const MIN_MEASURED: Duration = Duration::from_secs(20);
+
+    fn new(total: u64, left: u64, elapsed: Duration) -> Self {
+        let left = left.min(total);
+        let done = total - left;
+        let is_measured = done > 0 && elapsed >= Self::MIN_MEASURED;
+        Self {
+            total,
+            left,
+            remaining_secs: is_measured.then(|| elapsed.as_secs().saturating_mul(left) / done),
+        }
+    }
+}
+
+/// How long to wait between two counts of the waiting files, if the last one took `count_time`. Reading the notes of
+/// a large cache must not keep the disk busy.
+fn recount_pause(count_time: Duration) -> Duration {
+    count_time.saturating_mul(10).max(Duration::from_secs(2))
 }
 
 /// How long rclone may take to mount with `leftover_files` in its cache that are not uploaded
@@ -1037,9 +1072,29 @@ pub async fn apply_rclone_bwlimit(
     }
 }
 
+/// How often `job/status` is polled while waiting for the first recursive VFS refresh of a mount
+pub(crate) const INITIAL_REFRESH_POLL: Duration = Duration::from_secs(2);
+/// Longest time the first sync cycle waits for the initial recursive VFS refresh
+pub(crate) const INITIAL_REFRESH_WAIT_LIMIT: Duration = Duration::from_secs(180);
+
+/// State of the initial recursive VFS refresh started for this rclone run
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum InitialRefresh {
+    /// Not started yet
+    #[default]
+    NotStarted,
+    /// `vfs/refresh` request is in flight
+    Starting,
+    /// rclone returned this async job id
+    Running(u64),
+    /// Finished, failed, timed out, cancelled, or skipped
+    Done,
+}
+
 /// Starts a full recursive refresh of the raw mount. rclone runs it as a background job: on a large vault
 /// it takes minutes, and it would be cancelled as soon as an HTTP client gave up waiting.
-pub async fn start_raw_refresh(rc_addr: &str, rc_user: &str, rc_pass: &str) {
+/// Returns the rclone `jobid` when available.
+pub async fn start_raw_refresh(rc_addr: &str, rc_user: &str, rc_pass: &str) -> Option<u64> {
     let result = async {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
@@ -1049,12 +1104,24 @@ pub async fn start_raw_refresh(rc_addr: &str, rc_user: &str, rc_pass: &str) {
             .json(&serde_json::json!({ "recursive": "true", "_async": true }))
             .send()
             .await?
-            .error_for_status()
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await
     }
     .await;
     match result {
-        Ok(_) => info!("Refreshing the rclone directory cache in the background"),
-        Err(e) => warn!("Could not start the rclone directory refresh: {}", e),
+        Ok(reply) => {
+            let job_id = reply.get("jobid").and_then(serde_json::Value::as_u64);
+            info!(
+                job_id = ?job_id,
+                "Refreshing the rclone directory cache in the background"
+            );
+            job_id
+        }
+        Err(e) => {
+            warn!("Could not start the rclone directory refresh: {}", e);
+            None
+        }
     }
 }
 
@@ -1208,7 +1275,9 @@ fn remove_unused_caches_in(base: &Path, storage_id: Option<&str>) -> std::io::Re
         match holds_only_uploaded_files(&dir) {
             Ok(true) => {}
             Ok(false) => {
-                warn!("{dir:?} belongs to an earlier storage and still has files that were not uploaded there");
+                warn!(
+                    "{dir:?} belongs to an earlier storage and still has files that were not uploaded there"
+                );
                 continue;
             }
             Err(e) => {
@@ -1257,15 +1326,9 @@ fn holds_only_uploaded_files(cache_dir: &Path) -> std::io::Result<bool> {
 /// computer and renamed here, rclone (v1.76) goes on using a wrong copy for as long as it has one. `mycloud-fuse`
 /// prevents that, but a copy may be older. `files_dir` is the directory of the vault in the cache.
 fn drop_uploaded_files(files_dir: &Path) -> std::io::Result<()> {
-    // `<cache>/vfs/<remote>/<path>` and `<cache>/vfsMeta/<remote>/<path>`
-    let roots = files_dir
-        .ancestors()
-        .map(|dir| (dir, dir.with_file_name("vfsMeta")));
-    let mut roots = roots.filter(|(dir, notes)| dir.ends_with("vfs") && notes.is_dir());
-    let Some((files_root, notes_root)) = roots.next() else {
+    let Some(notes_dir) = notes_dir_of(files_dir) else {
         return Ok(());
     };
-    let notes_dir = notes_root.join(files_dir.strip_prefix(files_root).unwrap_or(files_dir));
     let waiting = cached_uploads(&notes_dir)?;
     let mut dirs = vec![notes_dir.clone()];
     while let Some(dir) = dirs.pop() {
@@ -1293,6 +1356,134 @@ fn drop_uploaded_files(files_dir: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The directory where rclone keeps its notes about the cached files in `files_dir`
+fn notes_dir_of(files_dir: &Path) -> Option<PathBuf> {
+    // `<cache>/vfs/<remote>/<path>` and `<cache>/vfsMeta/<remote>/<path>`
+    let roots = files_dir
+        .ancestors()
+        .map(|dir| (dir, dir.with_file_name("vfsMeta")));
+    let mut roots = roots.filter(|(dir, notes)| dir.ends_with("vfs") && notes.is_dir());
+    let (files_root, notes_root) = roots.next()?;
+    Some(notes_root.join(files_dir.strip_prefix(files_root).unwrap_or(files_dir)))
+}
+
+/// Returns true if nothing in this cached raw file can be used any more, because its beginning is gone. Every encrypted
+/// file and every identity file starts with a header, and a file with a long name is called after its content.
+fn has_lost_its_beginning(file: &Path, note: &Path) -> std::io::Result<bool> {
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(rename = "Pos")]
+        start: u64,
+        #[serde(rename = "Size")]
+        size: u64,
+    }
+    #[derive(Deserialize)]
+    struct Note {
+        #[serde(rename = "Rs")]
+        parts: Option<Vec<Part>>,
+    }
+    let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
+        return Ok(false);
+    };
+    let is_sidecar = is_longname_sidecar(name);
+    if !is_sidecar && name != DIRIV_FILENAME && !looks_encrypted(name) {
+        return Ok(false);
+    }
+    const MAX_SIDECAR_SIZE: u64 = 4096;
+    let wanted = if is_sidecar {
+        MAX_SIDECAR_SIZE
+    } else {
+        HEADER_SIZE_V3 as u64
+    };
+    let mut beginning = Vec::new();
+    let mut opened = match std::fs::File::open(file) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let size = opened.metadata()?.len();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut opened, wanted),
+        &mut beginning,
+    )?;
+    if size > 0 {
+        // A part that rclone has not downloaded yet is a hole, which it fills before the upload
+        let Ok(note) = serde_json::from_slice::<Note>(&std::fs::read(note)?) else {
+            return Ok(false);
+        };
+        let is_complete = |part: &Part| part.start == 0 && part.size >= wanted.min(size);
+        if !note
+            .parts
+            .is_some_and(|parts| parts.iter().any(is_complete))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(if is_sidecar {
+        let is_right = std::str::from_utf8(&beginning).is_ok_and(|content| {
+            Some(hash_long_cipher_name(content.trim()).as_str())
+                == name.strip_suffix(LONGNAME_SUFFIX)
+        });
+        !is_right
+    } else {
+        // Without a look at the version, which a newer AkSync may have written
+        beginning.len() < HEADER_SIZE_V3 || !beginning.starts_with(&MAGIC_V3[..3])
+    })
+}
+
+/// Removes the waiting uploads that a power failure has made useless. In the cloud they would replace a version that is
+/// still good, and with a damaged identity file a folder could not be read on any computer. What was copied from a
+/// synced folder is uploaded again, and `mycloud-fuse` writes lost identities and names again.
+fn drop_useless_uploads(files_dir: &Path) -> std::io::Result<usize> {
+    let Some(notes_dir) = notes_dir_of(files_dir) else {
+        return Ok(0);
+    };
+    let mut dropped = 0;
+    for rel_path in cached_uploads(&notes_dir)? {
+        let (file, note) = (files_dir.join(&rel_path), notes_dir.join(&rel_path));
+        match has_lost_its_beginning(&file, &note) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                warn!("Could not check a waiting upload: {e}");
+                continue;
+            }
+        }
+        // The note first: a note without its file could upload an empty one
+        std::fs::remove_file(note)?;
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Ok(()) | Err(_) => dropped += 1,
+        }
+    }
+    Ok(dropped)
+}
+
+/// Records where the running rclone caches the files of the vault, until `drop_uploaded_files` has emptied it.
+fn open_cache_path(target_vault_path: &Path) -> PathBuf {
+    crate::home_sync::get_sync_state_dir(target_vault_path).join("open_cache")
+}
+
+/// Empties the cache of an rclone that has not ended as it should. rclone never syncs its copies to the disk, so after a
+/// power failure some of them can be empty or full of zeros, while its notes say that they are complete. It would
+/// show them for as long as they are used, and with a damaged identity file a whole folder could not be read.
+fn drop_uploaded_files_of_last_run(target_vault_path: &Path) -> std::io::Result<()> {
+    let mark = open_cache_path(target_vault_path);
+    let files_dir = match std::fs::read_to_string(&mark) {
+        Ok(dir) => PathBuf::from(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if files_dir.is_absolute() {
+        drop_uploaded_files(&files_dir)?;
+        let dropped = drop_useless_uploads(&files_dir)?;
+        if dropped > 0 {
+            warn!("{dropped} waiting uploads had lost their content, probably in a power failure");
+        }
+    }
+    std::fs::remove_file(&mark)
 }
 
 /// Finds the files that rclone still has to upload, by the notes that it keeps about its cached files in `meta_dir`.
@@ -1333,6 +1524,50 @@ pub fn cached_uploads(meta_dir: &Path) -> std::io::Result<BTreeSet<String>> {
     Ok(uploads)
 }
 
+/// Removes the uploads of earlier runs from a cache of rclone that the sync repeats by itself. rclone would upload them
+/// without a look at what another computer has uploaded meanwhile, while the sync asks the cloud first. Besides, rclone
+/// asks the cloud about each of them before it mounts, which takes long. `repeatable` are paths in the vault folder of the cloud. rclone must not be
+/// running. Returns how many there were.
+fn drop_repeatable_uploads(
+    cache_dir: &Path,
+    repeatable: &BTreeSet<String>,
+) -> std::io::Result<usize> {
+    let (files, notes) = (cache_dir.join("vfs"), cache_dir.join("vfsMeta"));
+    // `<remote>/<vault folder>/<path>`; the encrypted names of a vault are unique
+    let is_repeatable = |cached: &String| {
+        cached
+            .match_indices('/')
+            .any(|(i, _)| repeatable.contains(&cached[i + 1..]))
+    };
+    let mut found = cached_uploads(&notes)?;
+    found.retain(is_repeatable);
+    for path in &found {
+        // The note first: without it rclone uploads nothing, but a note without its file could upload an empty one
+        std::fs::remove_file(notes.join(path))?;
+        match std::fs::remove_file(files.join(path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Ok(()) | Err(_) => {}
+        }
+    }
+    Ok(found.len())
+}
+
+/// The number of files in `cached_uploads`; `None` if they cannot be counted
+async fn count_cached_uploads(notes_dir: PathBuf) -> Option<u64> {
+    let counted = tokio::task::spawn_blocking(move || cached_uploads(&notes_dir)).await;
+    match counted {
+        Ok(Ok(files)) => Some(files.len() as u64),
+        Ok(Err(e)) => {
+            warn!("Cannot count the files that wait for their upload: {e}");
+            None
+        }
+        Err(e) => {
+            error!("Counting the files that wait for their upload has failed: {e}");
+            None
+        }
+    }
+}
+
 /// How long mounting waits for uploads left over from the previous run
 const LEFTOVER_UPLOADS_WAIT: Duration = Duration::from_secs(5);
 
@@ -1365,22 +1600,27 @@ const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const FULL_REFRESH_TIMEOUT: Duration = Duration::from_secs(600);
 /// rclone's per-directory refresh result for a directory it does not know
 const REFRESH_DIR_NOT_FOUND: &str = "file does not exist";
+/// The same for a path that is a file now
+const REFRESH_NOT_A_DIR: &str = "invalid argument";
 
 /// A file waiting for its upload
 #[derive(Debug, Deserialize)]
-struct QueuedUpload {
+pub(crate) struct QueuedUpload {
     /// Stays the same when the file is renamed or written again
-    id: u64,
+    pub id: u64,
     /// Path relative to the remote root
-    name: String,
+    pub name: String,
     /// Number of attempts, with the running one
     #[serde(default)]
-    tries: u64,
+    pub tries: u64,
     #[serde(default)]
-    uploading: bool,
+    pub uploading: bool,
     /// Of the encrypted file
     #[serde(default)]
     size: i64,
+    /// Seconds until rclone tries to upload this item (omitted by older test doubles)
+    #[serde(default)]
+    pub expiry: Option<f64>,
 }
 
 impl QueuedUpload {
@@ -1574,6 +1814,10 @@ impl ContentId {
         Some(Self(hex::encode([file_id, nonce].concat())))
     }
 
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     fn of_file(raw_file: &Path) -> std::io::Result<Option<Self>> {
         use std::io::Read;
         let mut prefix = Vec::with_capacity(Self::PREFIX_LEN);
@@ -1581,6 +1825,47 @@ impl ContentId {
             .take(Self::PREFIX_LEN as u64)
             .read_to_end(&mut prefix)?;
         Ok(Self::from_prefix(&prefix))
+    }
+}
+
+/// Largest raw file with only one chunk
+const SINGLE_CHUNK_FILE_SIZE: i64 = (HEADER_SIZE_V3 + mycloud_crypto::CHUNK_DISK_SIZE_V3) as i64;
+
+/// Size and checksums of a file in the cloud. Which checksums there are depends on the provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloudHashes {
+    size: i64,
+    by_kind: BTreeMap<String, String>,
+}
+
+impl CloudHashes {
+    /// Parses an `operations/stat` reply. `None`: there is no such file.
+    fn parse(reply: &serde_json::Value) -> Result<Option<Self>, String> {
+        let Some(item) = parse_cloud_stat(reply)?.filter(|item| !item.is_dir) else {
+            return Ok(None);
+        };
+        let hashes = reply
+            .pointer("/item/Hashes")
+            .and_then(serde_json::Value::as_object);
+        let by_kind = hashes.into_iter().flatten().filter_map(|(kind, hash)| {
+            let hash = hash.as_str().filter(|hash| !hash.is_empty())?;
+            Some((kind.clone(), hash.to_string()))
+        });
+        Ok(Some(Self {
+            size: item.size,
+            by_kind: by_kind.collect(),
+        }))
+    }
+
+    /// Returns `None` if there is no checksum that both have.
+    fn compare(&self, other: &Self) -> Option<bool> {
+        let mut common = self
+            .by_kind
+            .iter()
+            .filter_map(|(kind, hash)| Some(hash == other.by_kind.get(kind)?))
+            .peekable();
+        common.peek()?;
+        Some(common.all(|is_same| is_same) && self.size == other.size)
     }
 }
 
@@ -1917,10 +2202,14 @@ pub struct RawMount {
     run_id: String,
     /// Load the whole directory tree once the leftover uploads are known
     prewarm: bool,
+    /// State of the initial recursive VFS refresh job for this run
+    initial_refresh: tokio::sync::watch::Sender<InitialRefresh>,
+    /// True once a sync cycle has already waited for the initial refresh of this run
+    initial_refresh_waited: AtomicBool,
     /// rclone has answered once; before that a failed call says nothing
     ready: AtomicBool,
-    /// How many files of earlier runs waited for their upload when this one started
-    leftover_files: AtomicU64,
+    /// The uploads of earlier runs, if there were any when this one started
+    opening: std::sync::Mutex<Option<OpeningProgress>>,
     /// No leftover upload needs attention any more
     settled: AtomicBool,
     /// The vault identity is no leftover upload, so reading it does no harm
@@ -1947,8 +2236,10 @@ impl RawMount {
             mount_path: config.raw_mount_path.clone(),
             run_id: crate::ipc::generate_random_token(),
             prewarm: config.optimizations.features.enable_vfs_prewarm,
+            initial_refresh: tokio::sync::watch::channel(InitialRefresh::NotStarted).0,
+            initial_refresh_waited: AtomicBool::new(false),
             ready: AtomicBool::new(false),
-            leftover_files: AtomicU64::new(0),
+            opening: std::sync::Mutex::default(),
             settled: AtomicBool::new(false),
             identity_readable: AtomicBool::new(false),
             leftovers: tokio::sync::Mutex::default(),
@@ -1962,13 +2253,54 @@ impl RawMount {
         }
     }
 
-    /// Files of earlier runs that rclone checks before it mounts
-    pub fn leftover_files(&self) -> u64 {
-        self.leftover_files.load(Ordering::SeqCst)
+    /// Reads the current upload queue with the given timeout.
+    pub(crate) async fn queued_uploads(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<QueuedUpload>, String> {
+        let reply = self
+            .rc
+            .call("vfs/queue", &serde_json::json!({}), Some(timeout))
+            .await?;
+        parse_upload_queue(&reply)
+    }
+
+    /// Sets how many seconds from now rclone waits before uploading queued item `id` (`0.0` releases it now).
+    pub(crate) async fn set_upload_expiry(
+        &self,
+        id: u64,
+        expiry_secs: f64,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let params = serde_json::json!({ "id": id, "expiry": expiry_secs });
+        self.rc
+            .call("vfs/queue-set-expiry", &params, Some(timeout))
+            .await
+            .map(|_| ())
+    }
+
+    /// The uploads of earlier runs that rclone goes through before it mounts, as they were counted last
+    pub fn opening(&self) -> Option<OpeningProgress> {
+        *self
+            .opening
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_opening(&self, progress: OpeningProgress) {
+        *self
+            .opening
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(progress);
     }
 
     pub fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_settled(&self) {
+        self.settled.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn is_settled(&self) -> bool {
@@ -1978,6 +2310,13 @@ impl RawMount {
     /// Returns true if `VAULT_IDENTITY_FILE` can be read without making rclone lose track of it.
     pub fn is_identity_readable(&self) -> bool {
         self.identity_readable.load(Ordering::SeqCst)
+    }
+
+    /// Returns true if another computer has replaced a folder above this file by a file. rclone goes on trying to upload
+    /// what waits in that folder, but the cloud has no place for it any more.
+    pub fn is_below_a_file(&self, raw_path: &str) -> bool {
+        std::fs::symlink_metadata(self.mount_path.join(raw_path))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
     }
 
     /// The directory where this rclone keeps files until they are uploaded. Asks once per run.
@@ -2098,6 +2437,73 @@ impl RawMount {
         parse_cloud_stat(&self.stat_reply(raw_file, timeout).await?)
     }
 
+    async fn cloud_hashes(
+        &self,
+        raw_file: &str,
+        timeout: Duration,
+    ) -> Result<Option<CloudHashes>, String> {
+        let params = serde_json::json!({
+            "fs": self.remote,
+            "remote": raw_file,
+            "opt": { "noMimeType": true, "showHash": true },
+        });
+        let reply = self
+            .rc
+            .call("operations/stat", &params, Some(timeout))
+            .await?;
+        CloudHashes::parse(&reply)
+    }
+
+    /// Whether the cloud certainly has the same content at both paths. `None`: one of them is not there.
+    pub async fn is_same_in_cloud(
+        &self,
+        raw_file: &str,
+        raw_other: &str,
+        timeout: Duration,
+    ) -> Result<Option<bool>, String> {
+        let (Some(one), Some(other)) = (
+            self.cloud_hashes(raw_file, timeout).await?,
+            self.cloud_hashes(raw_other, timeout).await?,
+        ) else {
+            return Ok(None);
+        };
+        if let Some(is_same) = one.compare(&other) {
+            return Ok(Some(is_same));
+        }
+        // Without checksums. The beginning tells versions of a file with a single chunk apart, because each write of a
+        // chunk makes a new nonce; in larger files only a later part may have changed.
+        if one.size != other.size || one.size > SINGLE_CHUNK_FILE_SIZE {
+            return Ok(Some(false));
+        }
+        let one = self.cloud_content(raw_file, timeout).await?;
+        Ok(Some(one == self.cloud_content(raw_other, timeout).await?))
+    }
+
+    /// Verifies a copy we just made with `copy_in_cloud`. Uses checksums when the cloud provides them; without
+    /// checksums, accepts equal size (matching `expected_size`) and equal beginning even above one chunk.
+    pub async fn verify_own_copy_in_cloud(
+        &self,
+        raw_file: &str,
+        raw_copy: &str,
+        expected_size: i64,
+        timeout: Duration,
+    ) -> Result<bool, String> {
+        let (Some(one), Some(other)) = (
+            self.cloud_hashes(raw_file, timeout).await?,
+            self.cloud_hashes(raw_copy, timeout).await?,
+        ) else {
+            return Ok(false);
+        };
+        if let Some(is_same) = one.compare(&other) {
+            return Ok(is_same);
+        }
+        if one.size != other.size || other.size != expected_size {
+            return Ok(false);
+        }
+        let one = self.cloud_content(raw_file, timeout).await?;
+        Ok(one == self.cloud_content(raw_copy, timeout).await?)
+    }
+
     /// Copies a file inside the cloud, past the mount. The copy must not exist yet.
     pub async fn copy_in_cloud(
         &self,
@@ -2173,6 +2579,20 @@ impl RawMount {
     pub async fn refresh_directory(&self, raw_dir: &str) -> Result<(), String> {
         self.refresh_dirs(&mut BTreeSet::from([raw_dir.to_string()]))
             .await
+    }
+
+    /// Makes rclone read these directories again when somebody looks at them. Files that wait for their upload stay.
+    pub async fn forget_directories(&self, dirs: &[String]) -> Result<(), String> {
+        // The root can only be forgotten together with everything else
+        let is_all = dirs.iter().any(String::is_empty);
+        let named = dirs.iter().enumerate().filter(|_| !is_all);
+        let params: serde_json::Map<String, serde_json::Value> = named
+            .map(|(i, dir)| (format!("dir{i}"), dir.as_str().into()))
+            .collect();
+        self.rc
+            .call("vfs/forget", &params.into(), Some(REFRESH_TIMEOUT))
+            .await
+            .map(|_| ())
     }
 
     /// The uploads in the queue and everything that is being transferred now
@@ -2285,6 +2705,10 @@ impl RawMount {
                 false
             }
         };
+        // Before `settled` is set, so that the first cycle finds the refresh that it waits for
+        if prewarm {
+            self.warm_vfs_cache();
+        }
         if let LeftoverUploads::Known { files, .. } = &*leftovers {
             let identity_pending = files.values().any(|file| file.name == VAULT_IDENTITY_FILE);
             self.identity_readable
@@ -2292,9 +2716,6 @@ impl RawMount {
             if files.is_empty() && !self.settled.swap(true, Ordering::SeqCst) {
                 info!("No uploads are left from the previous run");
             }
-        }
-        if prewarm {
-            self.warm_vfs_cache();
         }
         Ok(queue)
     }
@@ -2333,7 +2754,7 @@ impl RawMount {
                     Ok(()) => {}
                     // Deleted, or missing in the cached listing of its parent. Either way nothing is cached
                     // for its files, and refreshing the parent brings the listing up to date.
-                    Err(REFRESH_DIR_NOT_FOUND) if !dir.is_empty() => {
+                    Err(REFRESH_DIR_NOT_FOUND | REFRESH_NOT_A_DIR) if !dir.is_empty() => {
                         dirs.insert(remote_parent_dir(&dir).to_string());
                     }
                     Err(e) => return Err(format!("rclone could not refresh {dir:?}: {e}")),
@@ -2369,7 +2790,9 @@ impl RawMount {
             }
         };
         if tokio::time::timeout(wait, settle).await.is_err() {
-            info!("Uploads are still left from the previous run; their files are held back until they are finished");
+            info!(
+                "Uploads are still left from the previous run; their files are held back until they are finished"
+            );
         }
     }
 
@@ -2446,6 +2869,20 @@ impl RawMount {
     fn warm_vfs_cache(&self) {
         if !self.prewarm {
             info!("VFS directory cache pre-warming disabled by optimizations config.");
+            self.initial_refresh.send_replace(InitialRefresh::Done);
+            return;
+        }
+        let mut started = false;
+        self.initial_refresh.send_if_modified(|state| {
+            if *state == InitialRefresh::NotStarted {
+                *state = InitialRefresh::Starting;
+                started = true;
+                true
+            } else {
+                false
+            }
+        });
+        if !started {
             return;
         }
         let (addr, user, pass) = (
@@ -2453,9 +2890,149 @@ impl RawMount {
             self.rc.user.clone(),
             self.rc.pass.clone(),
         );
+        let initial_refresh = self.initial_refresh.clone();
         tokio::spawn(async move {
-            start_raw_refresh(&addr, &user, &pass).await;
+            let next = match start_raw_refresh(&addr, &user, &pass).await {
+                Some(job_id) => InitialRefresh::Running(job_id),
+                None => InitialRefresh::Done,
+            };
+            initial_refresh.send_if_modified(|state| {
+                if *state == InitialRefresh::Starting {
+                    *state = next;
+                    true
+                } else {
+                    false
+                }
+            });
         });
+    }
+
+    /// Waits once per rclone run for the initial recursive VFS refresh job to finish.
+    pub(crate) async fn wait_for_initial_refresh(
+        &self,
+        cancel: impl std::future::Future<Output = ()>,
+    ) {
+        self.wait_for_initial_refresh_with(
+            INITIAL_REFRESH_POLL,
+            INITIAL_REFRESH_WAIT_LIMIT,
+            cancel,
+        )
+        .await;
+    }
+
+    pub(crate) async fn wait_for_initial_refresh_with(
+        &self,
+        poll: Duration,
+        limit: Duration,
+        cancel: impl std::future::Future<Output = ()>,
+    ) {
+        if !self.is_settled() {
+            return;
+        }
+        if self.initial_refresh_waited.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tokio::pin!(cancel);
+        let deadline = tokio::time::Instant::now() + limit;
+        let mut rx = self.initial_refresh.subscribe();
+        let job_id = loop {
+            match *rx.borrow_and_update() {
+                InitialRefresh::NotStarted | InitialRefresh::Done => return,
+                InitialRefresh::Running(id) => break id,
+                InitialRefresh::Starting => {}
+            }
+            tokio::select! {
+                biased;
+                () = &mut cancel => {
+                    info!("Stopped waiting for initial directory refresh start: cancelled");
+                    self.initial_refresh_waited.store(false, Ordering::SeqCst);
+                    return;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    info!("Timed out waiting for initial directory refresh to start; continuing");
+                    self.initial_refresh.send_replace(InitialRefresh::Done);
+                    return;
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+
+        info!("Waiting for initial recursive directory refresh (job {job_id})");
+        let poll_timeout = Duration::from_secs(5);
+        let job_params = serde_json::json!({ "jobid": job_id });
+        loop {
+            let status = tokio::select! {
+                biased;
+                () = &mut cancel => {
+                    info!("Stopped waiting for initial directory refresh (job {job_id}): cancelled");
+                    // The next cycle is the first one then
+                    self.initial_refresh_waited.store(false, Ordering::SeqCst);
+                    return;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    info!("Timed out waiting for initial directory refresh (job {job_id}); continuing");
+                    break;
+                }
+                reply = self.rc.call(
+                    "job/status",
+                    &job_params,
+                    Some(poll_timeout),
+                ) => reply,
+            };
+            match status {
+                Ok(reply) => {
+                    let finished = reply
+                        .get("finished")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let error = reply
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let success = reply
+                        .get("success")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if !error.is_empty() {
+                        warn!("Initial directory refresh (job {job_id}) failed: {error}");
+                        break;
+                    }
+                    if finished {
+                        if success {
+                            info!("Initial directory refresh (job {job_id}) finished");
+                        } else {
+                            warn!(
+                                "Initial directory refresh (job {job_id}) finished without success"
+                            );
+                        }
+                        break;
+                    }
+                }
+                Err(e) => {
+                    warn!("Could not check initial directory refresh (job {job_id}): {e}");
+                    break;
+                }
+            }
+            tokio::select! {
+                biased;
+                () = &mut cancel => {
+                    info!("Stopped waiting for initial directory refresh (job {job_id}): cancelled");
+                    // The next cycle is the first one then
+                    self.initial_refresh_waited.store(false, Ordering::SeqCst);
+                    return;
+                }
+                () = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + poll)) => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                info!("Timed out waiting for initial directory refresh (job {job_id}); continuing");
+                break;
+            }
+        }
+        self.initial_refresh.send_replace(InitialRefresh::Done);
     }
 }
 
@@ -2580,6 +3157,8 @@ pub struct ProcessConfig {
     pub vault_webdav_addr: String,
     pub webdav_user: String,
     pub webdav_pass: String,
+    /// Whether the two local WebDAV places are exposed in the file manager
+    pub file_manager_places: bool,
     pub htpasswd_path: PathBuf,
     pub bwlimit: String,
     pub optimizations: crate::config::OptimizationConfig,
@@ -2721,6 +3300,8 @@ pub struct ProcessManager {
     dates_kept: Option<bool>,
     /// Where the state of the rclone mount is published
     raw_mounts: &'static RawMountSlot,
+    /// Uploads that the sync repeats if they are missing, as paths in the vault folder of the cloud
+    repeatable_uploads: BTreeSet<String>,
     /// Waits for the leftover uploads of the current rclone mount
     settle_task: Option<tokio::task::JoinHandle<()>>,
     stop_limits: StopLimits,
@@ -2728,6 +3309,8 @@ pub struct ProcessManager {
     pub core_backoff: RestartBackoff,
     /// Backoff for the WebDAV servers, which the vault works without
     pub webdav_backoff: RestartBackoff,
+    #[cfg(test)]
+    cloud_place_cache_override: Option<PathBuf>,
 }
 
 /// Exponential delay between restarts of a crashing service: 2s, 4s, 8s ... up to 60s
@@ -2816,6 +3399,7 @@ impl ProcessManager {
         self.config.storage_id = cfg.storage_id.clone();
         self.config.vault_identity = crate::vault_identity::VaultIdentity::known(cfg).cloned();
         self.config.vault_name = cfg.vault_name.clone();
+        self.config.file_manager_places = cfg.file_manager_places;
         self.config.bwlimit = format_rclone_bwlimit(cfg.upload_limit_kbps, cfg.download_limit_kbps);
     }
 
@@ -2844,6 +3428,7 @@ impl ProcessManager {
             vault_place: place(),
             config,
             raw_mounts: &RAW_MOUNT,
+            repeatable_uploads: BTreeSet::new(),
             settle_task: None,
             stop_limits: StopLimits::new(service_grace),
             rclone_child: None,
@@ -2858,6 +3443,8 @@ impl ProcessManager {
             dates_kept: None,
             core_backoff: RestartBackoff::default(),
             webdav_backoff: RestartBackoff::default(),
+            #[cfg(test)]
+            cloud_place_cache_override: None,
         }
     }
 
@@ -2910,6 +3497,14 @@ impl ProcessManager {
         } else {
             ""
         };
+        if !self.config.file_manager_places {
+            remove_kde_places(
+                user,
+                &self.config.webdav_addr,
+                &self.config.vault_webdav_addr,
+            );
+            return;
+        }
         update_kde_places(
             user,
             &self.config.webdav_addr,
@@ -2957,12 +3552,16 @@ impl ProcessManager {
         };
         match server {
             PlaceServer::Own => {
-                place.url = Some(if has_pass && !user.is_empty() {
-                    format!("webdav://{user}@{addr}/")
+                if self.config.file_manager_places {
+                    place.url = Some(if has_pass && !user.is_empty() {
+                        format!("webdav://{user}@{addr}/")
+                    } else {
+                        format!("webdav://{addr}/{}/", place.path)
+                    });
+                    place.is_token_known = true;
                 } else {
-                    format!("webdav://{addr}/{}/", place.path)
-                });
-                place.is_token_known = true;
+                    place.url = None;
+                }
                 self.update_places();
                 Ok(())
             }
@@ -2989,7 +3588,9 @@ impl ProcessManager {
     /// Replaces the secret path of the local WebDAV servers. They are stopped, and the supervisor starts them again
     /// with the new one.
     async fn renew_webdav_token(&mut self) {
-        warn!("Another process may know the secret path of the local WebDAV servers; making a new one");
+        warn!(
+            "Another process may know the secret path of the local WebDAV servers; making a new one"
+        );
         self.config.webdav_pass = crate::ipc::generate_random_token();
         let grace = self.stop_limits.service_grace;
         terminate_child("rclone-webdav", &mut self.webdav_child, grace).await;
@@ -2998,8 +3599,100 @@ impl ProcessManager {
         self.vault_place = Place::default();
     }
 
+    /// Removes AkSync's own file manager bookmarks and clears their tracked URLs.
+    pub fn clear_places(&mut self) {
+        self.cloud_place.url = None;
+        self.vault_place.url = None;
+        if cfg!(test) {
+            return;
+        }
+        let user = if basic_auth_enabled() {
+            self.config.webdav_user.as_str()
+        } else {
+            ""
+        };
+        remove_kde_places(
+            user,
+            &self.config.webdav_addr,
+            &self.config.vault_webdav_addr,
+        );
+    }
+
+    /// Returns true if the cloud drive WebDAV upload cache still has files waiting to be uploaded.
+    pub async fn cloud_place_has_waiting_uploads(&self) -> bool {
+        #[cfg(test)]
+        let cache_dir = self
+            .cloud_place_cache_override
+            .clone()
+            .unwrap_or_else(|| cloud_place_cache_dir(self.config.storage_id.as_deref()));
+        #[cfg(not(test))]
+        let cache_dir = cloud_place_cache_dir(self.config.storage_id.as_deref());
+        let meta_dir = cache_dir.join("vfsMeta");
+        let on_disk = tokio::task::spawn_blocking(move || cached_uploads(&meta_dir)).await;
+        let disk_waiting = match on_disk {
+            Ok(Ok(files)) => !files.is_empty(),
+            // Stopping the server too early would leave files behind, so it runs on if this is not known
+            Ok(Err(e)) => {
+                warn!("Could not inspect cloud drive upload cache: {e}");
+                true
+            }
+            Err(e) => {
+                error!("Inspecting cloud drive upload cache failed: {e}");
+                true
+            }
+        };
+        if disk_waiting {
+            return true;
+        }
+        if self.webdav_pid().is_some() {
+            let rc = RcClient::new(
+                &self.config,
+                &self.config.webdav_rc_addr,
+                self.http_client.clone(),
+            );
+            if let Ok(count) = rc.unfinished_uploads().await {
+                return count > 0;
+            }
+        }
+        false
+    }
+
+    /// Aligns the two local WebDAV servers and their bookmarks with `enabled`.
+    /// When disabled, any cloud drive server whose upload cache still holds pending uploads
+    /// keeps running (without a bookmark) until those uploads finish.
+    pub async fn sync_file_manager_places(&mut self, enabled: bool, skip_rclone: bool) {
+        self.config.file_manager_places = enabled;
+        if enabled {
+            if !skip_rclone && self.webdav_pid().is_some() && self.cloud_place.url.is_none() {
+                if let Err(e) = self.open_place(PlaceId::Cloud, Duration::ZERO).await {
+                    warn!("{}", e);
+                }
+            }
+            return;
+        }
+
+        self.clear_places();
+        let grace = self.stop_limits.service_grace;
+        if self.vault_webdav_child.is_some() {
+            terminate_child("vault-webdav", &mut self.vault_webdav_child, grace).await;
+        }
+        if self.webdav_child.is_some() {
+            let has_waiting = !skip_rclone && self.cloud_place_has_waiting_uploads().await;
+            if has_waiting {
+                info!(
+                    "Keeping cloud drive WebDAV server running without a bookmark until cached uploads finish"
+                );
+            } else {
+                terminate_child("rclone-webdav", &mut self.webdav_child, grace).await;
+            }
+        }
+    }
+
     /// Looks once more at servers that did not answer when they were started.
     pub async fn check_places(&mut self) {
+        if !self.config.file_manager_places {
+            return;
+        }
         for id in [PlaceId::Cloud, PlaceId::Vault] {
             let (child, place) = match id {
                 PlaceId::Cloud => (&self.webdav_child, &self.cloud_place),
@@ -3195,6 +3888,60 @@ impl ProcessManager {
         Ok(pid)
     }
 
+    /// To be told before `start_services`, see `drop_repeatable_uploads`
+    pub fn set_repeatable_uploads(&mut self, uploads: BTreeSet<String>) {
+        self.repeatable_uploads = uploads;
+    }
+
+    /// rclone must not be running.
+    async fn empty_cache_of_last_run(&self) {
+        let vault = self.config.target_mount_path.clone();
+        let dropped =
+            tokio::task::spawn_blocking(move || drop_uploaded_files_of_last_run(&vault)).await;
+        if let Err(e) = dropped.map_err(std::io::Error::other).flatten() {
+            warn!("Could not empty the cache of the vault: {e}");
+        }
+    }
+
+    /// Lets the next start know which cache has to be emptied if this rclone does not end as it should.
+    async fn record_open_cache(&self, mount: &RawMount) {
+        let Some(dir) = mount.cached_files().await else {
+            return;
+        };
+        let mark = open_cache_path(&self.config.target_mount_path);
+        if let Err(e) = write_file_atomic_0600(&mark, &dir.to_string_lossy()) {
+            warn!("Could not record the cache of the vault: {e}");
+        }
+    }
+
+    async fn shorten_upload_check(&mut self) {
+        // Only once: what is known about the files gets old
+        let uploads = std::mem::take(&mut self.repeatable_uploads);
+        // Simple WebDAV servers keep the first part of an upload that was cut off, and rclone does not hide it there. Only
+        // the upload in its cache repairs that; the sync would take the part for a version of another computer. These
+        // servers keep no dates.
+        if self.dates_kept != Some(true) {
+            return;
+        }
+        let Some(cache_dir) = self
+            .config
+            .vault_cache_dir()
+            .filter(|_| !uploads.is_empty())
+        else {
+            return;
+        };
+        let dropped =
+            tokio::task::spawn_blocking(move || drop_repeatable_uploads(&cache_dir, &uploads));
+        match dropped.await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(count)) => info!(
+                "{count} waiting uploads are taken from their synced folders again, so that the vault opens sooner"
+            ),
+            Ok(Err(e)) => warn!("Could not shorten the check of the waiting uploads: {e}"),
+            Err(e) => error!("Shortening the check of the waiting uploads has failed: {e}"),
+        }
+    }
+
     /// Spawns rclone subprocess mounting the device-specific vault folder
     pub async fn spawn_rclone(&mut self) -> Result<u32, ProcessError> {
         // Before anything else, so that nobody can take the state of the old mount for that of the new one
@@ -3205,6 +3952,7 @@ impl ProcessManager {
             .await
             .map_err(ProcessError::RcloneTooOld)?;
         stop_stale_processes(&self.config.rc_addr).await;
+        self.empty_cache_of_last_run().await;
         self.find_out_dates().await;
 
         let vault_remote = self.config.vault_remote();
@@ -3231,6 +3979,8 @@ impl ProcessManager {
             "Spawning rclone mount subprocess for device vault '{}' to {:?}",
             vault_remote, self.config.raw_mount_path
         );
+
+        self.shorten_upload_check().await;
 
         // Lazily unmount any previous dangling mount before starting
         unmount_path_lazy(&self.config.raw_mount_path);
@@ -3363,7 +4113,9 @@ impl ProcessManager {
         skip_rclone: bool,
     ) -> Result<(), ProcessError> {
         if !skip_rclone {
-            if self.webdav_pid().is_none() {
+            let want_cloud =
+                self.config.file_manager_places || self.cloud_place_has_waiting_uploads().await;
+            if want_cloud && self.webdav_pid().is_none() {
                 if let Err(e) = self.spawn_webdav().await {
                     warn!("Failed to spawn rclone WebDAV: {}", e);
                 }
@@ -3380,6 +4132,7 @@ impl ProcessManager {
                 // Before mycloud-fuse: files read while their upload is pending would stay empty afterwards
                 if let Some(mount) = self.raw_mounts.current() {
                     mount.ready.store(true, Ordering::SeqCst);
+                    self.record_open_cache(&mount).await;
                     mount.settle_on_start(LEFTOVER_UPLOADS_WAIT).await;
                     if !mount.is_settled() {
                         self.settle_task = Some(tokio::spawn(async move {
@@ -3403,7 +4156,7 @@ impl ProcessManager {
                     .await?;
             }
             self.spawn_fuse(key).await?;
-        } else if self.vault_webdav_pid().is_none() {
+        } else if self.config.file_manager_places && self.vault_webdav_pid().is_none() {
             if let Err(e) = self.spawn_vault_webdav().await {
                 warn!("Failed to spawn Vault WebDAV server: {}", e);
             }
@@ -3411,46 +4164,56 @@ impl ProcessManager {
         Ok(())
     }
 
-    /// Counts the files in the cache that rclone still has to upload, and notes the number for the status.
-    async fn count_leftover_files(&self) -> u64 {
-        let Some(cache_dir) = self.config.vault_cache_dir() else {
-            return 0;
+    /// Counts the files again and again that rclone still has to upload, for the status. Never ends.
+    async fn follow_leftover_files(
+        mount: Option<Arc<RawMount>>,
+        notes_dir: Option<PathBuf>,
+        total: u64,
+    ) {
+        let (Some(mount), Some(notes_dir), true) = (mount, notes_dir, total > 0) else {
+            return std::future::pending().await;
         };
-        let count =
-            tokio::task::spawn_blocking(move || cached_uploads(&cache_dir.join("vfsMeta"))).await;
-        let count = match count {
-            Ok(Ok(files)) => files.len() as u64,
-            Ok(Err(e)) => {
-                warn!("Cannot count the files that wait for their upload: {e}");
-                0
+        let start = tokio::time::Instant::now();
+        mount.set_opening(OpeningProgress::new(total, total, Duration::ZERO));
+        let mut pause = recount_pause(Duration::ZERO);
+        loop {
+            sleep(pause).await;
+            let count_start = tokio::time::Instant::now();
+            if let Some(left) = count_cached_uploads(notes_dir.clone()).await {
+                mount.set_opening(OpeningProgress::new(total, left, start.elapsed()));
             }
-            Err(_) => 0,
-        };
-        if let Some(mount) = self.raw_mounts.current() {
-            mount.leftover_files.store(count, Ordering::SeqCst);
+            pause = recount_pause(count_start.elapsed());
         }
-        count
     }
 
     /// Waits until the raw mount is in the kernel mount table and rclone answers on its RC API.
     async fn wait_rclone_ready(&mut self) -> Result<(), ProcessError> {
         let (timeout, retry_interval) = self.ready_timing();
-        let leftover_files = self.count_leftover_files().await;
+        let notes_dir = self.config.vault_cache_dir().map(|dir| dir.join("vfsMeta"));
+        let leftover_files = match &notes_dir {
+            Some(dir) => count_cached_uploads(dir.clone()).await.unwrap_or(0),
+            None => 0,
+        };
         if leftover_files > 0 {
             info!(
                 "rclone checks {leftover_files} files that wait for their upload before it mounts"
             );
         }
         let timeout = mount_time_limit(timeout, leftover_files);
-        wait_for_mount(
+        let counting =
+            Self::follow_leftover_files(self.raw_mounts.current(), notes_dir, leftover_files);
+        let mounting = wait_for_mount(
             "rclone",
             &mut self.rclone_child,
             &self.config.raw_mount_path,
             "fuse",
             timeout,
             retry_interval,
-        )
-        .await?;
+        );
+        tokio::select! {
+            mounted = mounting => mounted?,
+            () = counting => {}
+        }
         // rclone starts the RC server before it mounts, so this does not take long
         self.wait_rclone_rc_ready(Duration::from_secs(10)).await
     }
@@ -3711,9 +4474,19 @@ impl ProcessManager {
             .arg(&self.config.raw_mount_path)
             .arg("--mount-path")
             .arg(&self.config.target_mount_path)
-            .arg("--key-stdin");
+            .arg("--key-stdin")
+            .arg("--notices-path")
+            .arg(crate::cloud_notices::notices_dir(
+                &self.config.target_mount_path,
+            ));
         if let Some(mount) = self.raw_mounts.current() {
             if let Some(cache) = mount.cached_files().await {
+                if let Some(notes) = self.config.vault_cache_dir().and_then(|dir| {
+                    let below = cache.strip_prefix(dir.join("vfs")).ok()?;
+                    Some(dir.join("vfsMeta").join(below))
+                }) {
+                    cmd.arg("--raw-cache-notes-path").arg(notes);
+                }
                 cmd.arg("--raw-cache-path").arg(cache);
             }
         }
@@ -3770,8 +4543,10 @@ impl ProcessManager {
             });
         }
 
-        if let Err(e) = self.spawn_vault_webdav().await {
-            warn!("Failed to spawn Vault WebDAV server: {}", e);
+        if self.config.file_manager_places {
+            if let Err(e) = self.spawn_vault_webdav().await {
+                warn!("Failed to spawn Vault WebDAV server: {}", e);
+            }
         }
 
         Ok(pid)
@@ -3887,8 +4662,16 @@ impl ProcessManager {
         }
     }
 
+    /// Returns whether the file manager WebDAV places are enabled.
+    pub fn file_manager_places_enabled(&self) -> bool {
+        self.config.file_manager_places
+    }
+
     /// Returns the WebDAV server that is not running, if any
     pub fn missing_webdav(&self, skip_rclone: bool) -> Option<&'static str> {
+        if !self.config.file_manager_places {
+            return None;
+        }
         if !skip_rclone && self.webdav_pid().is_none() {
             Some("rclone-webdav")
         } else if self.vault_webdav_pid().is_none() {
@@ -4064,17 +4847,8 @@ impl ProcessManager {
         let grace = limits
             .rclone_grace
             .min(rclone_deadline.saturating_duration_since(tokio::time::Instant::now()));
-        let cached_files = match self.raw_mounts.current() {
-            Some(mount) if self.rclone_child.is_some() => mount.cache_dir.get().cloned(),
-            Some(_) | None => None,
-        };
         self.stop_rclone(grace).await;
-        if let Some(dir) = cached_files {
-            let dropped = tokio::task::spawn_blocking(move || drop_uploaded_files(&dir)).await;
-            if let Err(e) = dropped.map_err(std::io::Error::other).flatten() {
-                warn!("Could not empty the cache of the vault: {e}");
-            }
-        }
+        self.empty_cache_of_last_run().await;
 
         info!("All child processes and mounts successfully terminated");
     }
@@ -4165,8 +4939,10 @@ pub(crate) mod fake_rc {
             },
             expected_cache_dir: default_rclone_cache_dir(),
             prewarm: false,
+            initial_refresh: tokio::sync::watch::channel(InitialRefresh::NotStarted).0,
+            initial_refresh_waited: AtomicBool::new(false),
             ready: AtomicBool::new(true),
-            leftover_files: AtomicU64::new(0),
+            opening: std::sync::Mutex::default(),
             settled: AtomicBool::new(false),
             identity_readable: AtomicBool::new(false),
             leftovers: tokio::sync::Mutex::default(),
@@ -4234,6 +5010,7 @@ pub(crate) mod fake_rc {
             vault_webdav_addr: "127.0.0.1:1".to_string(),
             webdav_user: "mycloud".to_string(),
             webdav_pass: String::new(),
+            file_manager_places: false,
             htpasswd_path: dir.join("webdav.htpasswd"),
             bwlimit: "off".to_string(),
             optimizations: crate::config::OptimizationConfig::default(),
@@ -4242,6 +5019,10 @@ pub(crate) mod fake_rc {
         manager.rclone_child = Some(rclone);
         manager.stop_limits.upload_wait = upload_wait;
         manager.stop_limits.upload_poll = Duration::from_millis(20);
+        #[cfg(test)]
+        {
+            manager.cloud_place_cache_override = Some(dir.join("cloud_cache"));
+        }
         manager
     }
 
@@ -4266,6 +5047,10 @@ pub(crate) mod fake_rc {
 
     pub(crate) fn set_upload_wait(manager: &mut ProcessManager, wait: Duration) {
         manager.stop_limits.upload_wait = wait;
+    }
+
+    pub(crate) fn set_file_manager_places(manager: &mut ProcessManager, enabled: bool) {
+        manager.config.file_manager_places = enabled;
     }
 
     /// The bookmarks of the cloud drive and of the vault
@@ -4488,12 +5273,10 @@ mod tests {
     #[tokio::test]
     async fn test_vanished_directory_refreshes_its_nearest_known_parent() {
         let queues = vec![queue(&["a/gone/deep/x"]), queue(&[])];
-        let (mount, refreshed) = fake_rclone(queues, |dir| {
-            if dir.starts_with("a/gone") {
-                REFRESH_DIR_NOT_FOUND
-            } else {
-                "OK"
-            }
+        let (mount, refreshed) = fake_rclone(queues, |dir| match dir {
+            "a/gone/deep" => REFRESH_DIR_NOT_FOUND,
+            "a/gone" => REFRESH_NOT_A_DIR,
+            _ => "OK",
         })
         .await;
         assert!(!settle(&mount).await);
@@ -4874,8 +5657,112 @@ mod tests {
     }
 
     #[test]
+    fn test_only_repeatable_uploads_are_dropped_from_the_cache() {
+        let cache = std::env::temp_dir().join(format!("aksync_repeatable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let vault = "remote{x}/Aksync/V";
+        let put = |path: &str, is_waiting: bool| {
+            for (dir, content) in [
+                ("vfs", "data".to_string()),
+                ("vfsMeta", format!("{{\"Dirty\":{is_waiting}}}")),
+            ] {
+                let file = cache.join(dir).join(vault).join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, content).unwrap();
+            }
+        };
+        let has = |dir: &str, path: &str| cache.join(dir).join(vault).join(path).exists();
+        put("D/F1", true);
+        put("D/F2", true);
+        put("D/ONLY_IN_THE_VAULT", true);
+        put("D/UPLOADED", false);
+        let repeatable = ["D/F1", "D/F2", "D/UPLOADED"].map(str::to_string);
+        let dropped = drop_repeatable_uploads(&cache, &repeatable.into()).unwrap();
+        assert_eq!(dropped, 2);
+        for dir in ["vfs", "vfsMeta"] {
+            assert!(!has(dir, "D/F1") && !has(dir, "D/F2"));
+            assert!(has(dir, "D/ONLY_IN_THE_VAULT") && has(dir, "D/UPLOADED"));
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn test_copies_are_the_same_only_with_equal_checksums() {
+        let parse = |size: u32, hashes: serde_json::Value| {
+            let item = serde_json::json!({ "Size": size, "IsDir": false, "Hashes": hashes });
+            CloudHashes::parse(&serde_json::json!({ "item": item }))
+                .unwrap()
+                .unwrap()
+        };
+        let one = parse(5, serde_json::json!({ "md5": "a", "sha1": "b" }));
+        for (size, hashes, wanted) in [
+            (5, serde_json::json!({ "md5": "a" }), Some(true)),
+            (6, serde_json::json!({ "md5": "a" }), Some(false)),
+            (
+                5,
+                serde_json::json!({ "md5": "a", "sha1": "c" }),
+                Some(false),
+            ),
+            (5, serde_json::json!({ "md5": "" }), None),
+            (5, serde_json::json!({ "crc32": "a" }), None),
+            (5, serde_json::Value::Null, None),
+        ] {
+            assert_eq!(
+                one.compare(&parse(size, hashes.clone())),
+                wanted,
+                "{hashes}"
+            );
+        }
+        let nothing = CloudHashes::parse(&serde_json::json!({ "item": null }));
+        assert_eq!(nothing, Ok(None));
+    }
+
+    #[test]
+    fn test_opening_progress_estimates_only_from_a_measured_speed() {
+        let at = |left, secs| OpeningProgress::new(3000, left, Duration::from_secs(secs));
+        assert_eq!(at(2000, 600).remaining_secs, Some(1200));
+        assert_eq!((at(2000, 600).total, at(2000, 600).left), (3000, 2000));
+        assert_eq!(at(0, 600).remaining_secs, Some(0));
+        // Too early, and nothing uploaded yet
+        assert_eq!(at(2999, 5).remaining_secs, None);
+        assert_eq!(at(3000, 600).remaining_secs, None);
+        // More than at the beginning cannot be left over
+        assert_eq!(at(4000, 600), at(3000, 600));
+    }
+
+    #[tokio::test]
+    async fn test_waiting_files_are_counted_again_while_rclone_mounts() {
+        let dir = std::env::temp_dir().join(format!("mycloud_opening_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(name), r#"{"Dirty": true}"#).unwrap();
+        }
+        let mount = Arc::new(fake_rc::mount("127.0.0.1:9"));
+        assert_eq!(mount.opening(), None);
+        let counting =
+            ProcessManager::follow_leftover_files(Some(Arc::clone(&mount)), Some(dir.clone()), 3);
+        let uploading = async {
+            sleep(Duration::from_millis(100)).await;
+            assert_eq!(mount.opening().map(|o| (o.total, o.left)), Some((3, 3)));
+            std::fs::write(dir.join("a"), r#"{"Dirty": false}"#).unwrap();
+            while mount.opening().map(|o| o.left) != Some(2) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let limit = Duration::from_secs(20);
+        tokio::select! {
+            () = counting => panic!("must not end"),
+            seen = tokio::time::timeout(limit, uploading) => seen.unwrap(),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_rclone_gets_more_time_to_mount_for_every_waiting_file() {
         let base = Duration::from_secs(60);
+        assert_eq!(recount_pause(Duration::ZERO), Duration::from_secs(2));
+        assert_eq!(recount_pause(base), base * 10);
         assert_eq!(mount_time_limit(base, 0), base);
         assert!(mount_time_limit(base, 1400) > Duration::from_secs(1200));
         assert!(mount_time_limit(base, u64::MAX) > base);
@@ -5188,6 +6075,7 @@ mod tests {
         let foreign = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = foreign.local_addr().unwrap().to_string();
         let mut manager = fake_rc::manager("127.0.0.1:1", fake_rc::child("exec sleep 30"), LONG);
+        manager.config.file_manager_places = true;
         manager.config.vault_webdav_addr = addr.clone();
         for id in [PlaceId::Vault, PlaceId::Cloud] {
             manager.config.webdav_addr = addr.clone();
@@ -5353,6 +6241,104 @@ mod tests {
             );
         }
         drop_uploaded_files(&base.join("elsewhere")).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_only_waiting_uploads_without_a_beginning_are_useless() {
+        let base = std::env::temp_dir().join(format!("mycloud_useless_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (files, notes) = (base.join("vfs/r/V"), base.join("vfsMeta/r/V"));
+        let mut raw = vec![1; HEADER_SIZE_V3 + 100];
+        raw[..MAGIC_V3.len()].copy_from_slice(MAGIC_V3);
+        let mut newer = raw.clone();
+        newer[MAGIC_V3.len() - 1] = b'4';
+        let zeros = vec![0; raw.len()];
+        let name = "A".repeat(80);
+        let long_name = "B".repeat(300);
+        let long = hash_long_cipher_name(&long_name);
+        let sidecar = format!("{long}{LONGNAME_SUFFIX}");
+        let id = DIRIV_FILENAME;
+        // Name, content, size of the part that is there, whether it is useless
+        let cases: [(&str, &[u8], usize, bool); 13] = [
+            (&name, &raw, raw.len(), false),
+            (&name, &newer, raw.len(), false),
+            (&name, &zeros, raw.len(), true),
+            (&name, &raw[..HEADER_SIZE_V3 - 1], raw.len(), true),
+            (&name, b"", raw.len(), true),
+            (&name, b"", 0, true),
+            // Not downloaded yet
+            (&name, &zeros, 10, false),
+            (&long, &zeros, raw.len(), true),
+            (id, &raw[..HEADER_SIZE_V3], HEADER_SIZE_V3, false),
+            (id, &zeros[..HEADER_SIZE_V3], HEADER_SIZE_V3, true),
+            (&sidecar, long_name.as_bytes(), long_name.len(), false),
+            (
+                &sidecar,
+                &long_name.as_bytes()[..100],
+                long_name.len(),
+                true,
+            ),
+            (".directory", b"", 0, false),
+        ];
+        for (i, (name, content, part, is_useless)) in cases.into_iter().enumerate() {
+            let _ = std::fs::remove_dir_all(&base);
+            for dir in [&files, &notes] {
+                std::fs::create_dir_all(dir.join("d")).unwrap();
+            }
+            let (file, note) = (files.join("d").join(name), notes.join("d").join(name));
+            std::fs::write(&file, content).unwrap();
+            let parts = json!([{ "Pos": 0, "Size": part }]);
+            std::fs::write(&note, json!({ "Dirty": true, "Rs": parts }).to_string()).unwrap();
+            assert_eq!(
+                drop_useless_uploads(&files).unwrap(),
+                usize::from(is_useless),
+                "case {i}"
+            );
+            assert_eq!((file.exists(), note.exists()), (!is_useless, !is_useless));
+            if !is_useless && name != ".directory" {
+                std::fs::remove_file(&file).unwrap();
+                assert_eq!(drop_useless_uploads(&files).unwrap(), 1, "case {i}");
+                assert!(!note.exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cache_of_a_run_that_was_cut_off_is_emptied_once() {
+        let base = std::env::temp_dir().join(format!("mycloud_open_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let vault = base.join("app/vault");
+        let (files, notes) = (base.join("c/vfs/r/V"), base.join("c/vfsMeta/r/V"));
+        let fill = || {
+            for (name, note) in [
+                ("damaged", r#"{"Dirty":false}"#),
+                ("new", r#"{"Dirty":true}"#),
+            ] {
+                for (dir, content) in [(&files, "\0\0"), (&notes, note)] {
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(dir.join(name), content).unwrap();
+                }
+            }
+        };
+        let is_cached = |name: &str| files.join(name).exists();
+        fill();
+        drop_uploaded_files_of_last_run(&vault).unwrap();
+        assert!(is_cached("damaged"), "nothing was recorded");
+
+        let mark = open_cache_path(&vault);
+        write_file_atomic_0600(&mark, &files.to_string_lossy()).unwrap();
+        drop_uploaded_files_of_last_run(&vault).unwrap();
+        assert!(!is_cached("damaged") && is_cached("new"));
+        assert!(!mark.exists());
+
+        // An empty record says nothing
+        fill();
+        write_file_atomic_0600(&mark, "").unwrap();
+        drop_uploaded_files_of_last_run(&vault).unwrap();
+        assert!(is_cached("damaged"));
+        assert!(!mark.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5944,5 +6930,244 @@ mod tests {
             assert_eq!(dir, Path::new("/c/vfs/remote"));
         }
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_file_manager_places_off_does_not_report_missing_or_spawn_webdav() {
+        let mut manager = fake_rc::manager("127.0.0.1:1", fake_rc::child("exec sleep 30"), LONG);
+        assert!(!manager.file_manager_places_enabled());
+        assert_eq!(manager.missing_webdav(false), None);
+        assert_eq!(manager.missing_webdav(true), None);
+        assert_eq!(fake_rc::places(&manager), [None, None]);
+
+        let result = manager.start_services(&[0u8; 32], true).await;
+        assert!(result.is_err(), "fuse_bin is 'false' in fake_rc::manager");
+        assert!(manager.webdav_pid().is_none());
+        assert!(manager.vault_webdav_pid().is_none());
+        assert_eq!(fake_rc::places(&manager), [None, None]);
+    }
+
+    #[tokio::test]
+    async fn test_file_manager_places_off_clears_bookmarks_and_drains_cloud_uploads() {
+        let uploading = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&uploading);
+        let addr =
+            fake_rc::serve(move |command, _| fake_rc::reply(command, flag.load(Ordering::SeqCst)))
+                .await;
+        let mut manager = fake_rc::manager(&addr, fake_rc::child("exec sleep 30"), LONG);
+        let cache = manager.cloud_place_cache_override.clone().unwrap();
+        let meta = cache.join("vfsMeta/remote");
+        std::fs::create_dir_all(&meta).unwrap();
+        let note = meta.join("pending.txt");
+        std::fs::write(&note, r#"{"Dirty":true}"#).unwrap();
+
+        manager.config.file_manager_places = true;
+        fake_rc::set_cloud_place(&mut manager, &addr, fake_rc::child("exec sleep 30"));
+        manager.vault_webdav_child = Some(fake_rc::child("exec sleep 30"));
+        manager.cloud_place.url = Some("webdav://127.0.0.1:8765/aksync_test/".to_string());
+        manager.vault_place.url = Some("webdav://127.0.0.1:8766/aksync_test/".to_string());
+
+        // Switching off clears bookmarks and stops vault WebDAV immediately, but keeps cloud WebDAV
+        // running while uploads are still pending in its cache.
+        manager.sync_file_manager_places(false, false).await;
+        assert_eq!(fake_rc::places(&manager), [None, None]);
+        assert!(manager.vault_webdav_pid().is_none());
+        assert!(manager.webdav_pid().is_some());
+        assert!(note.exists(), "cloud upload cache must never be deleted");
+
+        // Once the upload cache is clean and RC reports no pending uploads, cloud WebDAV stops.
+        std::fs::write(&note, r#"{"Dirty":false}"#).unwrap();
+        uploading.store(false, Ordering::SeqCst);
+        manager.sync_file_manager_places(false, false).await;
+        assert!(manager.webdav_pid().is_none());
+        assert!(note.exists(), "cloud upload cache must never be deleted");
+
+        let _ = std::fs::remove_dir_all(cache.parent().unwrap());
+    }
+
+    #[test]
+    fn test_own_bookmark_removal_keeps_user_bookmarks_when_places_off() {
+        let patterns = own_place_patterns("/home/u", "", "127.0.0.1:8765", "127.0.0.1:8766");
+        let mut xbel = format!(
+            "<xbel>\n\
+             <bookmark href=\"file:///home/u/Documents\"><title>Docs</title></bookmark>\n\
+             {}\
+             <bookmark href=\"webdav://127.0.0.1:8766/aksync_tok/\"><title>AkSync</title><info><metadata owner=\"http://www.kde.org\"><ID>mycloud-vault-webdav</ID></metadata></info></bookmark>\n\
+             </xbel>\n",
+            format_kde_cloud_bookmark("webdav://127.0.0.1:8765/aksync_tok/", "Google Drive")
+        );
+        remove_bookmarks_matching(&mut xbel, &patterns);
+        assert_eq!(xbel.matches("</bookmark>").count(), 1);
+        assert!(xbel.contains("file:///home/u/Documents"));
+        assert!(!xbel.contains("mycloud-gdrive-webdav"));
+        assert!(!xbel.contains("mycloud-vault-webdav"));
+    }
+
+    #[tokio::test]
+    async fn test_initial_refresh_waits_for_job_and_not_second_cycle() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = Arc::clone(&polls);
+        let addr = fake_rc::serve(move |command, params| match command {
+            "vfs/refresh" if params.get("_async").is_some() => json!({ "jobid": 42 }),
+            "job/status" => {
+                assert_eq!(
+                    params.get("jobid").and_then(serde_json::Value::as_u64),
+                    Some(42)
+                );
+                let n = polls_srv.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    json!({ "finished": false, "success": false })
+                } else {
+                    json!({ "finished": true, "success": true })
+                }
+            }
+            other => fake_rc::reply(other, false),
+        })
+        .await;
+        let mut mount = fake_rc::mount(&addr);
+        mount.prewarm = true;
+        mount.settle_on_start(Duration::from_secs(5)).await;
+        assert!(mount.is_settled());
+
+        mount
+            .wait_for_initial_refresh_with(
+                Duration::from_millis(10),
+                Duration::from_secs(5),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+
+        // Second cycle must not wait or poll again.
+        mount
+            .wait_for_initial_refresh_with(
+                Duration::from_millis(10),
+                Duration::from_secs(5),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_initial_refresh_ends_on_failure() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = Arc::clone(&polls);
+        let addr = fake_rc::serve(move |command, params| match command {
+            "vfs/refresh" if params.get("_async").is_some() => json!({ "jobid": 7 }),
+            "job/status" => {
+                polls_srv.fetch_add(1, Ordering::SeqCst);
+                json!({ "status": 200, "finished": true, "success": false, "error": "boom" })
+            }
+            other => fake_rc::reply(other, false),
+        })
+        .await;
+        let mut mount = fake_rc::mount(&addr);
+        mount.prewarm = true;
+        mount.settle_on_start(Duration::from_secs(5)).await;
+
+        mount
+            .wait_for_initial_refresh_with(
+                Duration::from_millis(50),
+                Duration::from_secs(5),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_initial_refresh_ends_on_time_limit() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = Arc::clone(&polls);
+        let addr = fake_rc::serve(move |command, params| match command {
+            "vfs/refresh" if params.get("_async").is_some() => json!({ "jobid": 9 }),
+            "job/status" => {
+                polls_srv.fetch_add(1, Ordering::SeqCst);
+                json!({ "finished": false, "success": false })
+            }
+            other => fake_rc::reply(other, false),
+        })
+        .await;
+        let mut mount = fake_rc::mount(&addr);
+        mount.prewarm = true;
+        mount.settle_on_start(Duration::from_secs(5)).await;
+
+        let started = tokio::time::Instant::now();
+        mount
+            .wait_for_initial_refresh_with(
+                Duration::from_millis(20),
+                Duration::from_millis(80),
+                std::future::pending(),
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(polls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_initial_refresh_ends_on_cancel() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = Arc::clone(&polls);
+        let addr = fake_rc::serve(move |command, params| match command {
+            "vfs/refresh" if params.get("_async").is_some() => json!({ "jobid": 11 }),
+            "job/status" => {
+                polls_srv.fetch_add(1, Ordering::SeqCst);
+                json!({ "finished": false, "success": false })
+            }
+            other => fake_rc::reply(other, false),
+        })
+        .await;
+        let mut mount = fake_rc::mount(&addr);
+        mount.prewarm = true;
+        mount.settle_on_start(Duration::from_secs(5)).await;
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancel = async {
+            let _ = cancel_rx.await;
+        };
+        let wait_task = tokio::spawn(async move {
+            mount
+                .wait_for_initial_refresh_with(
+                    Duration::from_secs(5),
+                    Duration::from_secs(30),
+                    cancel,
+                )
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = cancel_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("wait did not exit on cancel")
+            .unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_initial_refresh_skips_while_unsettled() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = Arc::clone(&polls);
+        let addr = fake_rc::serve(move |command, params| match command {
+            "vfs/refresh" if params.get("_async").is_some() => json!({ "jobid": 13 }),
+            "job/status" => {
+                polls_srv.fetch_add(1, Ordering::SeqCst);
+                json!({ "finished": false, "success": false })
+            }
+            other => fake_rc::reply(other, false),
+        })
+        .await;
+        let mut mount = fake_rc::mount(&addr);
+        mount.prewarm = true;
+        // Not settled: must not wait.
+        assert!(!mount.is_settled());
+        mount
+            .wait_for_initial_refresh_with(
+                Duration::from_millis(10),
+                Duration::from_secs(5),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
     }
 }

@@ -127,43 +127,122 @@ fn format_issue_path(entry: &SyncIssueEntry) -> String {
     }
 }
 
-fn status_dot_and_label(st: &DaemonStatusPayload, lang: Language) -> (&'static str, String) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusView {
+    dot_class: &'static str,
+    label: String,
+    hint: Option<&'static str>,
+}
+
+fn status_view(st: &DaemonStatusPayload, lang: Language) -> StatusView {
     match &st.state {
-        SyncState::SetupRequired => ("dot warning", lang.state_setup_required().to_string()),
-        SyncState::Locked => ("dot warning", lang.state_locked().to_string()),
-        SyncState::Connecting => (
-            "dot busy-dot",
-            match st.sync.as_ref().map_or(0, |sync| sync.pending_files) {
-                0 => lang.state_connecting().to_string(),
-                waiting => lang.status_checking_waiting(waiting),
+        SyncState::SetupRequired => StatusView {
+            dot_class: "dot warning",
+            label: lang.state_setup_required().to_string(),
+            hint: None,
+        },
+        SyncState::Locked => StatusView {
+            dot_class: "dot",
+            label: lang.state_locked().to_string(),
+            hint: Some(lang.state_locked_hint()),
+        },
+        SyncState::Connecting => match st.sync.as_ref().and_then(|sync| sync.opening) {
+            Some(opening) => StatusView {
+                dot_class: "dot busy-dot",
+                label: lang.status_opening(&opening),
+                hint: Some(lang.status_opening_hint()),
             },
-        ),
-        SyncState::Paused => ("dot warning", lang.state_paused().to_string()),
-        SyncState::Offline => ("dot", lang.state_offline().to_string()),
-        SyncState::Error(err) => ("dot error", lang.translate_error(err)),
+            None => StatusView {
+                dot_class: "dot busy-dot",
+                label: lang.state_connecting().to_string(),
+                hint: None,
+            },
+        },
+        SyncState::Paused => StatusView {
+            dot_class: "dot",
+            label: lang.state_paused().to_string(),
+            hint: Some(lang.state_paused_hint()),
+        },
+        SyncState::Offline => StatusView {
+            dot_class: "dot",
+            label: lang.state_offline().to_string(),
+            hint: Some(lang.state_offline_hint()),
+        },
+        SyncState::Error(err) => StatusView {
+            dot_class: "dot error",
+            label: lang.translate_error(err),
+            hint: None,
+        },
         SyncState::Idle | SyncState::Syncing => {
             if let Some(ref summary) = st.sync {
                 if summary.cloud_unreachable {
-                    return (
-                        "dot warning",
-                        lang.status_cloud_unreachable(summary.pending_files),
-                    );
+                    return StatusView {
+                        dot_class: "dot warning",
+                        label: lang.status_cloud_unreachable(summary.pending_files),
+                        hint: Some(lang.status_cloud_unreachable_hint()),
+                    };
                 }
                 if summary.problems > 0 {
-                    return ("dot warning", lang.status_problems_count(summary.problems));
+                    return StatusView {
+                        dot_class: "dot warning",
+                        label: lang.status_problems_count(summary.problems),
+                        hint: None,
+                    };
                 }
-                if summary.pending_files > 0 {
-                    let size = format_bytes(summary.pending_bytes);
-                    return (
-                        "dot busy-dot",
-                        lang.status_uploading_left(summary.pending_files, &size),
-                    );
+                if summary.pending_files > 0 || summary.verifying_files > 0 {
+                    let uploading_files = summary
+                        .pending_files
+                        .saturating_sub(summary.verifying_files);
+                    if uploading_files == 0 {
+                        let count = summary.pending_files.max(summary.verifying_files);
+                        return StatusView {
+                            dot_class: "dot busy-dot",
+                            label: lang.status_verifying_uploaded(count),
+                            hint: Some(lang.status_verifying_uploaded_hint()),
+                        };
+                    }
+                    let uploading_bytes = summary
+                        .pending_bytes
+                        .saturating_sub(summary.verifying_bytes);
+                    let size = format_bytes(uploading_bytes);
+                    let label = if summary.verifying_files > 0 {
+                        lang.status_uploading_and_verifying(
+                            uploading_files,
+                            &size,
+                            summary.verifying_files,
+                        )
+                    } else {
+                        lang.status_uploading_left(uploading_files, &size)
+                    };
+                    return StatusView {
+                        dot_class: "dot busy-dot",
+                        label,
+                        hint: Some(lang.status_uploading_hint()),
+                    };
                 }
             }
             if matches!(st.state, SyncState::Syncing) {
-                ("dot busy-dot", lang.state_syncing().to_string())
+                StatusView {
+                    dot_class: "dot busy-dot",
+                    label: lang.state_syncing().to_string(),
+                    hint: None,
+                }
+            } else if st
+                .sync
+                .as_ref()
+                .is_some_and(|summary| summary.last_complete_secs.is_some())
+            {
+                StatusView {
+                    dot_class: "dot idle",
+                    label: lang.state_idle().to_string(),
+                    hint: None,
+                }
             } else {
-                ("dot idle", lang.state_idle().to_string())
+                StatusView {
+                    dot_class: "dot",
+                    label: lang.status_not_checked_yet().to_string(),
+                    hint: Some(lang.status_not_checked_yet_hint()),
+                }
             }
         }
     }
@@ -427,23 +506,6 @@ pub fn App() -> impl IntoView {
             },
         );
     };
-    create_effect(move |_| {
-        let current_lang = lang.get();
-        let labels = tauri_bridge::TrayLabels {
-            open_window: current_lang.tray_open_window().to_string(),
-            hide_window: current_lang.tray_hide_window().to_string(),
-            open_folder: current_lang.tray_open_folder().to_string(),
-            sync_now: current_lang.tray_sync_now().to_string(),
-            pause: current_lang.tray_pause().to_string(),
-            resume: current_lang.tray_resume().to_string(),
-            quit: current_lang.tray_quit().to_string(),
-        };
-        leptos::spawn_local(async move {
-            if let Err(err) = tauri_bridge::set_tray_labels(labels).await {
-                leptos::logging::warn!("Failed to update tray labels: {err}");
-            }
-        });
-    });
     let (active_tab, set_active_tab) = create_signal(ActiveTab::from_address());
     let (is_initialized, set_is_initialized) = create_signal(false);
     let (is_setup_done, set_setup_done_signal) = create_signal(false);
@@ -492,6 +554,7 @@ pub fn App() -> impl IntoView {
         raw_mount_path: String::new(),
         target_mount_path: String::new(),
         sync: None,
+        auto_unlock_waiting: false,
     });
     let (stats, set_stats) = create_signal(TransferStats {
         upload_speed: 0,
@@ -560,8 +623,28 @@ pub fn App() -> impl IntoView {
         skipped_expanded,
         active_tab,
     };
-    let status_dot_class = create_memo(move |_| status_dot_and_label(&status.get(), lang.get()).0);
-    let status_label_text = create_memo(move |_| status_dot_and_label(&status.get(), lang.get()).1);
+    let status_memo = create_memo(move |_| status_view(&status.get(), lang.get()));
+    let status_dot_class = create_memo(move |_| status_memo.get().dot_class);
+    let status_label_text = create_memo(move |_| status_memo.get().label);
+    let status_hint_text = create_memo(move |_| status_memo.get().hint);
+    create_effect(move |_| {
+        let current_lang = lang.get();
+        let labels = tauri_bridge::TrayLabels {
+            open_window: current_lang.tray_open_window().to_string(),
+            hide_window: current_lang.tray_hide_window().to_string(),
+            open_folder: current_lang.tray_open_folder().to_string(),
+            sync_now: current_lang.tray_sync_now().to_string(),
+            pause: current_lang.tray_pause().to_string(),
+            resume: current_lang.tray_resume().to_string(),
+            quit: current_lang.tray_quit().to_string(),
+            status_tooltip: Some(status_label_text.get()),
+        };
+        leptos::spawn_local(async move {
+            if let Err(err) = tauri_bridge::set_tray_labels(labels).await {
+                leptos::logging::warn!("Failed to update tray labels: {err}");
+            }
+        });
+    });
     let issue_counts = create_memo(move |_| {
         status
             .get()
@@ -605,6 +688,55 @@ pub fn App() -> impl IntoView {
             set_new_folders_upload_only.set(upload_only);
         }
     };
+    let (file_manager_places, set_file_manager_places) = create_signal(false);
+    let load_file_manager_places = move || async move {
+        if let Ok(enabled) = tauri_bridge::get_file_manager_places().await {
+            set_file_manager_places.set(enabled);
+        }
+    };
+    let (auto_unlock_enabled, set_auto_unlock_enabled) = create_signal(false);
+    let (auto_unlock_available, set_auto_unlock_available) = create_signal(false);
+    let (auto_unlock_loaded, set_auto_unlock_loaded) = create_signal(false);
+    let (auto_unlock_saving, set_auto_unlock_saving) = create_signal(false);
+    let (auto_unlock_error, set_auto_unlock_error) = create_signal(Option::<String>::None);
+    let load_auto_unlock = move || async move {
+        match tauri_bridge::get_auto_unlock().await {
+            Ok(info) => {
+                set_auto_unlock_enabled.set(info.enabled);
+                set_auto_unlock_available.set(info.available);
+                set_auto_unlock_loaded.set(true);
+            }
+            Err(err) => {
+                leptos::logging::warn!("Failed to load automatic unlock state: {err}");
+            }
+        }
+    };
+    let on_toggle_auto_unlock = move |enabled: bool| {
+        if auto_unlock_saving.get_untracked() {
+            return;
+        }
+        set_auto_unlock_saving.set(true);
+        set_auto_unlock_error.set(None);
+        leptos::spawn_local(async move {
+            match tauri_bridge::set_auto_unlock(enabled).await {
+                Ok(info) => {
+                    set_auto_unlock_enabled.set(info.enabled);
+                    set_auto_unlock_available.set(info.available);
+                    set_auto_unlock_loaded.set(true);
+                }
+                Err(err) => {
+                    // Also without a change: the click already moved the switch, this puts it back
+                    set_auto_unlock_enabled.set(
+                        err != "auto_unlock_off_delete_failed"
+                            && auto_unlock_enabled.get_untracked(),
+                    );
+                    set_auto_unlock_error.set(Some(err));
+                    load_auto_unlock().await;
+                }
+            }
+            set_auto_unlock_saving.set(false);
+        });
+    };
     let on_directions_answered = Callback::new(move |()| data_loader.spawn_load());
 
     // Single unified initialization and adaptive polling sequence
@@ -627,6 +759,8 @@ pub fn App() -> impl IntoView {
 
             data_loader.load_all().await;
             load_new_folders_direction().await;
+            load_file_manager_places().await;
+            load_auto_unlock().await;
 
             // Mark ready: exact single transition directly to the designated screen
             set_is_initialized.set(true);
@@ -1430,6 +1564,16 @@ pub fn App() -> impl IntoView {
                     <h1>{t(Language::vault_locked_title)}</h1>
                     <p class="muted">{t(Language::vault_locked_subtitle)}</p>
                 </header>
+                {move || {
+                    status.get().auto_unlock_waiting.then(|| {
+                        view! {
+                            <Notice
+                                kind=NoticeKind::Info
+                                text=t(Language::vault_auto_unlock_waiting)
+                            />
+                        }
+                    })
+                }}
                 {move || if recovery_mode.get() {
                     view! {
                         <input
@@ -1528,7 +1672,13 @@ pub fn App() -> impl IntoView {
                         label=t(Language::nav_vault_security)
                         icon=Icon::Shield
                         active=is_tab(ActiveTab::VaultSecurity)
-                        on_select=move |()| set_active_tab.set(ActiveTab::VaultSecurity)
+                        on_select=move |()| {
+                            set_active_tab.set(ActiveTab::VaultSecurity);
+                            set_auto_unlock_error.set(None);
+                            leptos::spawn_local(async move {
+                                load_auto_unlock().await;
+                            });
+                        }
                     />
                     <NavItem
                         label=t(Language::nav_app_settings)
@@ -1556,6 +1706,7 @@ pub fn App() -> impl IntoView {
                             <span class=status_dot_class></span>
                             <div>
                                 <strong>{status_label_text}</strong>
+                                {move || status_hint_text.get().map(|text| view! { <div class="muted">{text}</div> })}
                                 {move || speed_text().map(|text| view! { <div class="muted">{text}</div> })}
                             </div>
                         </div>
@@ -1567,9 +1718,7 @@ pub fn App() -> impl IntoView {
                                 <ButtonLabel
                                     icon=Icon::Sync
                                     text=t(Language::sync_now_btn)
-                                    busy=Signal::derive(move || {
-                                        is_syncing_anim.get() || is_state(|state| matches!(state, SyncState::Syncing))
-                                    })
+                                    busy=is_syncing_anim
                                 />
                             </button>
                             <button on:click=on_toggle_pause>
@@ -1846,10 +1995,48 @@ pub fn App() -> impl IntoView {
                         </ActionRow>
                         <OutcomeNotice outcome=change_pw_feedback_msg/>
                     </section>
+
+                    <Group title=t(Language::settings_auto_unlock_section)>
+                        <SwitchRow
+                            label=t(Language::settings_auto_unlock_label)
+                            hint=move || {
+                                if auto_unlock_loaded.get() && !auto_unlock_available.get() {
+                                    lang.get().settings_auto_unlock_unavailable_hint()
+                                } else {
+                                    lang.get().settings_auto_unlock_hint()
+                                }
+                            }
+                            checked=auto_unlock_enabled
+                            disabled=Signal::derive(move || {
+                                auto_unlock_saving.get()
+                                    || !auto_unlock_loaded.get()
+                                    || (!auto_unlock_available.get() && !auto_unlock_enabled.get())
+                            })
+                            on_change=on_toggle_auto_unlock
+                        />
+                        <OutcomeNotice outcome=translated(auto_unlock_error)/>
+                    </Group>
                 </div>
 
                 <div class="page" hidden=move || active_tab.get() != ActiveTab::AppSettings>
                     <AppearanceSection lang=lang on_language=select_lang appearance=appearance/>
+
+                    <Group title=t(Language::settings_desktop_section)>
+                        <SwitchRow
+                            label=t(Language::settings_file_manager_places_label)
+                            hint=t(Language::settings_file_manager_places_desc)
+                            checked=file_manager_places
+                            on_change=move |enabled| {
+                                set_file_manager_places.set(enabled);
+                                leptos::spawn_local(async move {
+                                    if let Err(err) = tauri_bridge::set_file_manager_places(enabled).await {
+                                        leptos::logging::warn!("Failed to save file manager places setting: {err}");
+                                        set_file_manager_places.set(!enabled);
+                                    }
+                                });
+                            }
+                        />
+                    </Group>
 
                     <Group title=t(Language::sync_settings_section)>
                         <SelectRow
@@ -2180,5 +2367,174 @@ fn skipped_row(entry: SyncIssueEntry, lang: ReadSignal<Language>) -> impl IntoVi
                 {move || code.with_value(|code| lang.get().sync_skipped_badge(code))}
             </span>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tauri_bridge::{OpeningProgress, SyncSummary};
+
+    fn status(state: SyncState, sync: Option<SyncSummary>) -> DaemonStatusPayload {
+        DaemonStatusPayload {
+            state,
+            rclone_pid: None,
+            fuse_pid: None,
+            raw_mount_path: String::new(),
+            target_mount_path: String::new(),
+            sync,
+            auto_unlock_waiting: false,
+        }
+    }
+
+    #[test]
+    fn status_view_never_reports_up_to_date_without_completed_clean_sync() {
+        let incomplete = status(
+            SyncState::Idle,
+            Some(SyncSummary {
+                last_complete_secs: None,
+                ..SyncSummary::default()
+            }),
+        );
+        for lang in Language::ALL {
+            let view = status_view(&incomplete, lang);
+            assert_eq!(view.dot_class, "dot");
+            assert_ne!(view.label, lang.state_idle());
+            assert!(view.hint.is_some());
+
+            let no_summary = status_view(&status(SyncState::Idle, None), lang);
+            assert_eq!(no_summary.dot_class, "dot");
+            assert_ne!(no_summary.label, lang.state_idle());
+            assert!(no_summary.hint.is_some());
+        }
+
+        let verifying_only = status(
+            SyncState::Idle,
+            Some(SyncSummary {
+                verifying_files: 2,
+                last_complete_secs: Some(10),
+                ..SyncSummary::default()
+            }),
+        );
+        let view_tr = status_view(&verifying_only, Language::Turkish);
+        assert_eq!(view_tr.dot_class, "dot busy-dot");
+        assert!(view_tr.label.contains("2"));
+        assert!(view_tr.label.contains("onay"));
+
+        let clean = status(
+            SyncState::Idle,
+            Some(SyncSummary {
+                last_complete_secs: Some(10),
+                ..SyncSummary::default()
+            }),
+        );
+        assert_eq!(status_view(&clean, Language::Turkish).dot_class, "dot idle");
+        assert_eq!(
+            status_view(&clean, Language::Turkish).label,
+            "Tüm dosyalar güncel"
+        );
+        assert_eq!(
+            status_view(&clean, Language::English).label,
+            "All files up to date"
+        );
+    }
+
+    #[test]
+    fn status_view_explains_uploads_verification_and_intentional_states() {
+        let mixed = status(
+            SyncState::Syncing,
+            Some(SyncSummary {
+                pending_files: 5,
+                pending_bytes: 5 * 1024 * 1024,
+                verifying_files: 2,
+                verifying_bytes: 2 * 1024 * 1024,
+                last_complete_secs: Some(10),
+                ..SyncSummary::default()
+            }),
+        );
+        let tr_mixed = status_view(&mixed, Language::Turkish);
+        assert!(tr_mixed.label.contains("3 dosya kaldı"));
+        assert!(tr_mixed.label.contains("2 dosya onay bekliyor"));
+        assert!(tr_mixed.hint.is_some_and(|h| h.contains('4')));
+
+        let en_mixed = status_view(&mixed, Language::English);
+        assert!(en_mixed.label.contains("3 files left"));
+        assert!(en_mixed.label.contains("2 awaiting confirmation"));
+        assert!(en_mixed.hint.is_some_and(|h| h.contains('4')));
+
+        let checking = status(
+            SyncState::Syncing,
+            Some(SyncSummary {
+                last_complete_secs: Some(10),
+                ..SyncSummary::default()
+            }),
+        );
+        assert_eq!(
+            status_view(&checking, Language::Turkish).label,
+            "Değişiklikler aranıyor ve eşitleniyor..."
+        );
+        assert_eq!(
+            status_view(&checking, Language::English).label,
+            "Finding and syncing changes..."
+        );
+
+        let opening = status(
+            SyncState::Connecting,
+            Some(SyncSummary {
+                opening: Some(OpeningProgress {
+                    total: 10,
+                    left: 4,
+                    remaining_secs: Some(120),
+                }),
+                ..SyncSummary::default()
+            }),
+        );
+        let tr_opening = status_view(&opening, Language::Turkish);
+        assert!(tr_opening.label.contains("4/10"));
+        assert!(tr_opening.hint.is_some());
+
+        let paused = status_view(&status(SyncState::Paused, None), Language::Turkish);
+        assert_eq!(paused.dot_class, "dot");
+        assert!(paused.hint.is_some_and(|h| h.contains("Sürdür")));
+
+        let locked = status_view(&status(SyncState::Locked, None), Language::English);
+        assert_eq!(locked.dot_class, "dot");
+        assert!(locked.hint.is_some());
+
+        for lang in Language::ALL {
+            let offline = status_view(&status(SyncState::Offline, None), lang);
+            assert!(!offline.label.to_ascii_lowercase().contains("daemon"));
+            assert!(offline.hint.is_some());
+        }
+    }
+
+    #[test]
+    fn status_view_reports_unreachable_and_problems_before_progress() {
+        let unreachable = status(
+            SyncState::Syncing,
+            Some(SyncSummary {
+                pending_files: 3,
+                problems: 1,
+                cloud_unreachable: true,
+                ..SyncSummary::default()
+            }),
+        );
+        let tr_unreachable = status_view(&unreachable, Language::Turkish);
+        assert_eq!(tr_unreachable.dot_class, "dot warning");
+        assert!(tr_unreachable.label.contains("Buluta ulaşılamıyor"));
+        assert!(tr_unreachable.label.contains('3'));
+        assert!(tr_unreachable.hint.is_some());
+
+        let problem = status(
+            SyncState::Idle,
+            Some(SyncSummary {
+                pending_files: 2,
+                problems: 1,
+                ..SyncSummary::default()
+            }),
+        );
+        let en_problem = status_view(&problem, Language::English);
+        assert_eq!(en_problem.dot_class, "dot warning");
+        assert_eq!(en_problem.label, "1 item could not be synced");
     }
 }

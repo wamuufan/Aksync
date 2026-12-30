@@ -72,8 +72,8 @@ fn mark_path(vault: &Path, folder: &FolderKey) -> PathBuf {
 }
 
 fn read_mark(vault: &Path, folder: &FolderKey) -> std::io::Result<Option<Mark>> {
-    match std::fs::read_to_string(mark_path(vault, folder)) {
-        Ok(text) => Ok(Some(Mark::parse(&text))),
+    match std::fs::read(mark_path(vault, folder)) {
+        Ok(text) => Ok(Some(Mark::parse(&String::from_utf8_lossy(&text)))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }

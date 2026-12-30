@@ -32,7 +32,7 @@
     border-radius: var(--radius);
     background: color-mix(in srgb, var(--state) 14%, var(--window-bg));
 }
-.notice > div { flex: 1; min-width: 0; }
+.notice > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .notice.positive { --state: var(--positive); }
 .notice.warning { --state: var(--warning); }
 .notice.negative { --state: var(--negative); }
@@ -43,7 +43,7 @@
 
 .confirm { width: min(26rem, calc(100vw - 2rem)); padding: 1.2rem; }
 .confirm > h2 { margin: 0 0 0.6rem; font-size: 1.1rem; }
-.confirm > p { margin: 0 0 1.2rem; }
+.confirm > p { margin: 0 0 1.2rem; overflow-wrap: anywhere; }
 .confirm > footer { display: flex; justify-content: flex-end; gap: 0.6rem; }
 :root[data-desktop="gnome"] .confirm { text-align: center; }
 :root[data-desktop="gnome"] .confirm > footer > button { flex: 1; }

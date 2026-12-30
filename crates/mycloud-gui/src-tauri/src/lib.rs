@@ -37,10 +37,24 @@ pub enum SyncState {
 pub struct SyncSummary {
     pub pending_files: u64,
     pub pending_bytes: u64,
+    pub verifying_files: u64,
+    pub verifying_bytes: u64,
     pub problems: u64,
     pub skipped: u64,
     pub cloud_unreachable: bool,
     pub last_complete_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening: Option<OpeningProgress>,
+}
+
+/// The uploads of earlier runs that are left while the vault opens
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct OpeningProgress {
+    pub total: u64,
+    pub left: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u64>,
 }
 
 /// Single problem or skipped item returned by `GetSyncDetails`.
@@ -78,6 +92,8 @@ pub struct DaemonStatusPayload {
     pub target_mount_path: String,
     #[serde(default)]
     pub sync: Option<SyncSummary>,
+    #[serde(default)]
+    pub auto_unlock_waiting: bool,
 }
 
 /// Setup status response payload
@@ -218,6 +234,9 @@ pub struct FolderSettings {
     pub keep_versions: Option<bool>,
     pub version_retention_days: Option<u32>,
     pub version_max_size_mb: Option<u64>,
+    /// Names of files and folders that are not synced
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -260,9 +279,12 @@ pub enum SyncActivityKind {
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
     Running,
+    Verifying,
     Waiting,
     Retrying,
-    Confirming,
+    VerificationPending,
+    #[serde(other)]
+    Unknown,
 }
 
 /// One file that is being transferred or waits for it
@@ -280,6 +302,8 @@ pub struct TransferItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TransferList {
     pub total: u64,
+    #[serde(default)]
+    pub verification_total: u64,
     pub items: Vec<TransferItem>,
 }
 
@@ -303,6 +327,13 @@ pub struct SyncActivityEntry {
     pub count: Option<u64>,
     #[serde(default)]
     pub limit: Option<u64>,
+}
+
+/// Automatic vault unlock status returned by `GetAutoUnlock` and `SetAutoUnlock`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AutoUnlockStatusPayload {
+    pub enabled: bool,
+    pub available: bool,
 }
 
 /// Bandwidth limit and metered-connection settings payload
@@ -348,6 +379,7 @@ pub enum DaemonIpcResponse {
     SyncFolders(Vec<SyncFolderInfo>),
     CustomSyncFolders(Vec<CustomSyncFolder>),
     NewFoldersUploadOnly(bool),
+    FileManagerPlaces(bool),
     DirectionQuestions(Vec<DirectionQuestion>),
     SyncHiddenFiles(bool),
     DriveApiCredentials(DriveApiCredentialsPayload),
@@ -359,6 +391,7 @@ pub enum DaemonIpcResponse {
     SyncActivity(Vec<SyncActivityEntry>),
     SyncDetails(SyncDetailsPayload),
     CloudProviderStatus(CloudProviderStatusPayload),
+    AutoUnlock(AutoUnlockStatusPayload),
     RemoteVaults(Vec<String>),
     Ok(String),
     Err(String),
@@ -383,6 +416,8 @@ pub struct TrayLabels {
     pub pause: String,
     pub resume: String,
     pub quit: String,
+    #[serde(default)]
+    pub status_tooltip: Option<String>,
 }
 
 impl Default for TrayLabels {
@@ -395,7 +430,18 @@ impl Default for TrayLabels {
             pause: "Pause Sync".to_string(),
             resume: "Resume Sync".to_string(),
             quit: "Quit AkSync".to_string(),
+            status_tooltip: None,
         }
+    }
+}
+
+fn format_tray_tooltip(status: Option<&str>) -> String {
+    match status.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => {
+            let short: String = text.chars().take(200).collect();
+            format!("AkSync — {short}")
+        }
+        None => "AkSync".to_string(),
     }
 }
 
@@ -461,6 +507,7 @@ impl GuiState {
                 Ok(g) => g,
                 Err(_) => return,
             };
+            let before = guard.clone();
             merge_tray_label(&mut guard.open_window, &incoming.open_window);
             merge_tray_label(&mut guard.hide_window, &incoming.hide_window);
             merge_tray_label(&mut guard.open_folder, &incoming.open_folder);
@@ -468,6 +515,10 @@ impl GuiState {
             merge_tray_label(&mut guard.pause, &incoming.pause);
             merge_tray_label(&mut guard.resume, &incoming.resume);
             merge_tray_label(&mut guard.quit, &incoming.quit);
+            // Only the status has changed, which is not in the menu. An open menu must not be redrawn for that.
+            if *guard == before {
+                return;
+            }
             guard.clone()
         };
 
@@ -639,6 +690,9 @@ fn ipc_timeout(cmd: &str) -> std::time::Duration {
         900
     } else if head.contains("GetTrashStats") {
         120
+    } else if head.contains("SetAutoUnlock") {
+        // The desktop may ask for its own password, or to create a wallet
+        240
     } else {
         30
     };
@@ -686,6 +740,7 @@ pub mod commands {
                     raw_mount_path: format!("{home}/.cache/mycloud/raw_vault"),
                     target_mount_path: format!("{home}/.local/share/mycloud/vault"),
                     sync: None,
+                    auto_unlock_waiting: false,
                 })
             }
         }
@@ -1381,6 +1436,56 @@ pub mod commands {
         }
     }
 
+    /// Returns whether the cloud drive and vault are shown as local WebDAV places in the file manager
+    #[tauri::command]
+    pub async fn get_file_manager_places(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<bool, String> {
+        let command = serde_json::json!({ "cmd": "GetFileManagerPlaces" });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::FileManagerPlaces(enabled) => Ok(enabled),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Shows or hides the cloud drive and vault as local WebDAV places in the file manager
+    #[tauri::command]
+    pub async fn set_file_manager_places(
+        enabled: bool,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<bool, String> {
+        let command = serde_json::json!({ "cmd": "SetFileManagerPlaces", "data": enabled });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::FileManagerPlaces(enabled) => Ok(enabled),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Returns whether automatic startup unlock is enabled and whether a desktop key store is available
+    #[tauri::command]
+    pub async fn get_auto_unlock(
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<AutoUnlockStatusPayload, String> {
+        let command = serde_json::json!({ "cmd": "GetAutoUnlock" });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::AutoUnlock(payload) => Ok(payload),
+            _ => unexpected_reply(),
+        }
+    }
+
+    /// Enables or disables automatic startup unlock via the desktop key store
+    #[tauri::command]
+    pub async fn set_auto_unlock(
+        enabled: bool,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) -> Result<AutoUnlockStatusPayload, String> {
+        let command = serde_json::json!({ "cmd": "SetAutoUnlock", "data": enabled });
+        match ask_daemon(&state, &command).await? {
+            DaemonIpcResponse::AutoUnlock(payload) => Ok(payload),
+            _ => unexpected_reply(),
+        }
+    }
+
     async fn ask_about_versions(
         state: &GuiState,
         command: &serde_json::Value,
@@ -1566,8 +1671,16 @@ pub mod commands {
 
     /// Updates the translated system tray menu labels and applies them immediately.
     #[tauri::command]
-    pub fn set_tray_labels(labels: TrayLabels, state: tauri::State<'_, Arc<GuiState>>) {
+    pub fn set_tray_labels(
+        app: tauri::AppHandle,
+        labels: TrayLabels,
+        state: tauri::State<'_, Arc<GuiState>>,
+    ) {
+        let tooltip = format_tray_tooltip(labels.status_tooltip.as_deref());
         state.set_tray_labels(labels);
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some(&tooltip));
+        }
     }
 
     /// Retrieves whether hidden files should be synchronized
@@ -2551,6 +2664,10 @@ pub fn run() {
             commands::set_upload_only,
             commands::get_new_folders_upload_only,
             commands::set_new_folders_upload_only,
+            commands::get_file_manager_places,
+            commands::set_file_manager_places,
+            commands::get_auto_unlock,
+            commands::set_auto_unlock,
             commands::get_direction_questions,
             commands::get_transfers,
             commands::get_version_settings,
@@ -2664,6 +2781,7 @@ mod tests {
         // Longer than the daemon's own limits: 60s check + 90s upload + 30s cleanup
         assert!(secs(r#"{"cmd":"InitializeVaultWithConfig","data":{}}"#) > 180);
         assert!(secs(r#"{"cmd":"ConfigureCloudProvider","data":{}}"#) > 175 + 180);
+        assert!(secs(r#"{"cmd":"SetAutoUnlock","data":true}"#) >= 110);
         assert_eq!(secs(r#"{"cmd":"UnlockVault","data":"EmptyTrash"}"#), 30);
     }
 
@@ -2703,10 +2821,22 @@ mod tests {
         let sync = new_status.sync.unwrap();
         assert_eq!(sync.pending_files, 3);
         assert_eq!(sync.pending_bytes, 1024);
+        assert_eq!(sync.verifying_files, 0);
+        assert_eq!(sync.verifying_bytes, 0);
         assert_eq!(sync.problems, 2);
         assert_eq!(sync.skipped, 1);
         assert!(sync.cloud_unreachable);
         assert_eq!(sync.last_complete_secs, None);
+
+        let verifying_state: TransferState = serde_json::from_str(r#""verifying""#).unwrap();
+        let pending_state: TransferState =
+            serde_json::from_str(r#""verification_pending""#).unwrap();
+        let legacy_state: TransferState = serde_json::from_str(r#""confirming""#).unwrap();
+        let future_state: TransferState = serde_json::from_str(r#""some_future_state""#).unwrap();
+        assert_eq!(verifying_state, TransferState::Verifying);
+        assert_eq!(pending_state, TransferState::VerificationPending);
+        assert_eq!(legacy_state, TransferState::Unknown);
+        assert_eq!(future_state, TransferState::Unknown);
 
         let details: DaemonIpcResponse = serde_json::from_str(
             r#"{"status":"SyncDetails","data":{"summary":{"problems":1,"skipped":1},"problems":[{"scope":"home","folder":"Documents","path":"x.txt","code":"future_unknown_code"}],"skipped":[{"scope":"home","folder":"Documents","path":"a.part","code":"temporary_name"}]}}"#,
@@ -2785,5 +2915,19 @@ mod tests {
         )
         .unwrap();
         assert!(upload_only_custom.upload_only);
+    }
+
+    #[test]
+    fn test_format_tray_tooltip_handles_empty_and_long_status() {
+        assert_eq!(format_tray_tooltip(None), "AkSync");
+        assert_eq!(format_tray_tooltip(Some("   ")), "AkSync");
+        assert_eq!(
+            format_tray_tooltip(Some("Tüm dosyalar güncel")),
+            "AkSync — Tüm dosyalar güncel"
+        );
+        let long = "a".repeat(250);
+        let formatted = format_tray_tooltip(Some(&long));
+        assert!(formatted.starts_with("AkSync — "));
+        assert_eq!(formatted.chars().count(), "AkSync — ".chars().count() + 200);
     }
 }
